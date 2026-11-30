@@ -93,6 +93,19 @@ pub struct Workspace {
     pub root: PathBuf,
 }
 
+/// One lock per mirror: reviews of several PRs of one repository run at the same time, and git cannot clone into,
+/// fetch into or add worktrees to one repository from two processes at once (`cannot lock ref`, `config.lock`).
+fn mirror_lock(mirror: &Path) -> Arc<std::sync::Mutex<()>> {
+    static L: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(mirror.to_path_buf())
+        .or_default()
+        .clone()
+}
+
 impl Workspace {
     fn prefix(&self, pr: &Pr) -> String {
         let r = pr.repo.replace('/', "__");
@@ -113,6 +126,8 @@ impl Workspace {
         let mirror = self.mirror(pr);
         let remote = self.forge.remote(&pr.repo)?;
         let env = git_env(&remote);
+        let lock = mirror_lock(&mirror);
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !mirror.join(".git").exists() {
             let _ = fs::remove_dir_all(&mirror);
             let m = mirror.to_string_lossy().to_string();
@@ -161,7 +176,7 @@ impl Workspace {
             .root
             .join("work")
             .join(format!("{}-{}", self.prefix(pr), pr.number));
-        self.cleanup(pr, &wt);
+        self.remove_worktree(&mirror, &wt);
         // Symlinks in the PR are checked out as plain files, so they cannot point the reviewer outside the checkout.
         git(
             &["config", "core.symlinks", "false"],
@@ -176,6 +191,7 @@ impl Workspace {
             1800,
             env.as_ref(),
         )?;
+        drop(held); // the rest only reads this PR's own worktree
         let base = git(
             &["merge-base", "HEAD", &format!("origin/{}", pr.base)],
             &wt,
@@ -214,14 +230,21 @@ impl Workspace {
     }
 
     pub fn cleanup(&self, pr: &Pr, wt: &Path) {
-        let _ = fs::remove_dir_all(ctx_of(wt));
         let mirror = self.mirror(pr);
+        let lock = mirror_lock(&mirror);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.remove_worktree(&mirror, wt);
+    }
+
+    /// Remove one review's worktree and its context; the caller holds the mirror's lock.
+    fn remove_worktree(&self, mirror: &Path, wt: &Path) {
+        let _ = fs::remove_dir_all(ctx_of(wt));
         if wt.exists() {
             let w = wt.to_string_lossy().to_string();
             let _ = run_raw(
                 &["git", "worktree", "remove", "--force", &w],
                 RunOpts {
-                    cwd: Some(&mirror),
+                    cwd: Some(mirror),
                     ..Default::default()
                 },
             );
@@ -231,7 +254,7 @@ impl Workspace {
             let _ = run_raw(
                 &["git", "worktree", "prune"],
                 RunOpts {
-                    cwd: Some(&mirror),
+                    cwd: Some(mirror),
                     ..Default::default()
                 },
             );
@@ -708,7 +731,7 @@ mod tests {
             classify("HTTP 401: unauthorized", now),
             Trouble::Unavailable
         );
-        // reqgenie#255, 2026-11-24
+        // seen in use
         assert_eq!(
             classify(
                 "Claude returned an error: \"Failed to authenticate: OAuth session expired and could not be refreshed\"",

@@ -15,6 +15,7 @@ claude_config_dir = ""       # CLAUDE_CONFIG_DIR for a non-default Claude Code p
 model = ""                   # empty = Claude Code's default model
 timeout_min = 25
 max_attempts = 2             # tries per commit before giving up; "out of quota" / rate limits do not count
+concurrency = 3              # pull requests reviewed at the same time (per code-host account)
 fallback = ""                # engine to use when the chosen one is out of quota, signed out or not installed
 ci_wait_max_min = 60         # a clean verdict waits this long for running CI before posting
 ci_none_grace_min = 10       # a repository with no checks at all is treated as passing after this long

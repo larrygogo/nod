@@ -370,7 +370,10 @@ const RECALL: [&str; 6] = [
     "retry",
     "withdrawn",
 ];
-const DONE_FOR_SHA: [&str; 8] = [
+/// Statuses that mean this commit needs no (new) review. "reviewed" = the verdict is being posted right now: the PR
+/// is often still requested at that moment, and picking it up again reviewed the same commit twice.
+pub(crate) const DONE_FOR_SHA: [&str; 9] = [
+    "reviewed",
     "withdrawn",
     "posted",
     "failed",
@@ -529,7 +532,7 @@ impl Engine {
             for (key, e) in &d.prs {
                 // reviewed_at too: a review whose comments went up while it waited for CI and then went stale on a new
                 // commit has no posted_at, and GitHub dropped the review request when the comments went up, so without
-                // it nothing would bring the new commit back (kaptra-worker-template#5 sat 17 minutes).
+                // it nothing would bring the new commit back (one PR sat 17 minutes).
                 let recent =
                     e.posted_at > horizon || e.reviewed_at > horizon || !e.approve_ids.is_empty();
                 if RECALL.contains(&e.status.as_str())

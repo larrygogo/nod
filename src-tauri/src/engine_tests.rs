@@ -571,7 +571,7 @@ fn out_of_quota_waits_without_using_up_attempts() {
     );
 }
 
-/// reqgenie#255: Claude Code's sign-in expired. Not this PR's fault: no attempts used up, no "needs you" card with the
+/// Seen in use: Claude Code's sign-in expired. Not this PR's fault: no attempts used up, no "needs you" card with the
 /// raw English error, but a wait that says how to fix it, retried at least every half hour.
 #[test]
 fn a_signed_out_engine_waits_instead_of_failing_the_pr() {
@@ -946,7 +946,7 @@ fn collect_todo_and_rereview() {
 }
 
 /// Comments posted while waiting for CI, then a new commit: GitHub has dropped the review request and nothing was
-/// "posted" yet, but the new commit is still picked up on the next poll (kaptra-worker-template#5).
+/// "posted" yet, but the new commit is still picked up on the next poll.
 #[test]
 fn stale_after_comments_is_rereviewed() {
     let (f, en, _d) = setup();
@@ -1391,4 +1391,78 @@ fn tracking_a_pr_during_a_poll_is_not_lost() {
     let text = std::fs::read_to_string(&track).unwrap();
     assert!(text.contains("o/r#1") && text.contains("o/r#2"), "{text}");
     assert!(!track.with_extension("polling").exists());
+}
+
+/// Regression: the poll read a PR as "reviewed" just before its verdict went up, then
+/// queued the same commit again, so every PR was reviewed (and approved) twice.
+#[test]
+fn a_commit_reviewed_meanwhile_is_not_queued_again() {
+    let (f, en, _d) = setup();
+    f.w().requested = vec![("o/r".into(), 1)];
+    en.store.with("o/r#1", |e| {
+        e.sha = HEAD.into();
+        e.status = "reviewed".into();
+        e.reviewed_at = util::now();
+    });
+    assert!(en.collect_todo().unwrap().is_empty());
+    let d = daemon(&en);
+    for st in ["reviewed", "posted", "awaiting_ci"] {
+        en.store.with("o/r#1", |e| e.status = st.into());
+        assert!(!d.enqueue_new(f.pr()), "{st}: queued again");
+        assert_eq!(e(&en).status, st);
+    }
+    en.store.with("o/r#1", |e| e.status = "retry".into());
+    assert!(d.enqueue_new(f.pr()), "a retry is still picked up");
+}
+
+/// Several PRs are reviewed at the same time instead of one after another.
+#[test]
+fn prs_are_reviewed_side_by_side() {
+    let (f, en, _d) = setup();
+    f.w().checkout_delay_ms = 1500;
+    let d = daemon(&en);
+    let prs: Vec<Pr> = (1..=3)
+        .map(|n| Pr {
+            number: n,
+            ..f.pr()
+        })
+        .collect();
+    for p in &prs {
+        d.enqueue(p.clone());
+    }
+    let all_reviewing = || {
+        prs.iter().all(|p| {
+            en.store
+                .get(&p.key())
+                .is_some_and(|e| e.status == "reviewing")
+        })
+    };
+    wait_for(all_reviewing);
+    assert!(all_reviewing(), "the three PRs did not run together");
+}
+
+/// A new commit stops the review of the previous one at once, instead of waiting for a result that is thrown away.
+#[test]
+fn a_new_commit_stops_the_review_of_the_old_one() {
+    let _one = one_at_a_time();
+    let (f, en, _d) = setup();
+    f.w().claude_proc = true;
+    let d = daemon(&en);
+    d.enqueue(f.pr());
+    wait_for(|| util::abort_target_exists("o/r#1"));
+    assert!(util::abort_target_exists("o/r#1"));
+    let start = Instant::now();
+    f.w().pr_head = "bbbbbbb2".into();
+    d.enqueue(f.pr());
+    wait_for(|| {
+        let x = e(&en);
+        x.sha == "bbbbbbb2" && x.status == "reviewing" && util::abort_target_exists("o/r#1")
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the old commit's 20 s review was not stopped"
+    );
+    assert_eq!(e(&en).sha, "bbbbbbb2");
+    util::abort("o/r#1"); // do not leave the second sleeper running
+    wait_for(|| !util::abort_target_exists("o/r#1"));
 }

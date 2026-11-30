@@ -318,29 +318,22 @@ mod tests {
         );
         assert_eq!(parse_url("https://x.com/o/r/issues/3"), None);
         // pasted the way people actually paste them
-        let want = Some((
-            "github.com".to_string(),
-            "ReverseGame/reqgenie".to_string(),
-            253,
-        ));
+        let want = Some(("github.com".to_string(), "Acme/web-app".to_string(), 253));
         for s in [
-            "  https://github.com/ReverseGame/reqgenie/pull/253/changes  ",
-            "https://github.com/ReverseGame/reqgenie/pull/253/files#diff-abc",
-            "https://github.com/ReverseGame/reqgenie/pull/253/commits/0a1b2c",
-            "https://github.com/ReverseGame/reqgenie/pull/253?notification_referrer_id=x",
-            "https://github.com/ReverseGame/reqgenie/pull/253#issuecomment-1",
-            "<https://github.com/ReverseGame/reqgenie/pull/253>",
-            "帮忙看下这个 https://github.com/ReverseGame/reqgenie/pull/253 ，谢谢",
-            "github.com/ReverseGame/reqgenie/pull/253",
-            "HTTPS://GitHub.com/ReverseGame/reqgenie/pull/253",
+            "  https://github.com/Acme/web-app/pull/253/changes  ",
+            "https://github.com/Acme/web-app/pull/253/files#diff-abc",
+            "https://github.com/Acme/web-app/pull/253/commits/0a1b2c",
+            "https://github.com/Acme/web-app/pull/253?notification_referrer_id=x",
+            "https://github.com/Acme/web-app/pull/253#issuecomment-1",
+            "<https://github.com/Acme/web-app/pull/253>",
+            "帮忙看下这个 https://github.com/Acme/web-app/pull/253 ，谢谢",
+            "github.com/Acme/web-app/pull/253",
+            "HTTPS://GitHub.com/Acme/web-app/pull/253",
         ] {
             assert_eq!(parse_url(s), want, "{s}");
         }
         assert_eq!(parse_url("https://github.com/o/r/pull/new"), None);
-        assert_eq!(
-            clean_ref("  ReverseGame/reqgenie #253 "),
-            "ReverseGame/reqgenie#253"
-        );
+        assert_eq!(clean_ref("  Acme/web-app #253 "), "Acme/web-app#253");
         assert_eq!(clean_ref("`o/r#7`"), "o/r#7");
         assert_eq!(split_key("a/b/c#1").unwrap(), ("a/b/c".into(), 1));
         assert!(split_key("a#1").is_err());
