@@ -20,6 +20,16 @@ project uses [Semantic Versioning](https://semver.org/).
   happened to see while reading files; issues raised in earlier comments are carried over only when they relate to
   the change.
 
+### Queue
+
+- Several pull requests are reviewed at the same time: 3 by default, set in Settings → *Review runs* ("PRs reviewed
+  at once", `[review] concurrency`, 1 to 16). One long review no longer holds up every PR behind it. Two commits of
+  the same PR still take turns.
+- A commit is reviewed once. A PR could be queued again in the seconds between its review finishing and the review
+  going up, so the same commit was reviewed, and approved, twice.
+- A new commit stops the review of the previous one at once, instead of letting it run to the end and throwing the
+  result away.
+
 ## [0.1.2] - 2026-11-26
 
 ### Notifications
