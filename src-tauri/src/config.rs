@@ -69,6 +69,9 @@ pub struct Review {
     pub model: String,
     pub timeout_min: f64,
     pub max_attempts: u32,
+    /// How many pull requests one code-host account reviews at the same time. Two commits of the same PR never run
+    /// together.
+    pub concurrency: u32,
     pub ci_wait_max_min: f64,
     pub ci_none_grace_min: f64,
     pub rereview_days: f64,
@@ -204,6 +207,7 @@ impl Default for Review {
             model: String::new(),
             timeout_min: 25.0,
             max_attempts: 2,
+            concurrency: 3,
             ci_wait_max_min: 60.0,
             ci_none_grace_min: 10.0,
             rereview_days: 14.0,
@@ -612,6 +616,9 @@ impl Config {
         }
         if r.max_attempts < 1 {
             errs.push("review.max_attempts must be >= 1".into());
+        }
+        if !(1..=16).contains(&r.concurrency) {
+            errs.push("review.concurrency must be between 1 and 16".into());
         }
         if self.daemon.poll_seconds < 10.0 {
             errs.push(

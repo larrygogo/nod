@@ -1,11 +1,12 @@
 //! The long-running process: for every code-host account, poll for review requests, notify first, review in a worker
 //! thread and refresh notifications; one listener handles "Approve now" clicks for all of them.
 //!
-//! Threads per account: poll loop, review worker, refresher. Shared: the long-connection listener (Feishu only).
+//! Threads per account: poll loop, `[review] concurrency` review workers, refresher. Shared: the long-connection listener (Feishu only).
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -66,6 +67,23 @@ pub struct Daemon {
     track: std::path::PathBuf,
     tx: Sender<Pr>,
     rx: Mutex<Option<Receiver<Pr>>>,
+    /// PRs a worker is reviewing right now. Two commits of one PR never run together: they share a worktree.
+    busy: Mutex<HashSet<String>>,
+    freed: Condvar,
+}
+
+/// Holds one PR's place in [`Daemon::busy`] until dropped.
+struct Busy<'a>(&'a Daemon, String);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+        self.0.freed.notify_all();
+    }
 }
 
 impl Daemon {
@@ -81,6 +99,8 @@ impl Daemon {
             track,
             tx,
             rx: Mutex::new(Some(rx)),
+            busy: Mutex::new(HashSet::new()),
+            freed: Condvar::new(),
         })
     }
 
@@ -88,9 +108,50 @@ impl Daemon {
         &self.engine.store
     }
 
+    /// Whether a worker of this process is reviewing `key` right now.
+    fn running(&self, key: &str) -> bool {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    /// Wait until no other worker reviews `key`, then hold it.
+    fn hold(&self, key: &str) -> Busy<'_> {
+        let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while b.contains(key) {
+            b = self.freed.wait(b).unwrap_or_else(|e| e.into_inner());
+        }
+        b.insert(key.to_string());
+        Busy(self, key.to_string())
+    }
+
     pub fn enqueue(&self, pr: Pr) {
+        self.enqueue_if(pr, |_| true);
+    }
+
+    /// A PR found by the poll. What it saw may be seconds old (it reads every PR from the code host first): a review
+    /// of this very commit that finished meanwhile is not started again.
+    pub(crate) fn enqueue_new(&self, pr: Pr) -> bool {
         let key = pr.key();
-        self.store().with(&key, |e| {
+        self.enqueue_if(pr.clone(), |e| {
+            let same = e.sha == pr.head;
+            !(same
+                && (crate::engine::DONE_FOR_SHA.contains(&e.status.as_str())
+                    || e.waiting()
+                    || (e.status == "reviewing" && self.running(&key))))
+        })
+    }
+
+    /// Queue `pr` unless `ok` says no, checked under the store's lock so that nothing changes in between.
+    fn enqueue_if(&self, pr: Pr, ok: impl Fn(&crate::engine::Entry) -> bool) -> bool {
+        let key = pr.key();
+        let (queued, superseded) = self.store().with(&key, |e| {
+            if !ok(e) {
+                return (false, false);
+            }
+            // A review of an older commit still running would be thrown away when it ends: stop it now.
+            let superseded = e.status == "reviewing" && e.sha != pr.head;
             if e.sha != pr.head {
                 e.verdict = None;
                 e.verdict_sha.clear();
@@ -114,14 +175,23 @@ impl Daemon {
             e.title = pr.title.clone();
             e.url = pr.url.clone();
             e.author = pr.author.clone();
+            (true, superseded)
         });
+        if !queued {
+            return false;
+        }
         self.store().save();
+        if superseded && crate::util::abort(&key) {
+            info!("{key}: stopped the review of the previous commit");
+        }
         self.engine.refresh(&key, None, true); // notify first, then review
         let _ = self.tx.send(pr);
+        true
     }
 
     pub fn work_one(&self, pr: &Pr) {
         let key = pr.key();
+        let _busy = self.hold(&key);
         let go = self.store().with(&key, |e| {
             if e.status != "queued" || e.sha != pr.head {
                 return false; // approved directly or superseded while waiting
@@ -158,15 +228,21 @@ impl Daemon {
             .unwrap()
             .take()
             .expect("worker started twice");
-        let me = self.clone();
-        thread::Builder::new()
-            .name("worker".into())
-            .spawn(move || {
-                for pr in rx {
-                    me.work_one(&pr);
-                }
-            })
-            .unwrap();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..self.engine.cfg.review.concurrency.max(1) {
+            let (me, rx) = (self.clone(), rx.clone());
+            thread::Builder::new()
+                .name(format!("worker-{i}"))
+                .spawn(move || loop {
+                    // the lock is held only while waiting for the next PR, never while reviewing
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    match next {
+                        Ok(pr) => me.work_one(&pr),
+                        Err(_) => return,
+                    }
+                })
+                .unwrap();
+        }
     }
 
     /// "Approve" in the window: `repo#n sha` lines the window drops in `approve_file`. Each is approved like the
@@ -300,12 +376,12 @@ impl Daemon {
         let mut seen = std::collections::HashSet::new();
         for pr in todo {
             if seen.insert(pr.key()) {
-                info!(
-                    "{}: new review task @{}",
-                    pr.key(),
-                    &pr.head[..8.min(pr.head.len())]
-                );
-                self.enqueue(pr);
+                let (key, short) = (pr.key(), pr.head[..8.min(pr.head.len())].to_string());
+                if self.enqueue_new(pr) {
+                    info!("{key}: new review task @{short}");
+                } else {
+                    info!("{key}: @{short} was reviewed meanwhile; not again");
+                }
             }
         }
         Ok(())

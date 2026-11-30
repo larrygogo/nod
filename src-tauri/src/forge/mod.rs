@@ -318,11 +318,7 @@ mod tests {
         );
         assert_eq!(parse_url("https://x.com/o/r/issues/3"), None);
         // pasted the way people actually paste them
-        let want = Some((
-            "github.com".to_string(),
-            "Acme/web-app".to_string(),
-            253,
-        ));
+        let want = Some(("github.com".to_string(), "Acme/web-app".to_string(), 253));
         for s in [
             "  https://github.com/Acme/web-app/pull/253/changes  ",
             "https://github.com/Acme/web-app/pull/253/files#diff-abc",
@@ -337,10 +333,7 @@ mod tests {
             assert_eq!(parse_url(s), want, "{s}");
         }
         assert_eq!(parse_url("https://github.com/o/r/pull/new"), None);
-        assert_eq!(
-            clean_ref("  Acme/web-app #253 "),
-            "Acme/web-app#253"
-        );
+        assert_eq!(clean_ref("  Acme/web-app #253 "), "Acme/web-app#253");
         assert_eq!(clean_ref("`o/r#7`"), "o/r#7");
         assert_eq!(split_key("a/b/c#1").unwrap(), ("a/b/c".into(), 1));
         assert!(split_key("a#1").is_err());
