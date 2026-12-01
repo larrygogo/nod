@@ -50,28 +50,42 @@ let tipSeq = 0;
 export function InfoTip({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const [flip, setFlip] = useState(false);
+  const [up, setUp] = useState(false);
   const [id] = useState(() => `tip-${++tipSeq}`);
   const bubble = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const el = bubble.current;
     if (!open || !el) return;
-    // where it would end if it opened to the right (it starts 10px left of the icon); flip when that crosses the
-    // window or the pane that clips it
-    const end = el.parentElement!.getBoundingClientRect().left - 10 + el.offsetWidth;
-    let edge = window.innerWidth;
+    // where it would end if it opened right and down (it starts 10px left of the icon, 6px below it); open the other
+    // way when that crosses the window or the pane that clips it
+    const icon = el.parentElement!.getBoundingClientRect();
+    let right = window.innerWidth, bottom = window.innerHeight;
     for (let p = el.parentElement; p; p = p.parentElement) {
-      if (getComputedStyle(p).overflowX !== "visible") { edge = Math.min(edge, p.getBoundingClientRect().right); break; }
+      const s = getComputedStyle(p);
+      if (s.overflowX !== "visible" || s.overflowY !== "visible") {
+        const r = p.getBoundingClientRect();
+        right = Math.min(right, r.right); bottom = Math.min(bottom, r.bottom);
+        break;
+      }
     }
-    setFlip(end > edge - 8);
+    setFlip(icon.left - 10 + el.offsetWidth > right - 8);
+    setUp(icon.bottom + 6 + el.offsetHeight > bottom - 8 && icon.top - 6 - el.offsetHeight > 0);
+  }, [open]);
+  // Esc closes it however it was opened, pointer included (a layout effect, so the listener is there as soon as the
+  // note shows, not a frame later)
+  useLayoutEffect(() => {
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
   }, [open]);
   return (
     <span class={`info-tip${open ? " open" : ""}`} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
       <button type="button" class="info-btn" aria-label={t("btn.more_info")} aria-describedby={id}
-        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
-        onKeyDown={(e) => { if (e.key === "Escape" && open) { e.stopPropagation(); setOpen(false); } }}>
+        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}>
         <Icon name="info" size={14} />
       </button>
-      <span ref={bubble} id={id} role="tooltip" class={`info-bubble${flip ? " flip" : ""}`}>{text}</span>
+      <span ref={bubble} id={id} role="tooltip" class={`info-bubble${flip ? " flip" : ""}${up ? " up" : ""}`}>{text}</span>
     </span>
   );
 }

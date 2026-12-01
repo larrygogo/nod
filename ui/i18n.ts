@@ -111,7 +111,7 @@ const zh = {
   "ov.need_comment": "未 approve，原因未记录",
   "ov.need_stale": "新提交有问题，旧 approve 仍有效",
   "ov.need_stale_hint": "之前的 approve 还在，PR 现在就能合并；但最新提交没通过规则：",
-  "ov.need_comment_hint": "Nod 只发了评论没有 approve，要不要通过由你决定。",
+  "ov.need_comment_hint": "Nod 只发了评论没有 approve，要不要 approve 由你决定。",
   "ov.need_failed": "审查失败，待你处理",
   "ov.need_failed_hint": "这次审查没有完成，打开看原因，可以重新审查。",
   "ov.empty": "暂无审查记录",
