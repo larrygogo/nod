@@ -42,13 +42,24 @@ export function Card({ children, class: cls = "" }: { children: ComponentChildre
   return <section class={`card ${cls}`}>{children}</section>;
 }
 
-export function Section({ title, help, action, children }: {
-  title: string; help?: string; action?: ComponentChildren; children: ComponentChildren;
+/** A note most people never need: an (i) next to a title that shows it on hover or keyboard focus, instead of a
+ *  line of grey text read on every visit. Screen readers get it as the icon's label. */
+export function InfoTip({ text }: { text: string }) {
+  return (
+    <span class="info-tip" tabIndex={0} role="img" aria-label={text}>
+      <Icon name="info" size={14} />
+      <span class="info-bubble" aria-hidden="true">{text}</span>
+    </span>
+  );
+}
+
+export function Section({ title, help, tip, action, children }: {
+  title: string; help?: string; tip?: string; action?: ComponentChildren; children: ComponentChildren;
 }) {
   return (
     <section class="section">
       <header>
-        <div><h2>{title}</h2>{help && <p class="muted">{help}</p>}</div>
+        <div><h2>{title}{tip && <InfoTip text={tip} />}</h2>{help && <p class="muted">{help}</p>}</div>
         {action}
       </header>
       {children}
@@ -57,12 +68,12 @@ export function Section({ title, help, action, children }: {
 }
 
 /** A labelled row: label + help on the left, control on the right (or below for wide controls). */
-export function Row({ label, help, children, wide }: {
-  label: string; help?: string; children: ComponentChildren; wide?: boolean;
+export function Row({ label, help, tip, children, wide }: {
+  label: string; help?: string; tip?: string; children: ComponentChildren; wide?: boolean;
 }) {
   return (
     <div class={`row${wide ? " wide" : ""}`}>
-      <div class="row-label"><div>{label}</div>{help && <div class="muted small">{help}</div>}</div>
+      <div class="row-label"><div>{label}{tip && <InfoTip text={tip} />}</div>{help && <div class="muted small">{help}</div>}</div>
       <div class="row-control">{children}</div>
     </div>
   );

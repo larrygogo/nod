@@ -1153,7 +1153,7 @@ fn tray_word(lang: &str, r: &Row) -> &'static str {
         "aborted" => w("已中止", "Stopped"),
         "stale" => w("已过期", "Outdated"),
         "out_of_scope" => w("不在范围内", "Out of scope"),
-        "dry-run" => w("试审结果", "Dry run"),
+        "dry-run" => w("未发出", "Not posted"),
         "posted" => w("已发布", "Posted"),
         _ => w("审查中", "Reviewing"),
     }

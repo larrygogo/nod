@@ -8,7 +8,7 @@ import { healthOf, recordHealth, usePluginHealth } from "../health";
 import { useStore } from "../app";
 import { Icon, Tile } from "../icons";
 import { t } from "../i18n";
-import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, errText, isAddress } from "../ui";
+import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, errText, isAddress, InfoTip } from "../ui";
 
 // ------------------------------------------------------------------ shared pieces
 
@@ -312,7 +312,7 @@ export function PluginsPage() {
       <div class="split-list pl-list">
         <header class="page-head"><h1>{t("pl.title")}</h1></header>
         <div class="scroll">
-          <Group title={t("pl.forges")} help={t("pl.forges_help")} action={<button class="icon-btn" title={t("pl.add_account")} aria-label={t("pl.add_account")} onClick={() => { setAdding(true); setShowPane(true); }}><Icon name="plus" /></button>}>
+          <Group title={t("pl.forges")} action={<button class="icon-btn" title={t("pl.add_account")} aria-label={t("pl.add_account")} onClick={() => { setAdding(true); setShowPane(true); }}><Icon name="plus" /></button>}>
             {list.map((a) => {
               const p = forgeKinds.find((k) => k.id === a.kind);
               return <Item key={`${a.id}|${a.kind}`} icon={p?.icon ?? "plugin"} name={p?.name ?? a.kind} sub={`${a.id}${hostOf(a) ? " · " + hostOf(a) : ""}`}
@@ -320,7 +320,7 @@ export function PluginsPage() {
             })}
             {adding && <div class="pl-item selected"><span class="tile-icon small"><Icon name="plus" size={14} /></span><span class="pl-name">{t("pl.add_account")}</span></div>}
           </Group>
-          <Group title={t("pl.engines")} help={t("pl.engines_help")}>
+          <Group title={t("pl.engines")}>
             <Folded more={t("pl.more_engines")} items={engines.map((p) => ({
               key: p.id, selected: isSel(`engine:${p.id}`),
               inUse: draft.review.engine === p.id || draft.review.fallback === p.id || rules.some((r) => r.engine === p.id),
@@ -333,7 +333,7 @@ export function PluginsPage() {
               sub={rules.length ? rules.map((r) => `${r.repo || "…"} → ${name(r.engine)}`).join(", ") : t("pl.rules_none")}
               selected={isSel("rules")} onClick={() => pick("rules")} />
           </Group>
-          <Group title={t("pl.channels")} help={t("pl.channels_help")}>
+          <Group title={t("pl.channels")}>
             <Folded more={t("pl.more_channels")} items={channels.map((p) => ({
               key: p.id, selected: isSel(`notify:${p.id}`), inUse: on.includes(p.id),
               node: <Item key={p.id} icon={p.icon} name={p.name} state={<On on={on.includes(p.id)} />}
@@ -700,7 +700,7 @@ function AddAccount({ kinds, taken, onDone }: { kinds: Plugin[]; taken: string[]
   return (
     <article class="pane">
       <header class="pane-head"><span class="tile-icon"><Icon name="plus" size={20} /></span>
-        <div class="grow"><h2>{t("pl.add_account")}</h2><div class="muted small">{t("pl.forges_help")}</div></div></header>
+        <div class="grow"><h2>{t("pl.add_account")}</h2></div></header>
       <div class="choices">
         {kinds.map((k) => (
           <button class={`choice${k.id === kind ? " selected" : ""}`} onClick={() => setKind(k.id)} aria-pressed={k.id === kind}>
@@ -734,7 +734,7 @@ function Rules({ engines }: { engines: Plugin[] }) {
   return (
     <article class="pane">
       <header class="pane-head"><Tile icon="rules" size={40} />
-        <div class="grow"><h2>{t("pl.per_repo")}</h2><div class="muted small">{t("pl.per_repo_help")}</div></div></header>
+        <div class="grow"><h2>{t("pl.per_repo")}<InfoTip text={t("pl.per_repo_help")} /></h2></div></header>
       <section class="pane-section">
         {/* say what happens now, not "None": every repository goes to the default engine; an example shows what a
             rule is for */}

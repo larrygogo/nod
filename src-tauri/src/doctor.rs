@@ -280,7 +280,7 @@ fn config_dir_problem(lang: &str, raw: &str, home: &std::path::Path) -> Option<S
     if same(&dir, home) {
         Some(l(
             lang,
-            "填的是用户目录，不是 Claude 的配置目录，Claude 在这里找不到登录。用终端里的账号就留空；用别的账号就填那个账号的配置目录",
+            "这是用户目录，不是 Claude 的配置目录。用终端里的账号就留空，用别的账号就填那个账号的配置目录",
             "This is your home folder, not a Claude config directory, so Claude finds no sign-in there. Leave it empty for the account you use in a terminal, or enter the other account's config directory",
         ))
     } else if !dir.is_dir() {
@@ -325,8 +325,8 @@ fn claude_check(c: &mut Ctx, claude: &str, cfg: &Config, live_claude: bool) {
                 format!("{claude:?} {}", l(lang, "没有找到", "not found")),
                 Some((
                     (
-                        "安装 Claude Code，或在设置里填写它的路径",
-                        "Install Claude Code, or set its path in Settings",
+                        "安装 Claude Code，或在插件设置里填写程序路径",
+                        "Install Claude Code, or set its program path in the plugin settings",
                     ),
                     FIX_INSTALL_CLAUDE,
                 )),
@@ -430,7 +430,7 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
                 Some(if network {
                     (
                         (
-                            "连不上，检查地址、网络或代理后重新检查",
+                            "连不上，检查地址、网络或代理后再试",
                             "Cannot connect; check the address, network or proxy, then check again",
                         ),
                         FIX_PLUGINS,
