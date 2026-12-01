@@ -22,7 +22,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("reason.closed_while_waiting", "等 CI 期间 PR 已合并或关闭，没有再发评审", "the PR was merged or closed while waiting for CI; no review was posted"),
     ("reason.own_pr", "这是你自己的 PR，GitHub 不允许 approve", "this is your own PR; GitHub does not allow approving it"),
     ("reason.not_open", "PR 已关闭或还是草稿", "PR is not open or is a draft"),
-    ("reason.approve_disabled", "「自动 approve」已关闭", "auto-approval is turned off (approve.mode = never)"),
+    ("reason.approve_disabled", "「自动 approve」已关闭", "Auto-approve is turned off"),
     ("reason.approve_repo", "这个仓库不在自动 approve 名单里", "this repository is not on the auto-approve list"),
     ("reason.engine_no_approve", "这个审查引擎隔离较弱，按设置不自动 approve", "this review engine is not isolated enough to approve (see its settings)"),
     ("reason.unseen", "AI 没有看到部分文件的改动", "the AI did not see the changes of some files"),

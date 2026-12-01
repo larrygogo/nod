@@ -734,7 +734,7 @@ function Rules({ engines }: { engines: Plugin[] }) {
   return (
     <article class="pane">
       <header class="pane-head"><Tile icon="rules" size={40} />
-        <div class="grow"><h2>{t("pl.per_repo")}<InfoTip text={t("pl.per_repo_help")} /></h2></div></header>
+        <div class="grow title-line"><h2>{t("pl.per_repo")}</h2><InfoTip text={t("pl.per_repo_help")} /></div></header>
       <section class="pane-section">
         {/* say what happens now, not "None": every repository goes to the default engine; an example shows what a
             rule is for */}

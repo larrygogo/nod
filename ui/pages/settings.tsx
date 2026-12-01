@@ -266,9 +266,9 @@ function Lists({ verb, value, onChange, repoHints, loginHints }: {
   );
   return (
     <div class="lists">
-      <p class="lists-sum">{line}</p>
+      <div class="title-line"><p class="lists-sum">{line}</p><InfoTip text={t("set.list_help")} /></div>
       <div class="lists-grid">
-        <span /><span class="muted small">{t("set.list.repo")}<InfoTip text={t("set.list_help")} /></span><span class="muted small">{t("set.list.author")}</span>
+        <span /><span class="muted small">{t("set.list.repo")}</span><span class="muted small">{t("set.list.author")}</span>
         <span class="lists-label">{t(`set.list.only_${verb}`)}</span>
         {field("repos", "repo", t("set.list.any_repo"))}{field("authors", "login", t("set.list.any_author"))}
         <span class="lists-label">{t(`set.list.never_${verb}`)}</span>

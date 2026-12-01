@@ -157,7 +157,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                   .ph(&l.t("留空：用终端里登录的账号", "Empty: the account you signed in with in a terminal"))
                   .help(l.t(
                       "只在想让 Nod 用另一个 Claude 账号时填：那个账号的配置目录（通常是 ~/.claude），不是用户目录。",
-                      "Only to use another Claude account: that account's config directory (CLAUDE_CONFIG_DIR, normally ~/.claude), not your home folder.",
+                      "Only to use another Claude account: that account's config directory (normally ~/.claude), not your home folder.",
                   )).opt(),
               f("review.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
           ],
@@ -173,12 +173,12 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读沙箱，不能联网", "Read-only sandbox, no network"))],
           "https://developers.openai.com/codex/cli"),
         p("antigravity", "engine", "Antigravity",
-          l.t("以只读的 plan 模式运行。没有系统沙箱保证只读，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only plan mode. Only the CLI itself keeps it read-only, with no OS sandbox behind it, so by default it comments but never approves; turn on the switch below to let it approve."),
+          l.t("Google 的 Antigravity CLI，以只读模式运行。没有系统沙箱保证只读，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only mode. No OS sandbox enforces that, so by default it comments but never approves; turn on the switch below to let it approve."),
           "antigravity",
           vec![
               f("review.antigravity.exe", l.t("程序路径", "Program"), "text").ph("agy").opt(),
               f("review.antigravity.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
-              f("review.antigravity.allow_approve", l.t("允许自动 approve（隔离较弱）", "Let its verdicts lead to auto-approval (weaker isolation; at your own risk)"), "bool").opt(),
+              f("review.antigravity.allow_approve", l.t("允许自动 approve（隔离较弱）", "Allow auto-approval (weaker isolation)"), "bool").opt(),
           ],
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("warn", l.t("无系统沙箱", "No OS sandbox"))],
           "https://antigravity.google/docs/cli"),
@@ -195,7 +195,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
         p("api", "engine", l.t("OpenAI 兼容 API", "OpenAI-compatible API").as_str(),
           l.t(
               "OpenAI、DeepSeek、通义千问、Ollama 等兼容接口。接口不支持工具调用时只看代码改动。",
-              "Any OpenAI-compatible service: OpenAI, DeepSeek, Qwen, OpenRouter, a local Ollama… The model reads the PR's code as it needs through read-only tools; an endpoint without tool support gets only the diff.",
+              "OpenAI, DeepSeek, Qwen, Ollama and other compatible services. An endpoint without tool calls reviews only the changes.",
           ),
           "api",
           vec![
@@ -216,7 +216,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
               f("notify.feishu.app_id", "App ID".into(), "text").ph("cli_…"),
               f("notify.feishu.app_secret", "App Secret".into(), "password"),
               f("notify.feishu.recipient", l.t("接收人", "Recipient"), "text").ph("you@example.com")
-                  .help(l.t("填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。", "Or type it: your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).")),
+                  .help(l.t("填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。", "Your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).")),
               f("notify.feishu.domain", l.t("开放平台地址", "Open platform URL"), "text")
                   .help(l.t("Lark 国际版填 https://open.larksuite.com", "Lark: https://open.larksuite.com")).opt(),
           ],
@@ -248,7 +248,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           vec![f("notify.slack.url", "Webhook".into(), "password").ph("https://hooks.slack.com/services/…")],
           vec![b("info", l.t("仅通知", "Notifications only"))], "https://api.slack.com/messaging/webhooks"),
         p("webhook", "notify", "Webhook",
-          l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Addresses of chat and push apps get their format automatically: Feishu, DingTalk, WeCom, Slack, Discord, Teams, Google Chat, Telegram, Bark, ServerChan, ntfy. Any other address gets Nod's JSON."),
+          l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Feishu, DingTalk, WeCom, Slack, Discord, Teams, Telegram and other common apps get their own message format; any other address gets JSON."),
           "webhook",
           vec![
               f("notify.webhook.url", l.t("地址", "URL"), "text").ph("https://"),

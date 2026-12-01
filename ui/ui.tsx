@@ -1,6 +1,6 @@
 // Small building blocks shared by every page.
 import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { createPortal } from "preact/compat";
 import { Icon } from "./icons";
 import { t } from "./i18n";
@@ -43,12 +43,35 @@ export function Card({ children, class: cls = "" }: { children: ComponentChildre
 }
 
 /** A note most people never need: an (i) next to a title that shows it on hover or keyboard focus, instead of a
- *  line of grey text read on every visit. Screen readers get it as the icon's label. */
+ *  line of grey text read on every visit. The pointer can move onto the note without losing it, Esc closes it, and
+ *  near the right edge it opens to the left so it is never cut off. Kept outside headings so a heading's name stays
+ *  short for screen readers; the button describes itself with the note. */
+let tipSeq = 0;
 export function InfoTip({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const [flip, setFlip] = useState(false);
+  const [id] = useState(() => `tip-${++tipSeq}`);
+  const bubble = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const el = bubble.current;
+    if (!open || !el) return;
+    // where it would end if it opened to the right (it starts 10px left of the icon); flip when that crosses the
+    // window or the pane that clips it
+    const end = el.parentElement!.getBoundingClientRect().left - 10 + el.offsetWidth;
+    let edge = window.innerWidth;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      if (getComputedStyle(p).overflowX !== "visible") { edge = Math.min(edge, p.getBoundingClientRect().right); break; }
+    }
+    setFlip(end > edge - 8);
+  }, [open]);
   return (
-    <span class="info-tip" tabIndex={0} role="img" aria-label={text}>
-      <Icon name="info" size={14} />
-      <span class="info-bubble" aria-hidden="true">{text}</span>
+    <span class={`info-tip${open ? " open" : ""}`} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" class="info-btn" aria-label={t("btn.more_info")} aria-describedby={id}
+        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
+        onKeyDown={(e) => { if (e.key === "Escape" && open) { e.stopPropagation(); setOpen(false); } }}>
+        <Icon name="info" size={14} />
+      </button>
+      <span ref={bubble} id={id} role="tooltip" class={`info-bubble${flip ? " flip" : ""}`}>{text}</span>
     </span>
   );
 }
@@ -59,7 +82,7 @@ export function Section({ title, help, tip, action, children }: {
   return (
     <section class="section">
       <header>
-        <div><h2>{title}{tip && <InfoTip text={tip} />}</h2>{help && <p class="muted">{help}</p>}</div>
+        <div><div class="title-line"><h2>{title}</h2>{tip && <InfoTip text={tip} />}</div>{help && <p class="muted">{help}</p>}</div>
         {action}
       </header>
       {children}
