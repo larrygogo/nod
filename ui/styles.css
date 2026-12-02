@@ -740,3 +740,8 @@ details.more-opts > .fields { margin-top: 10px; }
 /* a bridge over the gap, so the pointer can move from the icon onto the note */
 .info-bubble::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; height: 8px; }
 .info-tip.open .info-bubble { opacity: 1; visibility: visible; }
+
+.note .err-detail { margin: 4px 0 8px; }
+.note .err-detail summary { cursor: pointer; color: var(--text-2); font-size: 12px; }
+.note .err-detail p { margin: 4px 0 0; word-break: break-word; color: var(--text-2); }
+.note > div > p:first-child { margin: 0 0 6px; }

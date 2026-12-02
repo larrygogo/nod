@@ -359,7 +359,9 @@ export function PluginsPage() {
 
 /** Sign in with Nod's OAuth App: show a one-time code, open github.com/login/device, poll until the user approves.
  *  Same flow as GitHub Desktop and the GitHub CLI; nothing to paste back into Nod. */
-export function GithubSignIn({ account, usingToken, onSignedIn }: { account: Account; usingToken: boolean; onSignedIn?: () => void }) {
+export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
+  account: Account; usingToken: boolean; onSignedIn?: () => void; onSession?: (signedIn: boolean) => void;
+}) {
   const [session, setSession] = useState<GithubSession | null>(null);
   const [code, setCode] = useState<DeviceCode | null>(null);
   const [copied, setCopied] = useState(false);
@@ -369,7 +371,7 @@ export function GithubSignIn({ account, usingToken, onSignedIn }: { account: Acc
   const run = useRef(0);
   const key = `${account.id}|${account.url}|${String(account.settings?.client_id ?? "")}`;
 
-  const refresh = () => api.githubSession(account).then(setSession).catch((e) => setErr(errText(e)));
+  const refresh = () => api.githubSession(account).then((s) => { setSession(s); onSession?.(s.signed_in); }).catch((e) => setErr(errText(e)));
   // a new address or client ID is a different sign-in: stop a pending one and show the code screen no longer
   useEffect(() => { refresh(); return () => { run.current++; setCode(null); setBusy(false); }; }, [key]);
 

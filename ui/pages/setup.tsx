@@ -129,6 +129,11 @@ export function Setup() {
     // without a model call (no usage spent, nothing left running when you switch again); "Check" does the full one
     if (step === 1 && engine && engineReady) runCheck(() => api.checkPlugin(draft, "engine", engine.id, [], false), true);
   }, [step, engine?.id]);
+  // the platform step checks by itself too once there is something to check with: a GitHub sign-in (see GithubSignIn's
+  // onSession) or a token filled in earlier, as when coming back from the next step
+  useEffect(() => {
+    if (step === 0 && acc?.token) runCheck(() => api.checkPlugin(draft, "forge", acc.id));
+  }, [step, acc?.id]);
   const allOk = checks?.every((c) => c.ok);
   // Only Claude's full check calls the model to see the sign-in; the quick one stops at "installed". Codex and the API
   // check their sign-in either way; Antigravity's and Kimi Code's sign-in is not checked at all.
@@ -167,7 +172,8 @@ export function Setup() {
             })}>{forge?.id === p.id && acc && (p.id === "github"
               // GitHub: signing in is the usual way, so it comes first; Enterprise and a token are for the few who need them
               ? <>
-                <GithubSignIn account={acc} usingToken={!!acc.token} onSignedIn={() => runCheck(() => api.checkPlugin(draft, "forge", acc.id))} />
+                <GithubSignIn account={acc} usingToken={!!acc.token} onSignedIn={() => runCheck(() => api.checkPlugin(draft, "forge", acc.id))}
+                  onSession={(on) => { if (on) runCheck(() => api.checkPlugin(draft, "forge", acc.id)); }} />
                 <PluginFields p={p} more={t("ob.gh_more")} openIfSet get={(k) => getPath(acc, k)} set={(k, v) => edit((c) => setPath(c.forges![0], k, v))} />
               </>
               : <PluginFields p={p} get={(k) => getPath(acc, k)} set={(k, v) => edit((c) => setPath(c.forges![0], k, v))} />)}</Choice>)}
