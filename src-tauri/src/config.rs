@@ -179,6 +179,9 @@ pub struct ApiEngine {
     pub model: String,
     /// Stored in the system keychain; only kept here when the keychain is unavailable.
     pub key: String,
+    /// A JSON object merged into every request (`{"temperature": 0.2, "top_p": 0.9}`); a `null` value takes a
+    /// default out (`{"temperature": null}`). Empty: the defaults alone.
+    pub params: String,
     /// No longer used: the engine finds the model's context by itself. Still read so that settings files of 0.1.x
     /// load; never written.
     #[serde(skip_serializing)]
@@ -191,8 +194,34 @@ impl Default for ApiEngine {
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
             key: String::new(),
+            params: String::new(),
             max_diff_kb: 0,
         }
+    }
+}
+
+/// Request fields the API engine fills in itself; `review.api.params` cannot set them.
+pub const API_RESERVED: [&str; 5] = ["model", "messages", "tools", "tool_choice", "stream"];
+
+impl ApiEngine {
+    /// `params` read as a JSON object (empty when it is empty).
+    pub fn extra(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        if self.params.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        let v: serde_json::Value = serde_json::from_str(&self.params)
+            .map_err(|e| anyhow!("review.api.params is not valid JSON: {e}"))?;
+        let serde_json::Value::Object(m) = v else {
+            return Err(anyhow!(
+                "review.api.params must be a JSON object, like {{\"temperature\": 0.2}}"
+            ));
+        };
+        if let Some(k) = m.keys().find(|k| API_RESERVED.contains(&k.as_str())) {
+            return Err(anyhow!(
+                "review.api.params cannot set {k:?}: Nod fills it in itself"
+            ));
+        }
+        Ok(m)
     }
 }
 
@@ -619,6 +648,9 @@ impl Config {
         }
         if !(1..=16).contains(&r.concurrency) {
             errs.push("review.concurrency must be between 1 and 16".into());
+        }
+        if let Err(e) = r.api.extra() {
+            errs.push(e.to_string());
         }
         if self.daemon.poll_seconds < 10.0 {
             errs.push(
@@ -1057,6 +1089,21 @@ allow_approve = true
         let out = toml::to_string(&c).unwrap();
         assert!(!out.contains("gemini") && out.contains("[review.antigravity]"));
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn extra_api_parameters_must_be_an_object_without_nods_own_fields() {
+        let with = |p: &str| {
+            let mut c = Config::default();
+            c.review.api.params = p.into();
+            c.validate()
+        };
+        assert!(with("").is_ok());
+        assert!(with(r#"{"temperature": null, "top_p": 0.9}"#).is_ok());
+        assert!(with("[1]").is_err());
+        assert!(with("{temperature: 1}").is_err());
+        let e = with(r#"{"messages": []}"#).unwrap_err().to_string();
+        assert!(e.contains("review.api.params cannot set \"messages\""));
     }
 
     /// 0.1.x wrote `max_diff_kb`; such a file still loads, and the key is not written again.
