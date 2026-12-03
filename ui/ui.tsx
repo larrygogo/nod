@@ -1,6 +1,6 @@
 // Small building blocks shared by every page.
 import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { createPortal } from "preact/compat";
 import { Icon } from "./icons";
 import { t } from "./i18n";
@@ -42,13 +42,61 @@ export function Card({ children, class: cls = "" }: { children: ComponentChildre
   return <section class={`card ${cls}`}>{children}</section>;
 }
 
-export function Section({ title, help, action, children }: {
-  title: string; help?: string; action?: ComponentChildren; children: ComponentChildren;
+/** A note most people never need: an (i) next to a title that shows it on hover or keyboard focus, instead of a
+ *  line of grey text read on every visit. The pointer can move onto the note without losing it, Esc closes it, and
+ *  near the right edge it opens to the left so it is never cut off. Kept outside headings so a heading's name stays
+ *  short for screen readers; the button describes itself with the note. */
+let tipSeq = 0;
+export function InfoTip({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const [flip, setFlip] = useState(false);
+  const [up, setUp] = useState(false);
+  const [id] = useState(() => `tip-${++tipSeq}`);
+  const bubble = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const el = bubble.current;
+    if (!open || !el) return;
+    // where it would end if it opened right and down (it starts 10px left of the icon, 6px below it); open the other
+    // way when that crosses the window or the pane that clips it
+    const icon = el.parentElement!.getBoundingClientRect();
+    let right = window.innerWidth, bottom = window.innerHeight;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.overflowX !== "visible" || s.overflowY !== "visible") {
+        const r = p.getBoundingClientRect();
+        right = Math.min(right, r.right); bottom = Math.min(bottom, r.bottom);
+        break;
+      }
+    }
+    setFlip(icon.left - 10 + el.offsetWidth > right - 8);
+    setUp(icon.bottom + 6 + el.offsetHeight > bottom - 8 && icon.top - 6 - el.offsetHeight > 0);
+  }, [open]);
+  // Esc closes it however it was opened, pointer included (a layout effect, so the listener is there as soon as the
+  // note shows, not a frame later)
+  useLayoutEffect(() => {
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [open]);
+  return (
+    <span class={`info-tip${open ? " open" : ""}`} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" class="info-btn" aria-label={t("btn.more_info")} aria-describedby={id}
+        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}>
+        <Icon name="info" size={14} />
+      </button>
+      <span ref={bubble} id={id} role="tooltip" class={`info-bubble${flip ? " flip" : ""}${up ? " up" : ""}`}>{text}</span>
+    </span>
+  );
+}
+
+export function Section({ title, help, tip, action, children }: {
+  title: string; help?: string; tip?: string; action?: ComponentChildren; children: ComponentChildren;
 }) {
   return (
     <section class="section">
       <header>
-        <div><h2>{title}</h2>{help && <p class="muted">{help}</p>}</div>
+        <div><div class="title-line"><h2>{title}</h2>{tip && <InfoTip text={tip} />}</div>{help && <p class="muted">{help}</p>}</div>
         {action}
       </header>
       {children}
@@ -57,12 +105,12 @@ export function Section({ title, help, action, children }: {
 }
 
 /** A labelled row: label + help on the left, control on the right (or below for wide controls). */
-export function Row({ label, help, children, wide }: {
-  label: string; help?: string; children: ComponentChildren; wide?: boolean;
+export function Row({ label, help, tip, children, wide }: {
+  label: string; help?: string; tip?: string; children: ComponentChildren; wide?: boolean;
 }) {
   return (
     <div class={`row${wide ? " wide" : ""}`}>
-      <div class="row-label"><div>{label}</div>{help && <div class="muted small">{help}</div>}</div>
+      <div class="row-label"><div>{label}{tip && <InfoTip text={tip} />}</div>{help && <div class="muted small">{help}</div>}</div>
       <div class="row-control">{children}</div>
     </div>
   );

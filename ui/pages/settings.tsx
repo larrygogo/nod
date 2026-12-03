@@ -4,7 +4,7 @@ import { api } from "../api";
 import { Icon } from "../icons";
 import { getTheme, setTheme, useStore, useUpdate, type Theme } from "../app";
 import { ago, setLang, t } from "../i18n";
-import { Card, TagInput, cleanLogin, cleanRepo, Note, Row, Section, Segmented, Select, Switch, TextInput, Button } from "../ui";
+import { Card, TagInput, cleanLogin, cleanRepo, Note, Row, Section, Segmented, Select, Switch, TextInput, Button, InfoTip } from "../ui";
 
 /** One side of an always-approve rule: typed freely, checked and tidied (a pasted link becomes owner/repo) when the
  *  field is left. Empty means "any". */
@@ -125,7 +125,7 @@ export function SettingsPage() {
 
       {tab === "general" && <Section title={t("set.general")}>
         <Card>
-          <Row label={t("set.language")} help={t("set.language_help")}>
+          <Row label={t("set.language")} tip={t("set.language_help")}>
             <Select value={draft.language} options={[["zh-CN", "简体中文"], ["en", "English"]]}
               onChange={(v) => { setLang(v); edit((c) => { c.language = v; }); }} />
           </Row>
@@ -133,7 +133,7 @@ export function SettingsPage() {
             <Segmented value={theme} onChange={(v) => { setTheme(v as Theme); setThemeState(v as Theme); }}
               options={[["system", t("set.theme.system")], ["light", t("set.theme.light")], ["dark", t("set.theme.dark")]]} />
           </Row>
-          <Row label={t("set.autostart")} help={t("set.autostart_help")}>
+          <Row label={t("set.autostart")}>
             <Switch on={ov.autostart} label={t("set.autostart")} onChange={async (v) => {
               try { await api.autostart(v); } catch (e) { toast(String(e), "bad"); }
               await refresh();
@@ -144,18 +144,18 @@ export function SettingsPage() {
 
       {/* What happens to a PR, in order: whether it is reviewed (AI review and comments), then whether an approval
           is added on top. Two rule sets, one page. */}
-      {tab === "review" && <Section title={t("set.scope")} help={t("set.scope_help")}>
+      {tab === "review" && <Section title={t("set.scope")} tip={t("set.scope_help")}>
         <Card>
           <Lists verb="review" repoHints={repoHints} loginHints={loginHints} value={{
             repos: draft.scope.repos, authors: draft.scope.authors ?? [],
             exclude_repos: draft.scope.exclude_repos, exclude_authors: draft.scope.exclude_authors ?? [],
           }} onChange={(k, v) => edit((c) => { c.scope[k] = v; })} />
-          <Row label={t("set.scope.team")} help={t("set.scope.team_help")}>
+          <Row label={t("set.scope.team")} tip={t("set.scope.team_help")}>
             <Switch on={draft.scope.team_requests} label={t("set.scope.team")} onChange={(v) => edit((c) => { c.scope.team_requests = v; })} /></Row>
         </Card>
       </Section>}
 
-      {tab === "review" && <Section title={t("set.approve")} help={t("set.approve_help")}>
+      {tab === "review" && <Section title={t("set.approve")}>
         <Card>
           <Row label={t("set.approve.on")} help={t("set.approve.on_help")}>
             <Switch on={draft.approve.mode !== "never"} label={t("set.approve.on")}
@@ -166,7 +166,7 @@ export function SettingsPage() {
             <Lists verb="approve" repoHints={repoHints} loginHints={loginHints} value={draft.approve}
               onChange={(k, v) => edit((c) => { c.approve[k] = v; })} />
             <Row label={t("set.ci_wait")}>{num((c) => c.review.ci_wait_max_min, (c, v) => { c.review.ci_wait_max_min = v; })}</Row>
-            <Row label={t("set.ci_grace")} help={t("set.ci_grace_help")}>{num((c) => c.review.ci_none_grace_min, (c, v) => { c.review.ci_none_grace_min = v; })}</Row>
+            <Row label={t("set.ci_grace")} tip={t("set.ci_grace_help")}>{num((c) => c.review.ci_none_grace_min, (c, v) => { c.review.ci_none_grace_min = v; })}</Row>
           </>}
         </Card>
       </Section>}
@@ -188,7 +188,7 @@ export function SettingsPage() {
 
       {tab === "review" && <Section title={t("set.footer")}>
         <Card>
-          <Row label={t("set.footer")} help={t("set.footer_help")}>
+          <Row label={t("set.footer")}>
             <Switch on={draft.review.footer_enabled !== false} label={t("set.footer")}
               onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />
           </Row>
@@ -266,7 +266,7 @@ function Lists({ verb, value, onChange, repoHints, loginHints }: {
   );
   return (
     <div class="lists">
-      <p class="lists-sum">{line}</p>
+      <div class="title-line"><p class="lists-sum">{line}</p><InfoTip text={t("set.list_help")} /></div>
       <div class="lists-grid">
         <span /><span class="muted small">{t("set.list.repo")}</span><span class="muted small">{t("set.list.author")}</span>
         <span class="lists-label">{t(`set.list.only_${verb}`)}</span>
@@ -274,7 +274,6 @@ function Lists({ verb, value, onChange, repoHints, loginHints }: {
         <span class="lists-label">{t(`set.list.never_${verb}`)}</span>
         {field("exclude_repos", "repo", t("set.list.none"))}{field("exclude_authors", "login", t("set.list.none"))}
       </div>
-      <p class="muted small">{t("set.list_help")}</p>
     </div>
   );
 }

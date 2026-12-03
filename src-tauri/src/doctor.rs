@@ -166,7 +166,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
                         "Cannot reach GitHub; check the network, then check again",
                     )
                 } else {
-                    ("令牌无效或权限不够（需要 repo），在插件页重新填写", "The token is invalid or lacks the repo scope; enter it again on the plugin page")
+                    ("令牌无效或权限不够（需要 repo），在「插件」页重新填写", "The token is invalid or lacks the repo scope; enter it again on the plugin page")
                 };
                 c.push(
                     "github",
@@ -192,7 +192,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
             ),
             Some((
                 (
-                    "在插件页填写 Client ID",
+                    "在「插件」页填写 Client ID",
                     "Fill in the Client ID on the GitHub plugin page",
                 ),
                 FIX_PLUGINS,
@@ -209,7 +209,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
             l(lang, "还没有登录", "not signed in"),
             Some((
                 (
-                    "在插件页点「登录 GitHub」",
+                    "在「插件」页点「登录 GitHub」",
                     "Click \"Sign in to GitHub\" on the GitHub plugin page",
                 ),
                 FIX_PLUGINS,
@@ -234,7 +234,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
                 (
                     l(lang, "登录已失效", "the sign-in is no longer valid"),
                     (
-                        "在插件页的 GitHub 里重新登录",
+                        "在「插件」页的 GitHub 里重新登录",
                         "Sign in again on the GitHub plugin page",
                     ),
                 )
@@ -242,7 +242,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
                 (
                     crate::util::truncate(&msg, 200),
                     (
-                        "在插件页的 GitHub 里重新登录",
+                        "在「插件」页的 GitHub 里重新登录",
                         "Sign in again on the GitHub plugin page",
                     ),
                 )
@@ -280,8 +280,8 @@ fn config_dir_problem(lang: &str, raw: &str, home: &std::path::Path) -> Option<S
     if same(&dir, home) {
         Some(l(
             lang,
-            "填的是用户目录，不是 Claude 的配置目录，Claude 在这里找不到登录。用终端里的账号就留空；用别的账号就填那个账号的配置目录",
-            "This is your home folder, not a Claude config directory, so Claude finds no sign-in there. Leave it empty for the account you use in a terminal, or enter the other account's config directory",
+            "这是用户目录，不是 Claude 的配置目录。用终端里的账号就留空，用别的账号就填那个账号的配置目录",
+            "This is your home folder, not a Claude config directory. Leave it empty for the account you use in a terminal, or enter the other account's config directory",
         ))
     } else if !dir.is_dir() {
         Some(format!(
@@ -325,8 +325,8 @@ fn claude_check(c: &mut Ctx, claude: &str, cfg: &Config, live_claude: bool) {
                 format!("{claude:?} {}", l(lang, "没有找到", "not found")),
                 Some((
                     (
-                        "安装 Claude Code，或在设置里填写它的路径",
-                        "Install Claude Code, or set its path in Settings",
+                        "安装 Claude Code，或在插件设置里填写程序路径",
+                        "Install Claude Code, or set its program path in the plugin settings",
                     ),
                     FIX_INSTALL_CLAUDE,
                 )),
@@ -430,7 +430,7 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
                 Some(if network {
                     (
                         (
-                            "连不上，检查地址、网络或代理后重新检查",
+                            "连不上，检查地址、网络或代理后再试",
                             "Cannot connect; check the address, network or proxy, then check again",
                         ),
                         FIX_PLUGINS,
