@@ -125,21 +125,21 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           vec![
               f("url", l.t("Enterprise 地址", "Enterprise address"), "text").ph(&l.t("github.com 留空", "empty for github.com")).opt(),
               f("settings.client_id", l.t("Enterprise Client ID", "Enterprise client ID"), "text").ph("Ov23li…").opt(),
-              f("token", l.t("个人访问令牌（可选）", "Personal access token (optional)"), "password").ph("ghp_…")
+              f("token", l.t("个人访问令牌", "Personal access token"), "password").ph("ghp_…")
                   .help(l.t("填了就不用登录。需要 repo 权限。", "Replaces the sign-in. Needs the repo scope.")).opt(),
           ],
           vec![], "https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/authorizing-oauth-apps"),
         p("gitee", "forge", "Gitee",
-          l.t("需要私人令牌。Gitee 不支持撤销已给出的通过。", "Gitee (gitee.com). Needs a personal access token. Gitee does not let a reviewer withdraw an approval."),
+          l.t("用私人令牌连接 Gitee。", "Connects to Gitee with a personal access token."),
           "gitee",
           vec![
               f("token", l.t("私人令牌", "Personal access token"), "password")
                   .help(l.t("在「设置 → 私人令牌」生成，勾选 user_info、projects、pull_requests。", "Generate it under Settings → Personal access tokens with user_info, projects and pull_requests.")),
-              f("url", l.t("地址（gitee.com 留空）", "Address (empty for gitee.com)"), "text").ph("https://gitee.com"),
+              f("url", l.t("地址", "Address"), "text").ph("https://gitee.com"),
           ],
-          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("通过后无法撤销", "Approvals cannot be withdrawn"))], &doc("forges")),
+          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("approve 后无法撤回", "Approvals cannot be withdrawn"))], &doc("forges")),
         p("gitea", "forge", "Gitea / Forgejo",
-          l.t("自建 Gitea / Forgejo（含 Codeberg），需要访问令牌。", "Self-hosted Gitea or Forgejo (Codeberg too). Needs an access token."),
+          l.t("自建 Gitea / Forgejo（含 Codeberg），需要访问令牌。", "Connects to self-hosted Gitea or Forgejo, or Codeberg, with an access token."),
           "gitea",
           vec![
               f("url", l.t("地址", "Address"), "text").ph("https://gitea.example.com"),
@@ -149,59 +149,60 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &doc("forges")),
         // ------------------------------------------------------------ review engines
         p("claude", "engine", "Claude Code",
-          l.t("用你自己的 Claude 订阅，只开放只读工具。", "Anthropic's Claude Code on your own subscription, with only the read-only Read, Grep and Glob tools."),
+          l.t("用你自己的 Claude 订阅。", "Anthropic's Claude Code on your own subscription."),
           "claude",
           vec![
-              f("review.claude", l.t("claude 程序", "claude program"), "text").ph("claude").opt(),
-              f("review.claude_config_dir", l.t("配置目录（留空即可）", "Config directory (leave empty)"), "text")
-                  .ph(&l.t("留空：用你在终端里登录的账号", "Empty: the account you signed in with in a terminal"))
+              f("review.claude", l.t("程序路径", "Program"), "text").ph("claude").opt(),
+              f("review.claude_config_dir", l.t("Claude 配置目录", "Claude config directory"), "text")
+                  .ph(&l.t("留空：用终端里登录的账号", "Empty: the account you signed in with in a terminal"))
                   .help(l.t(
-                      "只有想让 Nod 用另一个 Claude 账号时才填：填那个账号的配置目录（相当于 CLAUDE_CONFIG_DIR，平时是 ~/.claude），不是用户目录。",
-                      "Only to use another Claude account: that account's config directory (CLAUDE_CONFIG_DIR, normally ~/.claude), not your home folder.",
+                      "只在想让 Nod 用另一个 Claude 账号时填：那个账号的配置目录（通常是 ~/.claude），不是用户目录。",
+                      "Only to use another Claude account: that account's config directory (normally ~/.claude), not your home folder.",
                   )).opt(),
-              f("review.model", l.t("模型（留空用默认）", "Model (empty = default)"), "text").opt(),
+              f("review.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
           ],
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
           "https://docs.claude.com/en/docs/claude-code/setup"),
         p("codex", "engine", "OpenAI Codex",
-          l.t("在只读沙箱里运行：不能改文件、不能联网。", "OpenAI's Codex CLI in its read-only OS sandbox: reads files and runs read-only commands; no writes, no network."),
+          l.t("用你自己的 OpenAI 账号，在系统只读沙箱里运行。", "OpenAI's Codex CLI on your own account, in its read-only OS sandbox."),
           "openai",
           vec![
-              f("review.codex.exe", l.t("codex 程序", "codex program"), "text").ph("codex").opt(),
-              f("review.codex.model", l.t("模型（留空用默认）", "Model (empty = default)"), "text").opt(),
+              f("review.codex.exe", l.t("程序路径", "Program"), "text").ph("codex").opt(),
+              f("review.codex.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
           ],
-          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("系统沙箱只读", "Read-only OS sandbox"))],
+          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读沙箱，不能联网", "Read-only sandbox, no network"))],
           "https://developers.openai.com/codex/cli"),
         p("antigravity", "engine", "Antigravity",
-          l.t("Google Antigravity CLI，以只读的 plan 模式运行。只读靠它自己守规矩，没有系统沙箱兜底，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only plan mode. Only the CLI itself keeps it read-only, with no OS sandbox behind it, so by default it comments but never approves; turn on the switch below to let it approve."),
+          l.t("Google 的 Antigravity CLI，以只读模式运行。没有系统沙箱保证只读，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only mode. No OS sandbox enforces that, so by default it comments but never approves; turn on the switch below to let it approve."),
           "antigravity",
           vec![
-              f("review.antigravity.exe", l.t("agy 程序", "agy program"), "text").ph("agy").opt(),
-              f("review.antigravity.model", l.t("模型（留空用默认）", "Model (empty = default)"), "text").opt(),
-              f("review.antigravity.allow_approve", l.t("允许触发自动 approve（隔离较弱）", "Let its verdicts lead to auto-approval (weaker isolation; at your own risk)"), "bool").opt(),
+              f("review.antigravity.exe", l.t("程序路径", "Program"), "text").ph("agy").opt(),
+              f("review.antigravity.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
+              f("review.antigravity.allow_approve", l.t("允许自动 approve（隔离较弱）", "Allow auto-approval (weaker isolation)"), "bool").opt(),
           ],
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("warn", l.t("无系统沙箱", "No OS sandbox"))],
           "https://antigravity.google/docs/cli"),
         p("kimi", "engine", "Kimi Code",
-          l.t("月之暗面的 Kimi Code CLI，只给它 Read、Grep、Glob 三个只读工具。", "Moonshot's Kimi Code CLI with only three read-only tools: Read, Grep and Glob."),
+          l.t("用你自己的 Kimi Code 账号。", "Moonshot's Kimi Code CLI on your own account."),
           "kimi",
           vec![
-              f("review.kimi.exe", l.t("kimi 程序", "kimi program"), "text").ph("kimi").opt(),
-              f("review.kimi.model", l.t("模型（Kimi Code 配置里的别名，留空用默认）", "Model (an alias from Kimi Code's config; empty = default)"), "text").opt(),
+              f("review.kimi.exe", l.t("程序路径", "Program"), "text").ph("kimi").opt(),
+              f("review.kimi.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default"))
+                  .help(l.t("填 Kimi Code 配置里的模型别名。", "An alias from Kimi Code's config.")).opt(),
           ],
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
           "https://moonshotai.github.io/kimi-code/"),
         p("api", "engine", l.t("OpenAI 兼容 API", "OpenAI-compatible API").as_str(),
           l.t(
-              "OpenAI、DeepSeek、通义千问、Ollama 等兼容接口。模型用只读工具按需读这个 PR 的代码；接口不支持工具时只看 diff。",
-              "Any OpenAI-compatible service: OpenAI, DeepSeek, Qwen, OpenRouter, a local Ollama… The model reads the PR's code as it needs through read-only tools; an endpoint without tool support gets only the diff.",
+              "OpenAI、DeepSeek、通义千问、Ollama 等兼容接口。接口不支持工具调用时只看代码改动。",
+              "OpenAI, DeepSeek, Qwen, Ollama and other compatible services. An endpoint without tool calls reviews only the changes.",
           ),
           "api",
           vec![
               f("review.api.base_url", l.t("接口地址", "Base URL"), "text").ph("https://api.deepseek.com/v1")
                   .help(l.t("Ollama 填 http://localhost:11434/v1", "For Ollama: http://localhost:11434/v1")),
               f("review.api.model", l.t("模型", "Model"), "text").ph("deepseek-chat"),
-              f("review.api.key", l.t("API 密钥（本地模型可留空）", "API key (may be empty for local models)"), "password"),
+              f("review.api.key", l.t("API 密钥", "API key"), "password").ph(&l.t("本地模型可留空", "May be empty for local models")),
           ],
           vec![b("good", l.t("按需读仓库（只读）", "Reads the repository as needed (read-only)")), b("good", l.t("不执行命令", "Runs no commands"))], ""),
         // ------------------------------------------------------------ notifications
@@ -209,25 +210,25 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           l.t("审查完成或出错时弹系统通知，点击打开 PR。", "A desktop notification when a review is posted or something fails; click it to open the PR."),
           "bell", vec![], vec![], ""),
         p("feishu", "notify", l.t("飞书应用", "Feishu / Lark app").as_str(),
-          l.t("每个 PR 一张卡片，原地刷新，可直接通过。点「连接飞书」选一个自己的飞书应用或新建一个。", "One card per PR, updated in place, with an Approve now button. Connect Feishu to pick one of your Feishu apps or create one."),
+          l.t("每个 PR 一张卡片，原地刷新。", "One card per PR, updated in place."),
           "feishu",
           vec![
               f("notify.feishu.app_id", "App ID".into(), "text").ph("cli_…"),
               f("notify.feishu.app_secret", "App Secret".into(), "password"),
               f("notify.feishu.recipient", l.t("接收人", "Recipient"), "text").ph("you@example.com")
-                  .help(l.t("也可以手动填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。", "Or type it: your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).")),
+                  .help(l.t("填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。", "Your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).")),
               f("notify.feishu.domain", l.t("开放平台地址", "Open platform URL"), "text")
                   .help(l.t("Lark 国际版填 https://open.larksuite.com", "Lark: https://open.larksuite.com")).opt(),
           ],
-          vec![b("good", l.t("可直接通过", "Approve from chat"))], &doc("feishu-setup")),
+          vec![b("good", l.t("可在卡片上直接通过", "Approve from the card"))], &doc("feishu-setup")),
         p("feishu_bot", "notify", l.t("飞书群机器人", "Feishu / Lark group bot").as_str(),
-          l.t("群里的自定义机器人，粘贴它的 Webhook 地址即可，不用建应用。", "A group's custom bot: paste its webhook address, no app needed."),
+          l.t("群里的自定义机器人，粘贴它的 Webhook 地址即可，不用建应用。", "Paste a group custom bot's webhook address; no app needed."),
           "feishu",
           vec![
               f("notify.feishu_bot.url", "Webhook".into(), "password").ph("https://open.feishu.cn/open-apis/bot/v2/hook/…"),
               f("notify.feishu_bot.secret", l.t("签名校验密钥（可选）", "Signature secret (optional)"), "password"),
           ],
-          vec![b("info", l.t("只读通知", "Notifications only"))], ""),
+          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
         p("dingtalk", "notify", l.t("钉钉", "DingTalk").as_str(),
           l.t("群自定义机器人，建议开启加签。", "A custom group robot. Choose the signing (加签) security setting."),
           "dingtalk",
@@ -235,23 +236,23 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
               f("notify.dingtalk.url", "Webhook".into(), "password").ph("https://oapi.dingtalk.com/robot/send?access_token=…"),
               f("notify.dingtalk.secret", l.t("加签密钥（SEC 开头）", "Signing secret (starts with SEC)"), "password"),
           ],
-          vec![b("info", l.t("只读通知", "Notifications only"))], ""),
+          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
         p("wecom", "notify", l.t("企业微信", "WeCom").as_str(),
           l.t("群机器人的 Webhook 地址。", "A group robot: group settings → robots → add, then copy its webhook address."),
           "wecom",
           vec![f("notify.wecom.url", "Webhook".into(), "password").ph("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…")],
-          vec![b("info", l.t("只读通知", "Notifications only"))], ""),
+          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
         p("slack", "notify", "Slack",
           l.t("Slack 的 Incoming Webhook。", "A Slack incoming webhook."),
           "slack",
           vec![f("notify.slack.url", "Webhook".into(), "password").ph("https://hooks.slack.com/services/…")],
-          vec![b("info", l.t("只读通知", "Notifications only"))], "https://api.slack.com/messaging/webhooks"),
+          vec![b("info", l.t("仅通知", "Notifications only"))], "https://api.slack.com/messaging/webhooks"),
         p("webhook", "notify", "Webhook",
-          l.t("填聊天或推送应用的 Webhook 地址会自动用它的格式：飞书、钉钉、企业微信、Slack、Discord、Teams、Google Chat、Telegram、Bark、Server酱、ntfy。其他地址收到 Nod 的 JSON。", "Addresses of chat and push apps get their format automatically: Feishu, DingTalk, WeCom, Slack, Discord, Teams, Google Chat, Telegram, Bark, ServerChan, ntfy. Any other address gets Nod's JSON."),
+          l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Feishu, DingTalk, WeCom, Slack, Discord, Teams, Telegram and other common apps get their own message format; any other address gets JSON."),
           "webhook",
           vec![
               f("notify.webhook.url", l.t("地址", "URL"), "text").ph("https://"),
-              f("notify.webhook.secret", l.t("签名密钥（可选；飞书、钉钉用作它们的签名）", "Signing secret (optional)"), "password"),
+              f("notify.webhook.secret", l.t("签名密钥（可选）", "Signing secret (optional)"), "password"),
           ],
           vec![], &format!("{DOCS}/webhook.md")),
     ];
@@ -293,7 +294,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                 b(
                     "warn",
                     l.t(
-                        "隔离未声明，不自动 approve",
+                        "未声明隔离，不会自动 approve",
                         "Isolation not declared; never approves",
                     ),
                 )

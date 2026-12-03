@@ -303,8 +303,11 @@ function MoreMenu({ items }: { items: { label: string; icon: string; danger?: bo
 }
 
 export function Detail({ r }: { r: Row }) {
-  const { catalog, toast, refresh } = useStore();
+  const { catalog, toast, refresh, go } = useStore();
   const waiting = r.status === "retry" && r.wait_until > 0;
+  // not reviewed this time: reviewing again is the way forward, approving without a review is the exception
+  const unreviewed = r.status === "failed" || waiting;
+  const checkEngine = <Button small onClick={() => go("plugins", `__plugin:engine:${r.engine}`)}>{t("rv.check_engine")}</Button>;
   const [confirm, setConfirm] = useState<"" | "approve" | "withdraw">("");
   const [sent, setSent] = useState(false);
   useEffect(() => { setConfirm(""); setSent(false); }, [r.key, r.head, r.status]);
@@ -333,8 +336,10 @@ export function Detail({ r }: { r: Row }) {
   const latest = r.rounds[0];
   const earlier = r.rounds.slice(1);
   // the main button: approve when that is possible, else review again; the rest go in "⋯"
+  const againFirst = unreviewed && canAgain;
   const more = [
-    ...(canAgain && canApprove ? [{ label: t("rv.again"), icon: "refresh", onClick: again }] : []),
+    ...(againFirst && canApprove ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
+    ...(!againFirst && canAgain && canApprove ? [{ label: t("rv.again"), icon: "refresh", onClick: again }] : []),
     ...(canWithdraw ? [{ label: t("rv.withdraw"), icon: "x", danger: true, onClick: () => setConfirm("withdraw") }] : []),
   ];
   return (
@@ -360,10 +365,10 @@ export function Detail({ r }: { r: Row }) {
             {r.engine && <span><Tile icon={engineIcon} size={18} /> {pname(r.engine)}</span>}
           </div>
           <div class="detail-actions">
-            {canApprove && (
-              <Button small kind="primary" icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
+            {canApprove && !againFirst && (
+              <Button small icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
             )}
-            {!canApprove && canAgain && <Button small icon="refresh" onClick={again}>{t("rv.again")}</Button>}
+            {(againFirst || !canApprove) && canAgain && <Button small icon="refresh" onClick={again}>{t("rv.again")}</Button>}
             <MoreMenu items={more} />
           </div>
         </div>
@@ -383,8 +388,14 @@ export function Detail({ r }: { r: Row }) {
         <Note>{t(r.commented ? "rv.closed_commented" : r.earlier_approved ? "rv.not_posted_earlier" : "rv.not_posted", { sha: r.sha })}</Note>
       )}
       {r.action_msg && !r.direct_busy && r.status !== "direct_approved" && <Note tone="warn">{r.action_msg}</Note>}
-      {waiting && <Note tone="warn">{r.wait_signin ? t("rv.signin_wait") : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
-      {r.error && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : <Note tone="bad">{r.error}</Note>)}
+      {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
+      {r.error && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
+        <Note tone="bad">
+          <p>{t("rv.failed_note")}</p>
+          <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
+          {checkEngine}
+        </Note>
+      ))}
 
       {r.rounds.length >= 2 && <RoundTrend rounds={r.rounds} />}
 

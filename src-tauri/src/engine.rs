@@ -356,7 +356,7 @@ fn signin_fix(lang: &str, engine: &str) -> String {
         "" | "claude" => "run claude in a terminal and type /login (claude setup-token gives a sign-in that lasts a year)",
         "codex" if zh => "在终端运行 codex login 重新登录",
         "codex" => "run codex login in a terminal",
-        _ if zh => "到插件页检查审查引擎",
+        _ if zh => "到「插件」页检查审查引擎",
         _ => "check the review engine on the Plugins page",
     }
     .to_string()
