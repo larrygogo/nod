@@ -708,6 +708,9 @@ fn converse(
     // calls already run (name and arguments), and how many turns in a row ran none that was new
     let mut ran: std::collections::HashSet<String> = Default::default();
     let mut stale = 0;
+    let extra = cfg.review.api.extra()?;
+    // temperature 0 unless review.api.params says otherwise
+    let mut temperature = !extra.contains_key("temperature");
     loop {
         if crate::util::stop_requested(&key) {
             bail!("the review was stopped");
@@ -730,14 +733,25 @@ fn converse(
         t.fit()?;
         let mut body = json!({
             "model": cfg.review.api.model,
-            "temperature": 0,
             "messages": t.msgs,
         });
+        if temperature {
+            body["temperature"] = json!(0);
+        }
         if with_tools && ignored == 0 {
             body["tools"] = Tools::defs();
             body["tool_choice"] = json!(if closing { "none" } else { "auto" });
         } else if !with_tools && json_mode {
             body["response_format"] = json!({"type": "json_object"});
+        }
+        if let Value::Object(b) = &mut body {
+            for (k, v) in &extra {
+                if v.is_null() {
+                    b.remove(k);
+                } else {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
         }
         requests += 1;
         let sent = size(&body["messages"]);
@@ -759,6 +773,15 @@ fn converse(
                     continue;
                 }
                 match code {
+                    // a model that takes no temperature (newer reasoning models): the default goes, once
+                    400 | 422 if temperature && text.to_lowercase().contains("temperature") => {
+                        crate::info!(
+                            "{key}: the model does not take a temperature; asking again without it"
+                        );
+                        temperature = false;
+                        late_sent = false;
+                        continue;
+                    }
                     // tools not supported by this server: once, at the start
                     400 if with_tools && !answered => return Ok(Ended::NoTools),
                     // a server that rejects tool_choice "none": ask once more without the tools
@@ -1181,6 +1204,66 @@ mod tests {
             .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert_eq!(v.meta.unseen, ["src/big.rs"]);
+    }
+
+    /// A model that refuses a temperature is asked again without it, still with the tools.
+    #[test]
+    fn a_model_without_temperature_is_asked_again_without_it() {
+        let f = fake::serve(vec![
+            (
+                ROUTE,
+                400,
+                r#"{"error":{"message":"temperature is unavailable on this model","type":"invalid_request_error"}}"#.into(),
+            ),
+            (ROUTE, 200, reply(&verdict(true))),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        let b = bodies(&f);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0]["temperature"], 0);
+        assert!(b[1].get("temperature").is_none() && b[1]["tools"].is_array());
+    }
+
+    /// review.api.params goes into every request; null takes a default out.
+    #[test]
+    fn extra_parameters_go_into_the_request() {
+        let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let mut cfg = config(&f.url, 0);
+        cfg.review.api.params =
+            r#"{"temperature": null, "top_p": 0.5, "reasoning_effort": "high"}"#.into();
+        Api.ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let b = &bodies(&f)[0];
+        assert!(b.get("temperature").is_none());
+        assert_eq!(
+            (b["top_p"].as_f64(), b["reasoning_effort"].as_str()),
+            (Some(0.5), Some("high"))
+        );
+        assert!(b["tools"].is_array() && b["model"] == "deepseek-chat");
+    }
+
+    /// A temperature the settings chose is not taken out behind the user's back.
+    #[test]
+    fn a_chosen_temperature_is_kept_when_refused() {
+        let refusal = r#"{"error":{"message":"temperature is unavailable on this model"}}"#;
+        let f = fake::serve(vec![
+            (ROUTE, 400, refusal.into()),
+            (ROUTE, 400, refusal.into()),
+            (ROUTE, 400, refusal.into()),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let mut cfg = config(&f.url, 0);
+        cfg.review.api.params = r#"{"temperature": 0.3}"#.into();
+        let e = Api
+            .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(e.to_string().contains("temperature is unavailable"));
+        assert!(bodies(&f).iter().all(|b| b["temperature"] == 0.3));
     }
 
     #[test]

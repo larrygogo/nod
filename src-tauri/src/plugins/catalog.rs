@@ -202,6 +202,12 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                   .help(l.t("Ollama 填 http://localhost:11434/v1", "For Ollama: http://localhost:11434/v1")),
               f("review.api.model", l.t("模型", "Model"), "text").ph("deepseek-chat"),
               f("review.api.key", l.t("API 密钥（本地模型可留空）", "API key (may be empty for local models)"), "password"),
+              f("review.api.params", l.t("额外请求参数（JSON，可选）", "Extra request parameters (JSON, optional)"), "text")
+                  .ph(r#"{"temperature": 0.2, "top_p": 0.9}"#)
+                  .help(l.t(
+                      "合并进每次请求。默认发 temperature 0，模型不接受时自动去掉；写 null 表示不发某个参数，如 {\"temperature\": null}。",
+                      "Merged into every request. temperature 0 is sent by default and dropped when the model refuses it; null leaves a parameter out, as in {\"temperature\": null}.",
+                  )).opt(),
           ],
           vec![b("good", l.t("按需读仓库（只读）", "Reads the repository as needed (read-only)")), b("good", l.t("不执行命令", "Runs no commands"))], ""),
         // ------------------------------------------------------------ notifications

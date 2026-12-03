@@ -3,6 +3,17 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Reviews
+
+- The OpenAI-compatible API engine takes extra request parameters: *Extra request parameters* in its settings
+  (`[review.api] params`), a JSON object merged into every request, such as `{"temperature": 0.2, "top_p": 0.9}`
+  or `{"reasoning_effort": "high"}`. `null` leaves a default out (`{"temperature": null}`). Nod's own fields
+  (`model`, `messages`, `tools`, `tool_choice`, `stream`) cannot be set.
+- A model that takes no temperature (`temperature is unavailable on this model`) is asked again without it. Before,
+  every review with such a model failed, after first falling back to the diff alone as if the endpoint had no tools.
+
 ## [0.1.3] - 2026-11-30
 
 ### Reviews
