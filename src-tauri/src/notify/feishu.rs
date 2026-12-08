@@ -10,10 +10,12 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::registry::Builtin;
 use super::{ClickIds, Notifier, OnAction};
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::i18n::{reason_text, t, tf};
+use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::record::{Channels, Entry};
 use crate::util::{hhmm, now, truncate};
 
@@ -678,6 +680,58 @@ impl Notifier for FeishuNotifier {
     fn render_for(&self, key: &str, e: &Entry, st: Option<&PrStatus>) -> Option<Value> {
         Some(render(&self.lang, key, e, st, &self.me, self.direct_on_own))
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// The feishu channel, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "feishu",
+    make: |cfg, me| std::sync::Arc::new(FeishuNotifier::new(cfg, me)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "feishu",
+        "notify",
+        l.t("飞书应用", "Feishu / Lark app").as_str(),
+        l.t(
+            "每个 PR 一张卡片，原地刷新。",
+            "One card per PR, updated in place.",
+        ),
+        "feishu",
+        vec![
+            f("notify.feishu.app_id", "App ID".into(), "text").ph("cli_…"),
+            f("notify.feishu.app_secret", "App Secret".into(), "password"),
+            f(
+                "notify.feishu.recipient",
+                l.t("接收人", "Recipient"),
+                "text",
+            )
+            .ph("you@example.com")
+            .help(l.t(
+                "填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。",
+                "Your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).",
+            )),
+            f(
+                "notify.feishu.domain",
+                l.t("开放平台地址", "Open platform URL"),
+                "text",
+            )
+            .help(l.t(
+                "Lark 国际版填 https://open.larksuite.com",
+                "Lark: https://open.larksuite.com",
+            ))
+            .opt(),
+        ],
+        vec![b(
+            "good",
+            l.t("可在卡片上直接通过", "Approve from the card"),
+        )],
+        &l.doc("feishu-setup"),
+    )
 }
 
 #[cfg(test)]

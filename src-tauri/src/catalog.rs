@@ -4,12 +4,9 @@
 use crate::plugins::external;
 use crate::plugins::form::{b, f, p, Field, Plugin, L};
 
-const DOCS: &str = "https://github.com/larrygogo/nod/blob/main/docs";
-
 pub fn catalog(lang: &str) -> Vec<Plugin> {
     let l = L(lang);
     let zh = lang != "en";
-    let doc = |name: &str| format!("{DOCS}/{name}{}.md", if zh { ".zh-CN" } else { "" });
     let mut v = vec![
         // ------------------------------------------------------------ code hosts
         p("github", "forge", "GitHub",
@@ -30,7 +27,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                   .help(l.t("在「设置 → 私人令牌」生成，勾选 user_info、projects、pull_requests。", "Generate it under Settings → Personal access tokens with user_info, projects and pull_requests.")),
               f("url", l.t("地址", "Address"), "text").ph("https://gitee.com"),
           ],
-          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("approve 后无法撤回", "Approvals cannot be withdrawn"))], &doc("forges")),
+          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("approve 后无法撤回", "Approvals cannot be withdrawn"))], &l.doc("forges")),
         p("gitea", "forge", "Gitea / Forgejo",
           l.t("自建 Gitea / Forgejo（含 Codeberg），需要访问令牌。", "Connects to self-hosted Gitea or Forgejo, or Codeberg, with an access token."),
           "gitea",
@@ -39,7 +36,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
               f("token", l.t("访问令牌", "Access token"), "password")
                   .help(l.t("在「设置 → 应用」创建，权限勾选 read:user、write:repository、write:issue。", "Create it under Settings → Applications with read:user, write:repository and write:issue.")),
           ],
-          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &doc("forges")),
+          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &l.doc("forges")),
     ];
     // ------------------------------------------------------------ review engines
     v.extend(
@@ -69,57 +66,13 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                   )).opt(),
           ],
           vec![b("good", l.t("按需读仓库（只读）", "Reads the repository as needed (read-only)")), b("good", l.t("不执行命令", "Runs no commands"))], ""),
-        // ------------------------------------------------------------ notifications
-        p("system", "notify", l.t("系统通知", "Desktop notifications").as_str(),
-          l.t("审查完成或出错时弹系统通知，点击打开 PR。", "A desktop notification when a review is posted or something fails; click it to open the PR."),
-          "bell", vec![], vec![], ""),
-        p("feishu", "notify", l.t("飞书应用", "Feishu / Lark app").as_str(),
-          l.t("每个 PR 一张卡片，原地刷新。", "One card per PR, updated in place."),
-          "feishu",
-          vec![
-              f("notify.feishu.app_id", "App ID".into(), "text").ph("cli_…"),
-              f("notify.feishu.app_secret", "App Secret".into(), "password"),
-              f("notify.feishu.recipient", l.t("接收人", "Recipient"), "text").ph("you@example.com")
-                  .help(l.t("填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。", "Your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).")),
-              f("notify.feishu.domain", l.t("开放平台地址", "Open platform URL"), "text")
-                  .help(l.t("Lark 国际版填 https://open.larksuite.com", "Lark: https://open.larksuite.com")).opt(),
-          ],
-          vec![b("good", l.t("可在卡片上直接通过", "Approve from the card"))], &doc("feishu-setup")),
-        p("feishu_bot", "notify", l.t("飞书群机器人", "Feishu / Lark group bot").as_str(),
-          l.t("群里的自定义机器人，粘贴它的 Webhook 地址即可，不用建应用。", "Paste a group custom bot's webhook address; no app needed."),
-          "feishu",
-          vec![
-              f("notify.feishu_bot.url", "Webhook".into(), "password").ph("https://open.feishu.cn/open-apis/bot/v2/hook/…"),
-              f("notify.feishu_bot.secret", l.t("签名校验密钥（可选）", "Signature secret (optional)"), "password"),
-          ],
-          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
-        p("dingtalk", "notify", l.t("钉钉", "DingTalk").as_str(),
-          l.t("群自定义机器人，建议开启加签。", "A custom group robot. Choose the signing (加签) security setting."),
-          "dingtalk",
-          vec![
-              f("notify.dingtalk.url", "Webhook".into(), "password").ph("https://oapi.dingtalk.com/robot/send?access_token=…"),
-              f("notify.dingtalk.secret", l.t("加签密钥（SEC 开头）", "Signing secret (starts with SEC)"), "password"),
-          ],
-          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
-        p("wecom", "notify", l.t("企业微信", "WeCom").as_str(),
-          l.t("群机器人的 Webhook 地址。", "A group robot: group settings → robots → add, then copy its webhook address."),
-          "wecom",
-          vec![f("notify.wecom.url", "Webhook".into(), "password").ph("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…")],
-          vec![b("info", l.t("仅通知", "Notifications only"))], ""),
-        p("slack", "notify", "Slack",
-          l.t("Slack 的 Incoming Webhook。", "A Slack incoming webhook."),
-          "slack",
-          vec![f("notify.slack.url", "Webhook".into(), "password").ph("https://hooks.slack.com/services/…")],
-          vec![b("info", l.t("仅通知", "Notifications only"))], "https://api.slack.com/messaging/webhooks"),
-        p("webhook", "notify", "Webhook",
-          l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Feishu, DingTalk, WeCom, Slack, Discord, Teams, Telegram and other common apps get their own message format; any other address gets JSON."),
-          "webhook",
-          vec![
-              f("notify.webhook.url", l.t("地址", "URL"), "text").ph("https://"),
-              f("notify.webhook.secret", l.t("签名密钥（可选）", "Signing secret (optional)"), "password"),
-          ],
-          vec![], &format!("{DOCS}/webhook.md")),
     ]);
+    // ------------------------------------------------------------ notifications
+    v.extend(
+        crate::notify::registry::BUILTIN
+            .iter()
+            .map(|c| (c.plugin)(&l)),
+    );
     let (ok, bad) = external::discover();
     for m in ok {
         let mut fields: Vec<Field> = m

@@ -10,10 +10,12 @@ use std::sync::Mutex;
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use super::registry::Builtin;
 use super::Notifier;
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::i18n::t;
+use crate::plugins::form::{p, Plugin, L};
 use crate::record::{Channels, Entry};
 
 const SIG: &str = "system_sig";
@@ -122,6 +124,22 @@ impl Notifier for SystemNotifier {
         )?;
         Ok("sent".into())
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// The system channel, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "system",
+    make: |cfg, _me| std::sync::Arc::new(SystemNotifier::new(cfg)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("system", "notify", l.t("系统通知", "Desktop notifications").as_str(),
+      l.t("审查完成或出错时弹系统通知，点击打开 PR。", "A desktop notification when a review is posted or something fails; click it to open the PR."),
+      "bell", vec![], vec![], "")
 }
 
 #[cfg(test)]

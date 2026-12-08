@@ -7,10 +7,12 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::registry::Builtin;
 use super::Notifier;
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::i18n::reason_text;
+use crate::plugins::form::{f, p, Plugin, DOCS, L};
 use crate::record::{Channels, Entry};
 use crate::util::now;
 
@@ -129,6 +131,27 @@ impl Notifier for WebhookNotifier {
         self.post(&json!({"type": "test", "text": "Nod webhook test", "sent_at": now() as u64}))?;
         Ok(format!("POSTed a test event to {}", self.url))
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// The webhook channel, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "webhook",
+    make: |cfg, _me| std::sync::Arc::new(WebhookNotifier::new(cfg)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("webhook", "notify", "Webhook",
+      l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Feishu, DingTalk, WeCom, Slack, Discord, Teams, Telegram and other common apps get their own message format; any other address gets JSON."),
+      "webhook",
+      vec![
+          f("notify.webhook.url", l.t("地址", "URL"), "text").ph("https://"),
+          f("notify.webhook.secret", l.t("签名密钥（可选）", "Signing secret (optional)"), "password"),
+      ],
+      vec![], &format!("{DOCS}/webhook.md"))
 }
 
 #[cfg(test)]

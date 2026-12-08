@@ -5,6 +5,7 @@ pub mod external;
 pub mod feishu;
 pub mod feishu_auth;
 pub mod feishu_ws;
+pub mod registry;
 pub mod robot;
 pub mod system;
 pub mod webhook;
@@ -78,14 +79,10 @@ impl Notifier for NoNotify {}
 
 /// One channel by name.
 pub fn make_one(cfg: &Config, me: &str, channel: &str) -> Result<Arc<dyn Notifier>> {
+    if let Some(b) = registry::builtin(channel) {
+        return Ok((b.make)(cfg, me));
+    }
     Ok(match channel {
-        "feishu" => Arc::new(feishu::FeishuNotifier::new(cfg, me)),
-        "webhook" => Arc::new(webhook::WebhookNotifier::new(cfg)),
-        "system" => Arc::new(system::SystemNotifier::new(cfg)),
-        "feishu_bot" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::FeishuBot)),
-        "dingtalk" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::DingTalk)),
-        "wecom" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::WeCom)),
-        "slack" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::Slack)),
         c if c.starts_with("ext:") => Arc::new(external::ExternalNotifier::new(cfg, &c[4..])?),
         "none" => Arc::new(NoNotify),
         c => bail!("unknown notification channel {c:?}"),

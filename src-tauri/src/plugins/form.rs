@@ -55,7 +55,17 @@ impl L<'_> {
     pub fn t(&self, zh: &str, en: &str) -> String {
         if self.0 == "en" { en } else { zh }.to_string()
     }
+    /// A page of Nod's own docs, in this language.
+    pub fn doc(&self, name: &str) -> String {
+        format!(
+            "{DOCS}/{name}{}.md",
+            if self.0 != "en" { ".zh-CN" } else { "" }
+        )
+    }
 }
+
+/// Nod's docs on GitHub.
+pub const DOCS: &str = "https://github.com/larrygogo/nod/blob/main/docs";
 
 /// A settings field: `key` is its path in the configuration.
 pub fn f(key: &str, label: String, kind: &str) -> Field {
