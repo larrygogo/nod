@@ -228,6 +228,44 @@ struct Crate {
     edges: BTreeMap<String, BTreeSet<String>>,
     /// module -> the Tauri paths it uses
     tauri: BTreeMap<String, BTreeSet<String>>,
+    /// files that give `crate` another name (`use crate as c;`), which would hide their dependencies
+    crate_renamed: BTreeSet<String>,
+}
+
+/// Where `word` stands on its own in `code` (not part of a longer name, not `$word`), with what follows it.
+fn words<'a>(code: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    code.match_indices(word).filter_map(move |(at, _)| {
+        let before = code[..at].chars().last();
+        let standalone = !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        let rest = &code[at..];
+        (standalone && ident_at(rest) == word).then_some(rest)
+    })
+}
+
+/// The Tauri crates and paths `code` uses: `tauri::x`, `tauri::{…}`, `tauri as t`, `tauri_plugin_x::y`.
+fn tauri_uses(code: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (at, _) in code.match_indices("tauri") {
+        let before = code[..at].chars().last();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            continue;
+        }
+        let rest = &code[at..];
+        let id = ident_at(rest);
+        if id != "tauri" && !id.starts_with("tauri_plugin") {
+            continue; // tauri_winrt_notification and the like: libraries of their own
+        }
+        let after = rest[id.len()..].trim_start();
+        if after.starts_with("::") || after.starts_with("as ") || after.starts_with(';') {
+            found.insert(path_at(rest));
+        }
+    }
+    found
+}
+
+/// Whether `code` gives `crate` another name.
+fn renames_crate(code: &str) -> bool {
+    words(code, "crate").any(|rest| rest["crate".len()..].trim_start().starts_with("as "))
 }
 
 fn read_crate() -> Crate {
@@ -249,6 +287,7 @@ fn read_crate() -> Crate {
     let mut c = Crate {
         edges: BTreeMap::new(),
         tauri: BTreeMap::new(),
+        crate_renamed: BTreeSet::new(),
     };
     let mut files = vec![];
     let mut dirs = vec![src.clone()];
@@ -282,15 +321,13 @@ fn read_crate() -> Crate {
                 deps.insert(d);
             }
         }
-        for (at, _) in code.match_indices("tauri") {
-            let before = code[..at].chars().last();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-                continue;
-            }
-            let path = path_at(&code[at..]);
-            if path.starts_with("tauri::") || path.starts_with("tauri_plugin") {
-                c.tauri.entry(top.clone()).or_default().insert(path);
-            }
+        let used = tauri_uses(&code);
+        if !used.is_empty() {
+            c.tauri.entry(top.clone()).or_default().extend(used);
+        }
+        if renames_crate(&code) {
+            c.crate_renamed
+                .insert(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     assert!(c.edges.len() > 20, "found only {:?}", c.edges.keys());
@@ -348,6 +385,11 @@ fn lower_layers_do_not_reach_up() {
         }
     }
     assert!(bad.is_empty(), "dependencies against the layering: {bad:?}");
+    assert!(
+        c.crate_renamed.is_empty(),
+        "`crate` renamed (the scan cannot follow it): {:?}",
+        c.crate_renamed
+    );
 }
 
 #[test]
@@ -402,4 +444,19 @@ use crate::worker;
     // from forge/mod.rs one `super::` is already the crate root
     assert!(uses("super::paths::x()", &["forge".into()]).contains("paths"));
     assert!(!uses("super::http::get()", &["forge".into(), "github".into()]).contains("http"));
+
+    // Tauri however it is imported; other crates whose names start with tauri are not Tauri
+    let t = |code: &str| tauri_uses(&code_only(code));
+    assert!(t("use tauri::{AppHandle, Manager};").contains("tauri"));
+    assert!(t("use tauri as shell;").contains("tauri"));
+    assert!(t("use tauri;").contains("tauri"));
+    assert!(t("fn f(a: &tauri::AppHandle) {}").contains("tauri::AppHandle"));
+    assert!(t("let _ = tauri_plugin_opener::open_url(u, None::<&str>);")
+        .contains("tauri_plugin_opener::open_url"));
+    assert!(t("use tauri_winrt_notification::Toast; let tauri_ok = 1; // tauri::x").is_empty());
+    assert!(t(r#"let s = "tauri::AppHandle";"#).is_empty());
+    assert!(renames_crate(&code_only("use crate as c;")));
+    assert!(!renames_crate(&code_only(
+        "use crate::config as c; macro_rules! m { () => { $crate as x } }"
+    )));
 }
