@@ -175,6 +175,8 @@ pub mod fake {
         pub path: String,
         pub auth: String,
         pub body: String,
+        /// The `If-None-Match` sent, if any.
+        pub etag: String,
     }
 
     pub struct Fake {
@@ -223,7 +225,7 @@ pub mod fake {
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("").to_string();
                 let full = parts.next().unwrap_or("").to_string();
-                let (mut len, mut auth) = (0usize, String::new());
+                let (mut len, mut auth, mut etag) = (0usize, String::new(), String::new());
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
@@ -233,6 +235,7 @@ pub mod fake {
                     match k.trim().to_lowercase().as_str() {
                         "content-length" => len = v.trim().parse().unwrap_or(0),
                         "authorization" | "private-token" => auth = v.trim().to_string(),
+                        "if-none-match" => etag = v.trim().to_string(),
                         _ => {}
                     }
                 }
@@ -243,6 +246,7 @@ pub mod fake {
                     path: full.clone(),
                     auth,
                     body: String::from_utf8_lossy(&body).into(),
+                    etag,
                 });
                 let path = full.split('?').next().unwrap_or("");
                 let key = [format!("{method} {full}"), format!("{method} {path}")]

@@ -137,6 +137,10 @@ fn start_window(cfg: &Config) -> usize {
     if let Some(&w) = learned().lock().unwrap().get(&learned_key(cfg)) {
         return w;
     }
+    // the context length listed with the model in the settings
+    if let Some(t) = cfg.review.api.context() {
+        return (t as usize * BYTES_PER_TOKEN).min(OPEN_WINDOW);
+    }
     if is_local(&cfg.review.api.base_url) {
         if let Some(t) = ollama_context(cfg) {
             return (t * BYTES_PER_TOKEN).min(OPEN_WINDOW);
@@ -304,19 +308,126 @@ pub fn message(
 
 #[allow(clippy::result_large_err)]
 fn post(cfg: &Config, body: &Value, timeout: Duration) -> std::result::Result<Value, ureq::Error> {
-    let url = format!(
-        "{}/chat/completions",
-        cfg.review.api.base_url.trim_end_matches('/')
-    );
-    let mut req = ureq::post(&url)
+    let a = &cfg.review.api;
+    let base = a.base_url.trim_end_matches('/');
+    // other protocols: the same conversation, translated on the way out and back
+    let (path, out, back): (String, Value, fn(&Value) -> Value) = match a.protocol.as_str() {
+        "anthropic" => (
+            "messages".into(),
+            super::api_anthropic::request(body),
+            super::api_anthropic::response,
+        ),
+        "openai-responses" => (
+            "responses".into(),
+            super::api_responses::request(body),
+            super::api_responses::response,
+        ),
+        "google" => (
+            format!("models/{}:generateContent", a.model),
+            super::api_google::request(body),
+            super::api_google::response,
+        ),
+        _ => ("chat/completions".into(), body.clone(), |v: &Value| {
+            v.clone()
+        }),
+    };
+    let req = signed(a, ureq::post(&format!("{base}/{path}")))
         .timeout(timeout)
         .set("Content-Type", "application/json");
-    if !cfg.review.api.key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.review.api.key));
+    let res: Value = req.send_json(out)?.into_json()?;
+    Ok(back(&res))
+}
+
+/// A request with the endpoint's key, the way its protocol takes it.
+fn signed(a: &crate::config::ApiEngine, req: ureq::Request) -> ureq::Request {
+    match a.protocol.as_str() {
+        "anthropic" => {
+            let req = req.set("anthropic-version", "2023-06-01");
+            if a.key.is_empty() {
+                req
+            } else {
+                req.set("x-api-key", &a.key)
+            }
+        }
+        "google" if !a.key.is_empty() => req.set("x-goog-api-key", &a.key),
+        "google" => req,
+        _ if a.key.is_empty() => req,
+        _ => req.set("Authorization", &format!("Bearer {}", a.key)),
     }
-    req.send_json(body.clone())?
-        .into_json()
-        .map_err(|e| e.into())
+}
+
+/// The request that lists the endpoint's models (also how the health check sees it is reachable and the key works).
+pub fn models_request(a: &crate::config::ApiEngine, timeout: Duration) -> ureq::Request {
+    let base = a.base_url.trim_end_matches('/');
+    let url = match a.protocol.as_str() {
+        "anthropic" => format!("{base}/models?limit=1000"),
+        "google" => format!("{base}/models?pageSize=1000"),
+        _ => format!("{base}/models"),
+    };
+    signed(a, ureq::get(&url)).timeout(timeout)
+}
+
+/// The endpoint's models: id, the context length when the endpoint says it, and its display name.
+pub fn list_models(a: &crate::config::ApiEngine) -> Result<Vec<crate::config::ApiModel>> {
+    let v: Value = match models_request(a, Duration::from_secs(20)).call() {
+        Ok(r) => r.into_json()?,
+        Err(ureq::Error::Status(code, r)) => {
+            // the provider's own words when it gives them ({"error": {"message": …}} or {"message": …})
+            let body = r.into_string().unwrap_or_default();
+            let said = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["message"].as_str())
+                    .or_else(|| v["error"].as_str())
+                    .map(str::to_string)
+            });
+            bail!(
+                "HTTP {code}: {}",
+                crate::util::truncate(&said.unwrap_or(body), 300)
+            )
+        }
+        Err(e) => bail!("{e}"),
+    };
+    let list = v["data"]
+        .as_array()
+        .or_else(|| v["models"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = vec![];
+    for m in list {
+        if a.protocol == "google"
+            && !m["supportedGenerationMethods"]
+                .as_array()
+                .is_some_and(|x| x.iter().any(|g| g == "generateContent"))
+        {
+            continue;
+        }
+        let id = m["id"]
+            .as_str()
+            .or_else(|| m["name"].as_str())
+            .unwrap_or("");
+        let id = id.strip_prefix("models/").unwrap_or(id).to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let context = [
+            "context_length",
+            "context_window",
+            "max_model_len",
+            "inputTokenLimit",
+            "max_input_tokens",
+        ]
+        .iter()
+        .find_map(|k| m[*k].as_u64())
+        .unwrap_or(0);
+        let name = m["display_name"]
+            .as_str()
+            .or_else(|| m["displayName"].as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(crate::config::ApiModel { id, context, name });
+    }
+    Ok(out)
 }
 
 /// Whether two tool-call argument strings say the same (`{"a": 1}` and `{"a":1}` do).
@@ -959,6 +1070,30 @@ fn converse(
     }
 }
 
+/// One of the extra endpoints (`api:<id>` from `review.apis`): the same engine, on that endpoint's settings.
+pub struct ApiAt(pub String);
+
+impl Engine for ApiAt {
+    fn ask(
+        &self,
+        cfg: &Config,
+        pr: &Pr,
+        wt: &Path,
+        ctx: &Path,
+        discussion: &str,
+        platform: &str,
+    ) -> Result<Verdict> {
+        let a = cfg
+            .api_for(&self.0)
+            .ok_or_else(|| anyhow!("review engine {:?} is not set up", self.0))?;
+        let mut c = cfg.clone();
+        c.review.api = a.clone();
+        let mut v = Api.ask(&c, pr, wt, ctx, discussion, platform)?;
+        v.meta.engine = self.0.clone();
+        Ok(v)
+    }
+}
+
 impl Engine for Api {
     fn ask(
         &self,
@@ -1083,6 +1218,58 @@ mod tests {
     }
 
     const ROUTE: &str = "POST /v1/chat/completions";
+
+    /// The model list: OpenAI's ids, Gemini's names without "models/" and only those that generate content, with
+    /// their context length and display name; the key goes the way the protocol takes it.
+    #[test]
+    fn models_are_listed_per_protocol() {
+        let f = fake::serve(vec![(
+            "GET /v1/models",
+            200,
+            json!({"data": [{"id": "deepseek-chat", "context_length": 65536}]}).to_string(),
+        )]);
+        let mut a = config(&f.url, 0).review.api;
+        let m = list_models(&a).unwrap();
+        assert_eq!((m[0].id.as_str(), m[0].context), ("deepseek-chat", 65536));
+        assert_eq!(f.seen.lock().unwrap()[0].auth, "Bearer sk-test");
+
+        let g = fake::serve(vec![("GET /v1/models", 200, json!({"models": [
+            {"name": "models/gemini-3-pro", "displayName": "Gemini 3 Pro", "inputTokenLimit": 1048576, "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+        ]}).to_string())]);
+        a.base_url = format!("{}/v1", g.url);
+        a.protocol = "google".into();
+        let m = list_models(&a).unwrap();
+        assert_eq!(
+            m,
+            vec![crate::config::ApiModel {
+                id: "gemini-3-pro".into(),
+                context: 1048576,
+                name: "Gemini 3 Pro".into()
+            }]
+        );
+    }
+
+    /// An endpoint on the Anthropic protocol: the same review over /v1/messages, signed in with x-api-key.
+    #[test]
+    fn an_anthropic_endpoint_reviews_over_messages() {
+        let body = json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": verdict(true)}], "usage": {"input_tokens": 10, "output_tokens": 5}});
+        let f = fake::serve(vec![("POST /v1/messages", 200, body.to_string())]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let mut cfg = config(&f.url, 0);
+        cfg.review.api.protocol = "anthropic".into();
+        cfg.review.api.model = "claude-opus-5-5".into();
+        let v = Api
+            .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        assert_eq!(v.meta.model, "claude-opus-5-5");
+        let seen = f.seen.lock().unwrap();
+        let sent: Value = serde_json::from_str(&seen.last().unwrap().body).unwrap();
+        assert!(sent["max_tokens"].is_u64() && sent["messages"][0]["role"] == "user");
+        assert!(sent.get("response_format").is_none());
+    }
 
     #[test]
     fn a_small_change_goes_whole_into_the_message_and_tools_are_offered() {
@@ -1332,7 +1519,7 @@ mod tests {
         fs::write(wt.join("src/long.rs"), lines).unwrap();
         // with a long description, src/big.rs (one page of about 4 KB) does not go into the first message
         let mut p = pr("alice");
-        p.body = "x".repeat(6000);
+        p.body = "x".repeat(5500);
         let v = Api
             .ask(&config(&f.url, 24), &p, &wt, &ctx, "", "GitHub")
             .unwrap();
@@ -1387,7 +1574,7 @@ mod tests {
         // a long description leaves no room for the diffs in the first message; each diff is one page
         let mut p = pr("alice");
         // padding tuned so the rest of the window holds one diff: shrink it when the review prompt grows
-        p.body = "x".repeat(3600);
+        p.body = "x".repeat(3100);
         let v = Api
             .ask(&config(&f.url, 20), &p, &wt, &ctx, "", "GitHub")
             .unwrap();
@@ -1434,7 +1621,7 @@ mod tests {
         let (_d, wt, ctx) = setup(&diff);
         let mut p = pr("alice");
         // padding tuned so the rest of the window holds one diff: shrink it when the review prompt grows
-        p.body = "x".repeat(3600);
+        p.body = "x".repeat(3100);
         let v = Api
             .ask(&config(&f.url, 20), &p, &wt, &ctx, "", "GitHub")
             .unwrap();

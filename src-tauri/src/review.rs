@@ -29,7 +29,14 @@ pub struct Finding {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// Some engines (Kimi Code, say) now and then leave it out. Then it counts as the PR's own, and [`scope`] makes
+    /// one on a line the PR did not change pre-existing: a missing field never lets an issue through.
+    #[serde(default = "introduced_unless_told")]
     pub introduced_by_pr: bool,
+}
+
+fn introduced_unless_told() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -509,6 +516,7 @@ pub fn engine_name(id: &str) -> String {
         "antigravity" => "Antigravity".into(),
         "kimi" => "Kimi Code".into(),
         "api" => "AI".into(),
+        a if a.starts_with("api:") => "AI".into(),
         other => other.trim_start_matches("ext:").to_string(),
     }
 }
@@ -934,7 +942,8 @@ pub mod tests {
             .as_object_mut()
             .unwrap()
             .remove("introduced_by_pr");
-        assert!(validate_verdict(&bad).is_err());
+        // left out: the PR's own until the diff says otherwise (`scope`)
+        assert!(validate_verdict(&bad).unwrap().findings[0].introduced_by_pr);
         let mut bad = ok;
         bad["findings"][0]["line"] = json!("12");
         assert!(validate_verdict(&bad).is_err());

@@ -387,13 +387,7 @@ pub fn all(cfg: &Config, live: bool) -> Vec<Check> {
     for acc in cfg.accounts().iter().filter(|a| a.enabled) {
         forge_check(&mut c, acc, cfg);
     }
-    let mut engines = vec![cfg.review.engine.clone()];
-    for r in &cfg.review.per_repo {
-        if !engines.contains(&r.engine) {
-            engines.push(r.engine.clone());
-        }
-    }
-    for e in engines {
+    for e in cfg.enabled_engines() {
         engine_check(&mut c, cfg, &e, live);
     }
     c.v
@@ -453,6 +447,22 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
 /// One review engine.
 pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
     let lang = c.lang;
+    // an extra OpenAI-compatible endpoint: the API check, on its settings
+    if engine.starts_with("api:") {
+        let Some(a) = cfg.api_for(engine) else {
+            c.push(
+                "engine",
+                (engine, engine),
+                false,
+                l(lang, "没有这个引擎", "no such engine"),
+                None,
+            );
+            return;
+        };
+        let mut c2 = cfg.clone();
+        c2.review.api = a.clone();
+        return engine_check(c, &c2, "api", live);
+    }
     match engine {
         "claude" => claude_check(c, &cfg.review.claude, cfg, live),
         "codex" | "antigravity" | "kimi" => {
@@ -551,7 +561,11 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
         }
         "api" => {
             let a = &cfg.review.api;
-            let name = l(lang, "OpenAI 兼容 API", "OpenAI-compatible API");
+            let name = if a.name.is_empty() {
+                l(lang, "模型 API", "Model API")
+            } else {
+                a.name.clone()
+            };
             if a.model.is_empty() {
                 c.push(
                     "engine",
@@ -568,11 +582,7 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
                 );
                 return;
             }
-            let url = format!("{}/models", a.base_url.trim_end_matches('/'));
-            let mut req = ureq::get(&url).timeout(Duration::from_secs(20));
-            if !a.key.is_empty() {
-                req = req.set("Authorization", &format!("Bearer {}", a.key));
-            }
+            let req = crate::reviewer::api::models_request(a, Duration::from_secs(20));
             match req.call() {
                 Ok(_) => {
                     c.push(

@@ -7,7 +7,8 @@
 //! - start at sign-in is moved to the new app;
 //! - on Windows the old app is stopped and its uninstaller run silently, so the two never review side by side.
 //!
-//! It runs once: as soon as the new configuration exists, it does nothing.
+//! It runs once: as soon as a configuration is saved, it does nothing. What it copies is then read into the local
+//! database (see `db`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,12 +46,20 @@ pub fn run() -> (Vec<String>, bool) {
     else {
         return (vec![], false);
     };
-    carry_over(
+    // already set up (settings live in the database now; the files a carry-over drops are read in right after)
+    if crate::config::exists() {
+        return (vec![], false);
+    }
+    let r = carry_over(
         &old_cfg,
         &paths::config_dir(),
         &old_data,
         &paths::data_dir(),
-    )
+    );
+    if let Err(e) = crate::db::open().and_then(|mut c| crate::db::import_files(&mut c)) {
+        crate::warn!("rename: reading the carried-over files in failed: {e:#}");
+    }
+    r
 }
 
 pub fn carry_over(

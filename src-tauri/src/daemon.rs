@@ -64,7 +64,8 @@ pub struct Daemon {
     pub account: String,
     pub engine: Arc<Engine>,
     /// PRs added by hand ("Track" in the window), one key per line.
-    track: std::path::PathBuf,
+    /// The database the window hands this account's worker PRs and approvals through.
+    db: std::path::PathBuf,
     tx: Sender<Pr>,
     rx: Mutex<Option<Receiver<Pr>>>,
     /// PRs a worker is reviewing right now. Two commits of one PR never run together: they share a worktree.
@@ -88,15 +89,15 @@ impl Drop for Busy<'_> {
 
 impl Daemon {
     pub fn for_account(account: &str, engine: Engine) -> Arc<Daemon> {
-        Self::with_track(account, engine, track_file(account))
+        Self::with_db(account, engine, crate::db::path())
     }
 
-    pub fn with_track(account: &str, engine: Engine, track: std::path::PathBuf) -> Arc<Daemon> {
+    pub fn with_db(account: &str, engine: Engine, db: std::path::PathBuf) -> Arc<Daemon> {
         let (tx, rx) = channel();
         Arc::new(Daemon {
             account: account.to_string(),
             engine: Arc::new(engine),
-            track,
+            db,
             tx,
             rx: Mutex::new(Some(rx)),
             busy: Mutex::new(HashSet::new()),
@@ -245,18 +246,28 @@ impl Daemon {
         }
     }
 
-    /// "Approve" in the window: `repo#n sha` lines the window drops in `approve_file`. Each is approved like the
+    /// What the window queued for this account's worker (taken once).
+    fn take_queued(&self, kind: &str) -> Vec<String> {
+        match crate::db::connect(&self.db)
+            .and_then(|mut c| crate::db::take(&mut c, &self.account, kind))
+        {
+            Ok(lines) => lines,
+            Err(e) => {
+                warn!(
+                    "{}: reading what the window handed over failed: {e:#}",
+                    self.account
+                );
+                vec![]
+            }
+        }
+    }
+
+    /// "Approve" in the window: `repo#n sha` lines the window queues. Each is approved like the
     /// Feishu card's button, for exactly that commit (a newer push, your own PR or a closed one is refused, and the
     /// reason shows on the record).
     pub fn take_approvals(&self) {
-        let path = approve_file(&self.track);
-        let taken = path.with_extension("taking");
-        if !(taken.exists() || fs::rename(&path, &taken).is_ok()) {
-            return;
-        }
-        let text = fs::read_to_string(&taken).unwrap_or_default();
-        let _ = fs::remove_file(&taken);
-        for line in text.lines() {
+        for line in self.take_queued(crate::db::kind::APPROVE) {
+            let line = line.as_str();
             let mut it = line.split_whitespace();
             if line.starts_with("withdraw ") {
                 // "withdraw repo#n": dismiss the approvals Nod gave on it
@@ -298,23 +309,21 @@ impl Daemon {
             }
         }
         let mut todo = self.engine.collect_todo()?;
-        let track = self.track.clone();
-        // Move the list aside before reading it: "Track" in the window appends to track.txt at any time, and writing
-        // the list back would drop a PR added during the seconds the lookups take. The kept lines are appended to
-        // whatever track.txt holds by then.
-        let taken = track.with_extension("polling");
-        let text = if taken.exists() || fs::rename(&track, &taken).is_ok() {
-            fs::read_to_string(&taken).ok()
-        } else {
-            None
-        };
-        if let Some(text) = text {
+        // Taken off the queue while it is read; what is still open goes back on it. "Track" in the window may add
+        // to the queue meanwhile, which is not lost.
+        let text = self.take_queued(crate::db::kind::TRACK).join(" ");
+        if !text.is_empty() {
             let mut keep = vec![];
             for line in text.split_whitespace() {
+                // "o/r#1!~kimi~<model in hex>": reviewed with that engine (and model) first
+                let (line, pick) = match line.split_once('~') {
+                    Some((l, p)) => (l, parse_pick(p)),
+                    None => (line, None),
+                };
                 // "o/r#1!" = the user asked for a review just now (the "Review" dialog): a failed or waiting review of
                 // the same commit starts over. "o/r#1!!" = "Review again": start over whatever happened before. The
                 // line is kept without the mark, so it happens once.
-                let (line, again, force) = if let Some(l) = line.strip_suffix("!!") {
+                let (line, again, mut force) = if let Some(l) = line.strip_suffix("!!") {
                     (l, true, true)
                 } else if let Some(l) = line.strip_suffix('!') {
                     (l, true, false)
@@ -342,6 +351,17 @@ impl Daemon {
                 keep.push(line.to_string());
                 let mut e = self.store().get(&pr.key()).unwrap_or_default();
                 let busy = ["queued", "reviewing"].contains(&e.status.as_str());
+                if let Some((engine, model)) = pick.clone() {
+                    // asked for by name: reviewed again with it even when this commit was reviewed already
+                    force = true;
+                    let p = crate::engine::Pick {
+                        engine,
+                        model,
+                        sha: pr.head.clone(),
+                    };
+                    self.store().with(&pr.key(), |x| x.pick = Some(p.clone()));
+                    e.pick = Some(p);
+                }
                 if force && e.sha == pr.head && !busy {
                     info!("{line}: reviewing again from scratch on request");
                     self.store().with(&pr.key(), |e| e.reset_for_rereview());
@@ -358,19 +378,15 @@ impl Daemon {
                     todo.push(pr);
                 }
             }
-            // The move succeeds even while the window has track.txt open, so a line it was writing at that very
-            // moment lands in the moved file: read it once more and keep what arrived meanwhile.
-            if let Ok(again) = fs::read_to_string(&taken) {
-                let seen: std::collections::HashSet<&str> = text.split_whitespace().collect();
-                keep.extend(
-                    again
-                        .split_whitespace()
-                        .filter(|l| !seen.contains(l))
-                        .map(str::to_string),
-                );
-            }
-            if keep.is_empty() || append_lines(&track, &keep).is_ok() {
-                let _ = fs::remove_file(&taken);
+            // the same PR twice (handed over again meanwhile) is kept once
+            let mut once = HashSet::new();
+            keep.retain(|l| once.insert(l.clone()));
+            if !keep.is_empty() {
+                if let Err(e) = crate::db::connect(&self.db)
+                    .and_then(|c| crate::db::push(&c, &self.account, crate::db::kind::TRACK, &keep))
+                {
+                    error!("{}: tracked PRs could not be kept: {e:#}", self.account);
+                }
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -393,7 +409,16 @@ impl Daemon {
             let Some(e) = self.store().get(&key) else {
                 continue;
             };
-            if e.card_final || e.card_sent_at.max(e.queued_at) < horizon {
+            // Keep tracking open unapproved/failed PRs even past rereview_days so merging or closing them
+            // clears them from "waiting on you" instead of staying stuck as open forever.
+            let still_open = e
+                .last_pr_status
+                .as_ref()
+                .is_none_or(|s| s.state != "merged" && s.state != "closed");
+            let waiting_on_user = still_open
+                && (e.status == "failed"
+                    || (e.status == "posted" && e.event.as_deref() == Some("COMMENT")));
+            if e.card_final || (!waiting_on_user && e.card_sent_at.max(e.queued_at) < horizon) {
                 continue;
             }
             let st = match parse_key(&key).and_then(|(r, n)| self.engine.forge.pr_status(&r, n)) {
@@ -404,7 +429,8 @@ impl Daemon {
                 }
             };
             let fin = st.state == "merged" || st.state == "closed";
-            if self.engine.refresh(&key, Some(st), false) && fin {
+            let sent = self.engine.refresh(&key, Some(st), false);
+            if fin && (sent || self.engine.cfg.notify.active().is_empty()) {
                 self.store().with(&key, |e| e.card_final = true); // one last update after merge/close, then stop
                 self.store().save();
             }
@@ -532,13 +558,33 @@ impl Daemon {
                     match alert_for(&raw, &mut offline_since, now()) {
                         Some(Outage::Other) => self.engine.alert(&raw),
                         Some(Outage::Offline(min)) => self.engine.alert_offline(min, &raw),
+                        Some(Outage::RateLimited(min)) => self.engine.alert_rate_limited(min, &raw),
                         None => {}
                     }
                 }
             }
-            wait_for_work(&self.track, every);
+            wait_for_work(&self.db, &self.account, every);
         }
     }
+}
+
+/// The engine and model of a hand-over line's `~engine~model-in-hex` part.
+fn parse_pick(p: &str) -> Option<(String, String)> {
+    let (engine, hex) = p.split_once('~').unwrap_or((p, ""));
+    if engine.is_empty() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect();
+    Some((engine.to_string(), String::from_utf8(bytes?).ok()?))
+}
+
+/// The `~engine~model-in-hex` part that asks for an engine (and model) on a hand-over line: hex, so a model name
+/// with spaces or slashes survives the whitespace-separated queue.
+pub fn pick_suffix(engine: &str, model: &str) -> String {
+    let hex: String = model.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("~{engine}~{hex}")
 }
 
 /// Network failures in a row this long before anyone is told: a dropped TLS handshake usually heals by the next poll.
@@ -550,75 +596,43 @@ enum Outage {
     Other,
     /// The code host has been unreachable for this many minutes.
     Offline(u64),
+    /// GitHub has been rate limiting this account for this many minutes.
+    RateLimited(u64),
 }
 
 /// Whether a failed poll is worth a notification now, keeping track of how long the network has been failing.
 fn alert_for(raw: &str, offline_since: &mut Option<f64>, at: f64) -> Option<Outage> {
-    if !crate::supervisor::is_network(raw) {
+    let limited = crate::supervisor::is_rate_limited(raw);
+    if !limited && !crate::supervisor::is_network(raw) {
         *offline_since = None;
         return Some(Outage::Other);
     }
     let since = *offline_since.get_or_insert(at);
     let min = (at - since) / 60.0;
-    (min >= OFFLINE_ALERT_MIN).then_some(Outage::Offline(min as u64))
-}
-
-/// The flag the window drops next to the track file when it hands over a PR. The track file itself keeps every
-/// PR still open, so it cannot be the signal.
-pub fn wake_file(track: &std::path::Path) -> std::path::PathBuf {
-    track.with_extension("wake")
+    (min >= OFFLINE_ALERT_MIN).then_some(if limited {
+        Outage::RateLimited(min as u64)
+    } else {
+        Outage::Offline(min as u64)
+    })
 }
 
 /// Sleep until the next poll, but start at once when the window hands over a PR to review: someone who pastes a
 /// link should not wait for the next round.
-pub fn wait_for_work(track: &std::path::Path, every: Duration) {
-    let wake = wake_file(track);
+pub fn wait_for_work(db: &std::path::Path, account: &str, every: Duration) {
     let until = std::time::Instant::now() + every;
     let tick = Duration::from_millis(500).min(every);
+    let mut conn = crate::db::connect(db).ok();
     while std::time::Instant::now() < until {
-        if fs::remove_file(&wake).is_ok() {
-            return;
+        if let Some(c) = conn.as_mut() {
+            if crate::db::take(c, account, crate::db::kind::WAKE).is_ok_and(|w| !w.is_empty()) {
+                return;
+            }
         }
         thread::sleep(tick);
     }
 }
 
-/// Where the window asks for approvals ("repo#n sha" per line), next to the track file.
-pub fn approve_file(track: &std::path::Path) -> std::path::PathBuf {
-    track.with_extension("approve")
-}
-
-/// The state file of an account: the original GitHub account keeps `state.json`.
-pub fn state_file(account: &str) -> std::path::PathBuf {
-    if account == "github" {
-        paths::data_dir().join("state.json")
-    } else {
-        paths::data_dir().join(format!("state-{account}.json"))
-    }
-}
-
-/// PRs handed over by "Track" in the window, one `repo#n` per line.
-fn append_lines(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    for l in lines {
-        writeln!(f, "{l}")?;
-    }
-    Ok(())
-}
-
-pub fn track_file(account: &str) -> std::path::PathBuf {
-    if account == "github" {
-        paths::data_dir().join("track.txt")
-    } else {
-        paths::data_dir().join(format!("track-{account}.txt"))
-    }
-}
-
-/// heartbeat.json: when the last poll ended and whether it worked, overall and per account. The desktop app shows it
+/// The heartbeat (a database value): when the last poll ended and whether it worked, overall and per account. The desktop app shows it
 /// in the tray and window.
 ///
 /// `fails` counts consecutive failures, so the app can ride out one flaky request without turning red.
@@ -658,7 +672,9 @@ pub fn write_health(account: &str, error: Option<&str>) {
     };
     let v = json!({"at": now(), "pid": std::process::id(), "ok": ok, "error": err, "fails": worst_fails,
                    "account": worst_id, "accounts": accounts});
-    let _ = fs::write(paths::data_dir().join("heartbeat.json"), v.to_string());
+    if let Err(e) = crate::db::set_value("heartbeat", &v.to_string()) {
+        warn!("writing the heartbeat failed: {e:#}");
+    }
 }
 
 /// Where this account's checkouts go: a dry run from the window keeps apart from the worker's.
@@ -767,7 +783,7 @@ pub fn run(cfg: Config) -> Result<()> {
             .name(format!("account-{}", acc.id))
             .spawn(move || {
                 let started = (|| -> Result<Arc<Daemon>> {
-                    let engine = build_engine(cfg, &acc, Store::open(Some(state_file(&acc.id)))?)?;
+                    let engine = build_engine(cfg, &acc, Store::open(None, &acc.id)?)?;
                     info!(
                         "daemon started pid={} account={} ({}) user={} channels={:?}",
                         std::process::id(),
@@ -803,16 +819,24 @@ mod tests {
     #[test]
     fn a_handed_over_pr_wakes_the_poll_once() {
         let dir = tempfile::tempdir().unwrap();
-        let track = dir.path().join("track.txt");
-        fs::write(&track, "o/r#1\n").unwrap(); // a PR that is still tracked must not keep waking the loop
+        let db = dir.path().join("nod.db");
+        let c = crate::db::open_at(&db).unwrap();
+        // a PR that is still tracked must not keep waking the loop
+        crate::db::push(&c, "github", crate::db::kind::TRACK, &["o/r#1".into()]).unwrap();
         let t = std::time::Instant::now();
-        wait_for_work(&track, Duration::from_millis(300));
+        wait_for_work(&db, "github", Duration::from_millis(300));
         assert!(t.elapsed() >= Duration::from_millis(300));
-        fs::write(wake_file(&track), "").unwrap();
+        crate::db::hand_over(&db, "work", crate::db::kind::TRACK, &["o/r#2".into()]).unwrap();
         let t = std::time::Instant::now();
-        wait_for_work(&track, Duration::from_secs(30));
+        wait_for_work(&db, "github", Duration::from_millis(800));
+        assert!(
+            t.elapsed() >= Duration::from_millis(800),
+            "another account's hand-over"
+        );
+        crate::db::hand_over(&db, "github", crate::db::kind::TRACK, &["o/r#3".into()]).unwrap();
+        let t = std::time::Instant::now();
+        wait_for_work(&db, "github", Duration::from_secs(30));
         assert!(t.elapsed() < Duration::from_secs(2));
-        assert!(!wake_file(&track).exists());
     }
 }
 
@@ -838,5 +862,36 @@ mod alert_tests {
             Some(Outage::Other)
         );
         assert_eq!(since, None);
+    }
+
+    #[test]
+    fn a_picked_engine_and_model_survive_the_queue() {
+        let line = format!("o/r#1!{}", pick_suffix("kimi", "cc relay/claude opus"));
+        assert!(!line.contains(' '), "{line}");
+        let (key, p) = line.split_once('~').unwrap();
+        assert_eq!(key, "o/r#1!");
+        assert_eq!(
+            parse_pick(p),
+            Some(("kimi".into(), "cc relay/claude opus".into()))
+        );
+        assert_eq!(
+            parse_pick(&pick_suffix("api:ds", "")[1..]),
+            Some(("api:ds".into(), String::new()))
+        );
+        assert_eq!(parse_pick("~zz"), None);
+    }
+
+    #[test]
+    fn a_rate_limit_is_waited_out_before_anyone_is_told() {
+        // what a poll during the limit reports, as it was logged
+        let limited = "GET /search/issues?q=x: HTTP 403: { \"message\": \"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\" }";
+        let paused = "GitHub rate limit: paused until 03:12 (GitHub asked Nod to slow down)";
+        let mut since = None;
+        assert_eq!(alert_for(limited, &mut since, 1000.0), None);
+        assert_eq!(alert_for(paused, &mut since, 1000.0 + 9.0 * 60.0), None);
+        assert_eq!(
+            alert_for(paused, &mut since, 1000.0 + 11.0 * 60.0),
+            Some(Outage::RateLimited(11))
+        );
     }
 }

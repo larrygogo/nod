@@ -52,6 +52,26 @@ pub struct Round {
     pub direct: bool,
     /// The approval was withdrawn later.
     pub withdrawn: bool,
+    /// The model the engine reviewed with; for a failed round, the one it was set to use (empty = its default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// The review gave no verdict: why. Retries that fail the same way on the same commit and engine fold into one
+    /// round, counted by `tries`, so failures do not push the reviews that worked out of the kept history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tries: u32,
+}
+
+/// An engine (and model) someone picked for reviewing one commit of a PR.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Pick {
+    pub engine: String,
+    /// Empty: the engine's own setting.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// The commit it was picked for: a newer one goes back to the usual engines.
+    pub sha: String,
 }
 
 /// Rounds kept per PR (the oldest go first).
@@ -63,6 +83,12 @@ const ROUNDS_KEPT: usize = 20;
 pub struct Entry {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub status: String,
+    /// The engine (and its model, "" = the engine's own default) reviewing now, while the status is "reviewing".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<(String, String)>,
+    /// The engine picked for reviewing `pick.sha` by hand, if one was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick: Option<Pick>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sha: String,
     pub title: String,
@@ -158,9 +184,40 @@ impl Entry {
             })
     }
 
-    /// The latest round for `sha`, if there is one.
+    /// The latest round for `sha` that is not a failed review, if there is one.
     pub fn round_mut(&mut self, sha: &str) -> Option<&mut Round> {
-        self.rounds.iter_mut().rev().find(|r| r.sha == sha)
+        self.rounds
+            .iter_mut()
+            .rev()
+            .find(|r| r.sha == sha && r.error.is_none())
+    }
+
+    /// A review of `sha` by `engine` that gave no verdict. Folds into a failed round of the same commit and engine
+    /// among the latest failures, so a retrying review leaves one round per engine, not one per attempt.
+    pub fn record_failure(&mut self, sha: &str, engine: &str, model: &str, error: &str) {
+        let error = truncate(error, 800);
+        let same = self
+            .rounds
+            .iter_mut()
+            .rev()
+            .take_while(|r| r.sha == sha && r.error.is_some())
+            .find(|r| r.engine == engine);
+        if let Some(r) = same {
+            r.at = now();
+            r.model = model.into();
+            r.error = Some(error);
+            r.tries += 1;
+            return;
+        }
+        self.push_round(Round {
+            sha: sha.into(),
+            at: now(),
+            engine: engine.into(),
+            model: model.into(),
+            error: Some(error),
+            tries: 1,
+            ..Default::default()
+        });
     }
 
     /// Start a round (a new verdict, or an approval without one).
@@ -242,24 +299,35 @@ pub struct StateData {
     pub prs: HashMap<String, Entry>,
 }
 
-/// state.json behind a mutex. Long operations (GitHub, Claude) never hold the lock.
+/// An account's PRs, kept in memory and written to the database. Long operations (GitHub, Claude) never hold the
+/// lock.
 pub struct Store {
-    pub path: PathBuf,
+    account: String,
+    conn: Mutex<rusqlite::Connection>,
+    /// Each PR as last written, so a save writes only what changed.
+    saved: Mutex<HashMap<String, String>>,
     data: Mutex<StateData>,
     pr_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Store {
-    pub fn open(path: Option<PathBuf>) -> Result<Store> {
-        let path = path.unwrap_or_else(|| paths::data_dir().join("state.json"));
-        let data = if path.exists() {
-            parse_state(&fs::read_to_string(&path)?)?
-        } else {
-            StateData::default()
-        };
+    /// The PRs of `account` in the database at `db` (the app's when `None`).
+    pub fn open(db: Option<PathBuf>, account: &str) -> Result<Store> {
+        let conn = crate::db::connect(&db.unwrap_or_else(crate::db::path))?;
+        let raw = crate::db::load_raw(&conn, account)?;
+        let mut prs = HashMap::new();
+        let mut saved = HashMap::new();
+        for (k, text) in raw {
+            if let Ok(e) = crate::db::parse_entry(&text) {
+                prs.insert(k.clone(), e);
+                saved.insert(k, text);
+            }
+        }
         Ok(Store {
-            path,
-            data: Mutex::new(data),
+            account: account.to_string(),
+            conn: Mutex::new(conn),
+            saved: Mutex::new(saved),
+            data: Mutex::new(StateData { prs }),
             pr_locks: Mutex::new(HashMap::new()),
         })
     }
@@ -292,21 +360,54 @@ impl Store {
             .clone()
     }
 
+    /// A value kept next to the records (same database).
+    pub fn value(&self, key: &str) -> Option<String> {
+        crate::db::get(&self.conn.lock().unwrap_or_else(|e| e.into_inner()), key)
+    }
+
+    pub fn set_value(&self, key: &str, value: &str) {
+        if let Err(e) = crate::db::set(
+            &self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            value,
+        ) {
+            warn!("saving {key} failed: {e:#}");
+        }
+    }
+
     pub fn save(&self) {
         // Hold the lock while writing so a slower save can never overwrite a newer snapshot.
         let guard = self.lock();
-        let text = serde_json::to_string_pretty(&*guard).unwrap_or_default();
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let now: HashMap<&str, String> = guard
+            .prs
+            .iter()
+            .map(|(k, e)| (k.as_str(), serde_json::to_string(e).unwrap_or_default()))
+            .collect();
+        let changed: Vec<(&str, &str)> = now
+            .iter()
+            .filter(|(k, t)| saved.get(**k) != Some(*t))
+            .map(|(k, t)| (*k, t.as_str()))
+            .collect();
+        let removed: Vec<&str> = saved
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !now.contains_key(k))
+            .collect();
+        if changed.is_empty() && removed.is_empty() {
+            return;
         }
-        let tmp = self.path.with_extension("tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &self.path);
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::db::write_prs(&mut conn, &self.account, &changed, &removed) {
+            Ok(()) => {
+                *saved = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
+            }
+            Err(e) => warn!("saving the records failed: {e:#}"),
         }
     }
 }
 
-/// Parse state.json, ignoring null fields (written by other versions) instead of failing on them.
+/// Parse a state.json from before the database, ignoring null fields (written by other versions) instead of failing on them.
 pub fn parse_state(text: &str) -> Result<StateData> {
     let mut v: Value = serde_json::from_str(text)?;
     if let Some(prs) = v.get_mut("prs").and_then(Value::as_object_mut) {
@@ -473,11 +574,20 @@ impl Engine {
         ));
     }
 
+    /// GitHub has been rate limiting this account for `min` minutes in a row.
+    pub fn alert_rate_limited(&self, min: u64, last: &str) {
+        self.send_alert(&tf(
+            self.lang(),
+            "note.rate_limited",
+            &[("min", &min.to_string()), ("err", &truncate(last, 300))],
+        ));
+    }
+
     /// At most one alert every six hours, whatever it says.
     fn send_alert(&self, text: &str) {
-        let p = paths::data_dir().join("alert.json");
-        let last = fs::read_to_string(&p)
-            .ok()
+        let last = self
+            .store
+            .value("alert")
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v["at"].as_f64())
             .unwrap_or(0.0);
@@ -488,7 +598,8 @@ impl Engine {
             info!("[dry-run] alert: {}", truncate(text, 200));
             return;
         }
-        let _ = fs::write(&p, serde_json::json!({"at": now()}).to_string());
+        self.store
+            .set_value("alert", &serde_json::json!({"at": now()}).to_string());
         if let Err(e) = self.notifier.alert(text) {
             warn!("alert failed: {e}");
         }
@@ -579,13 +690,9 @@ impl Engine {
             }
             let same = e.sha == pr.head;
             if same && e.status == "reviewing" {
-                // A previous process died mid-review; retry once it has clearly timed out (twice the limit when a
-                // backup engine may run after the first one timed out)
-                let runs = if self.cfg.review.fallback.is_empty() {
-                    1.0
-                } else {
-                    2.0
-                };
+                // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
+                // switched on: each may run after the one before timed out)
+                let runs = self.cfg.enabled_engines().len().max(1) as f64;
                 if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
                     continue;
                 }
@@ -628,6 +735,8 @@ impl Engine {
         );
         let aborted = || self.store.get(&key).is_some_and(|e| e.aborted);
         let mut wt = None;
+        // Engine runs that gave no verdict (the first engine, when the fallback took over): each leaves a round.
+        let mut failed: Vec<crate::reviewer::Failed> = Vec::new();
         let result: Result<Verdict> = (|| {
             let (w, ctx) = self.reviewer.checkout(pr)?;
             wt = Some(w.clone());
@@ -635,7 +744,31 @@ impl Engine {
                 anyhow::bail!("aborted");
             }
             let disc = self.forge.discussion(pr).unwrap_or_default();
-            let mut v = self.reviewer.ask(&self.cfg, pr, &w, &ctx, &disc)?;
+            // an engine picked by hand for this commit goes first
+            let cfg = match self
+                .store
+                .get(&key)
+                .and_then(|e| e.pick)
+                .filter(|p| p.sha == pr.head)
+            {
+                Some(p) => {
+                    info!("{key}: {} picked for this review", p.engine);
+                    self.cfg.with_pick(&p.engine, &p.model)
+                }
+                None => self.cfg.clone(),
+            };
+            // the window shows which engine and model are at it
+            let started = |name: &str| {
+                let model = crate::reviewer::configured_model(&cfg, name);
+                self.store
+                    .with(&key, |e| e.running = Some((name.to_string(), model)));
+                self.store.save();
+            };
+            let asked = self
+                .reviewer
+                .ask(&cfg, pr, &w, &ctx, &disc, &mut failed, &started);
+            self.store.with(&key, |e| e.running = None);
+            let mut v = asked?;
             // What the engine called this PR's own but sits outside the diff is pre-existing: corrected before it is
             // stored, so the approval rules, the review, the app and the notifications all see the same thing.
             if let Ok(d) = self.forge.diff_lines(pr) {
@@ -661,10 +794,14 @@ impl Engine {
                     if e.sha != pr.head {
                         return false; // a newer commit was queued while we reviewed this one
                     }
+                    for f in &failed {
+                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                    }
                     e.push_round(Round {
                         sha: pr.head.clone(),
                         at: now(),
                         engine: v.meta.engine.clone(),
+                        model: v.meta.model.clone(),
                         summary: v.summary.clone(),
                         findings: v.findings.clone(),
                         ..Default::default()
@@ -711,7 +848,19 @@ impl Engine {
                 error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
                 let trouble = crate::reviewer::classify(&text, now());
+                // Every failed review leaves a round: per engine that ran, or, when none got to run (the checkout
+                // failed), one for the engine that would have.
+                let primary = self.reviewer.primary(&self.cfg, pr);
+                // the engines that ran and failed, for the "waiting for …" note
+                let ran: Vec<String> = failed.iter().map(|f| f.engine.clone()).collect();
                 let (failed, first_wait, note) = self.store.with(&key, |e| {
+                    if failed.is_empty() {
+                        let model = crate::reviewer::configured_model(&self.cfg, &primary);
+                        e.record_failure(&pr.head, &primary, &model, &text);
+                    }
+                    for f in &failed {
+                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                    }
                     e.error = Some(truncate(&text, 800));
                     if let crate::reviewer::Trouble::Quota { until } = trouble {
                         // The engine will work again by itself: wait for it, without using up an attempt.
@@ -740,8 +889,17 @@ impl Engine {
                 });
                 self.store.save();
                 if first_wait {
-                    let id = self.cfg.engine_for(&pr.repo, &self.me);
-                    let engine = review::engine_name(&id);
+                    let ids = if ran.is_empty() {
+                        vec![primary.clone()]
+                    } else {
+                        ran.clone()
+                    };
+                    let id = ids[0].clone();
+                    let sep = if self.lang() == "en" { ", " } else { "、" };
+                    let mut names: Vec<String> =
+                        ids.iter().map(|i| review::engine_name(i)).collect();
+                    names.dedup();
+                    let engine = names.join(sep);
                     let until = self.store.get(&key).map(|e| e.retry_at).unwrap_or_default();
                     let msg = if trouble == crate::reviewer::Trouble::Unavailable {
                         tf(

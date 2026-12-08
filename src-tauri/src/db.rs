@@ -1,0 +1,465 @@
+//! The local database, `nod.db` in the data directory. It holds the configuration, every account's PRs, the small
+//! queues the window hands the worker (PRs to review, approvals, wake-ups) and a few app-wide values (paused, the
+//! worker's heartbeat, the last alert). SQLite in WAL mode, so the window and the worker process use it at once.
+//!
+//! Files from before (config.toml, state*.json, track*.txt, app.json, alert.json, github-*.json) are read in
+//! wherever they turn up, and kept where they were with `.bak` added; secrets stay in the system keychain.
+
+#[cfg(test)]
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::engine::Entry;
+use crate::paths;
+
+/// The app's database. Tests get one of their own, never the installation's.
+pub fn path() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join(format!("nod-test-{}", std::process::id()))
+            .join("nod.db");
+    }
+    paths::data_dir().join("nod.db")
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS prs (
+    account TEXT NOT NULL, key TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (account, key));
+CREATE TABLE IF NOT EXISTS queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, kind TEXT NOT NULL, line TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS queue_by_account ON queue (account, kind);
+";
+
+/// What the window hands an account's worker.
+pub mod kind {
+    /// `repo#n` to review (`!`: again if it failed, `!!`: from scratch); kept while the PR is open.
+    pub const TRACK: &str = "track";
+    /// `repo#n sha` to approve, `withdraw repo#n` to dismiss Nod's approvals.
+    pub const APPROVE: &str = "approve";
+    /// Poll now instead of at the next round.
+    pub const WAKE: &str = "wake";
+}
+
+/// A connection to the database at `path`, with its tables in place.
+pub fn open_at(path: &Path) -> Result<Connection> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let c = Connection::open(path)?;
+    // it may hold secrets the keychain could not take
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    c.busy_timeout(Duration::from_secs(10))?;
+    c.pragma_update(None, "journal_mode", "WAL")?;
+    c.pragma_update(None, "synchronous", "NORMAL")?;
+    c.execute_batch(SCHEMA)?;
+    Ok(c)
+}
+
+/// A connection to the app's database. The first one in a process reads in the files left from before.
+pub fn open() -> Result<Connection> {
+    static IMPORTED: Mutex<bool> = Mutex::new(false);
+    let mut c = open_at(&path())?;
+    let mut done = IMPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    // tests never touch the installation's files
+    if !*done && !cfg!(test) {
+        *done = true;
+        if let Err(e) = import_files(&mut c) {
+            crate::warn!("reading in the files from before: {e:#}");
+        }
+    }
+    Ok(c)
+}
+
+/// A connection to the database at `path`: the app's (old files read in) or another one (tests).
+pub fn connect(path: &Path) -> Result<Connection> {
+    if path == self::path() {
+        open()
+    } else {
+        open_at(path)
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+pub fn get(c: &Connection, key: &str) -> Option<String> {
+    c.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn set(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// A value of the app's database.
+pub fn value(key: &str) -> Option<String> {
+    open().ok().and_then(|c| get(&c, key))
+}
+
+pub fn set_value(key: &str, value: &str) -> Result<()> {
+    set(&open()?, key, value)
+}
+
+pub fn remove_value(key: &str) -> Result<()> {
+    open()?.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+/// The saved configuration (TOML), if any.
+pub fn config_text() -> Option<String> {
+    value("config")
+}
+
+pub fn save_config_text(text: &str) -> Result<()> {
+    set_value("config", text)
+}
+
+// ---------------------------------------------------------------- PRs
+
+/// One stored PR, ignoring null fields (written by other versions) instead of failing on them.
+pub fn parse_entry(text: &str) -> Result<Entry> {
+    let mut v: serde_json::Value = serde_json::from_str(text)?;
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|_, x| !x.is_null());
+    }
+    Ok(serde_json::from_value(v)?)
+}
+
+/// An account's PRs as stored (JSON per PR); unreadable ones are skipped.
+pub fn load_raw(c: &Connection, account: &str) -> Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT key, entry FROM prs WHERE account = ?1")?;
+    let rows = st
+        .query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    Ok(rows)
+}
+
+/// An account's PRs.
+#[cfg(test)]
+pub fn load_prs(c: &Connection, account: &str) -> Result<HashMap<String, Entry>> {
+    Ok(load_raw(c, account)?
+        .into_iter()
+        .filter_map(|(k, e)| parse_entry(&e).ok().map(|e| (k, e)))
+        .collect())
+}
+
+/// Every account's PRs in the app's database.
+pub fn all_prs() -> Vec<(String, String, Entry)> {
+    let Ok(c) = open() else { return vec![] };
+    let Ok(mut st) = c.prepare("SELECT account, key, entry FROM prs") else {
+        return vec![];
+    };
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    });
+    match rows {
+        Ok(rows) => rows
+            .flatten()
+            .filter_map(|(a, k, e)| parse_entry(&e).ok().map(|e| (a, k, e)))
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
+/// Write the PRs that changed (key, JSON) and drop the removed ones, in one go.
+pub fn write_prs(
+    c: &mut Connection,
+    account: &str,
+    changed: &[(&str, &str)],
+    removed: &[&str],
+) -> Result<()> {
+    let tx = c.transaction()?;
+    {
+        let mut up = tx.prepare(
+            "INSERT INTO prs (account, key, entry) VALUES (?1, ?2, ?3)
+             ON CONFLICT (account, key) DO UPDATE SET entry = excluded.entry",
+        )?;
+        for (k, e) in changed {
+            up.execute(params![account, k, e])?;
+        }
+        let mut del = tx.prepare("DELETE FROM prs WHERE account = ?1 AND key = ?2")?;
+        for k in removed {
+            del.execute(params![account, k])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- queues
+
+pub fn push(c: &Connection, account: &str, kind: &str, lines: &[String]) -> Result<()> {
+    let mut st = c.prepare("INSERT INTO queue (account, kind, line) VALUES (?1, ?2, ?3)")?;
+    for l in lines {
+        st.execute(params![account, kind, l])?;
+    }
+    Ok(())
+}
+
+/// Take everything queued for the account of this kind, oldest first.
+pub fn take(c: &mut Connection, account: &str, kind: &str) -> Result<Vec<String>> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let lines = {
+        let mut st =
+            tx.prepare("SELECT line FROM queue WHERE account = ?1 AND kind = ?2 ORDER BY id")?;
+        let lines = st
+            .query_map(params![account, kind], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        lines
+    };
+    tx.execute(
+        "DELETE FROM queue WHERE account = ?1 AND kind = ?2",
+        params![account, kind],
+    )?;
+    tx.commit()?;
+    Ok(lines)
+}
+
+/// Hand the account's worker lines of a kind, and wake it.
+pub fn hand_over(db: &Path, account: &str, kind: &str, lines: &[String]) -> Result<()> {
+    let c = connect(db)?;
+    push(&c, account, kind, lines)?;
+    push(&c, account, self::kind::WAKE, &[String::new()])
+}
+
+// ---------------------------------------------------------------- files from before
+
+/// `p` renamed out of the way with `.bak` added (a number after it when that name is taken).
+fn keep_aside(p: &Path) {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let mut to = p.with_file_name(format!("{name}.bak"));
+    let mut n = 1;
+    while to.exists() {
+        n += 1;
+        to = p.with_file_name(format!("{name}.bak{n}"));
+    }
+    if let Err(e) = fs::rename(p, &to) {
+        crate::warn!("could not set {} aside: {e}", p.display());
+    }
+}
+
+/// The account of a `state*.json` / `track*.txt` name: the original GitHub account had no suffix.
+fn account_of(stem: &str, base: &str) -> Option<String> {
+    if stem == base {
+        Some("github".into())
+    } else {
+        stem.strip_prefix(&format!("{base}-"))
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// Read in the files from before that are there now (any time: the rename from revwarden and the import from
+/// pr-autoreview drop them later), then set them aside. Reading one in again replaces what it holds.
+pub fn import_files(c: &mut Connection) -> Result<Vec<String>> {
+    import_from(c, &paths::config_file(), &paths::data_dir())
+}
+
+pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec<String>> {
+    let mut done = vec![];
+    if config.exists() {
+        let text = fs::read_to_string(config)?;
+        set(c, "config", text.trim_start_matches('\u{feff}'))?;
+        keep_aside(config);
+        done.push(config.display().to_string());
+    }
+    let mut files: Vec<(PathBuf, Option<String>)> = vec![];
+    if let Ok(rd) = fs::read_dir(data) {
+        for e in rd.flatten() {
+            files.push((e.path(), None));
+        }
+    }
+    let dry = data.join("dry-run").join("state.json");
+    if dry.exists() {
+        files.push((dry, Some("dry-run".into())));
+    }
+    for (p, account) in files {
+        if !p.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+        let read = || fs::read_to_string(&p).unwrap_or_default();
+        let took = match ext {
+            "json" if account.is_some() || account_of(stem, "state").is_some() => {
+                let account = account
+                    .clone()
+                    .or_else(|| account_of(stem, "state"))
+                    .unwrap();
+                let data = crate::engine::parse_state(&read())?;
+                let entries: Vec<(String, String)> = data
+                    .prs
+                    .iter()
+                    .map(|(k, e)| (k.clone(), serde_json::to_string(e).unwrap_or_default()))
+                    .collect();
+                let changed: Vec<(&str, &str)> = entries
+                    .iter()
+                    .map(|(k, e)| (k.as_str(), e.as_str()))
+                    .collect();
+                write_prs(c, &account, &changed, &[])?;
+                true
+            }
+            // the window's hand-overs, and lists a worker had moved aside while reading them
+            "txt" | "polling" | "approve" | "taking" if account_of(stem, "track").is_some() => {
+                let account = account_of(stem, "track").unwrap();
+                let kind = if matches!(ext, "approve" | "taking") {
+                    kind::APPROVE
+                } else {
+                    kind::TRACK
+                };
+                let lines: Vec<String> = read()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                push(c, &account, kind, &lines)?;
+                true
+            }
+            "wake" if account_of(stem, "track").is_some() => {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
+            "json" if stem == "app" => {
+                let v: serde_json::Value = serde_json::from_str(&read()).unwrap_or_default();
+                if let Some(p) = v["paused"].as_bool() {
+                    set(c, "paused", if p { "1" } else { "0" })?;
+                }
+                true
+            }
+            "json" if stem == "alert" => {
+                set(c, "alert", read().trim())?;
+                true
+            }
+            "json" if stem == "heartbeat" => {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
+            "json" if stem.starts_with("github-") => {
+                set(
+                    c,
+                    &format!("github-tokens.{}", &stem["github-".len()..]),
+                    read().trim(),
+                )?;
+                true
+            }
+            _ => false,
+        };
+        if took {
+            keep_aside(&p);
+            done.push(p.display().to_string());
+        }
+    }
+    for d in &done {
+        crate::info!("read into the database: {d}");
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The files of an installation from before go into the database once and stay behind as backups.
+    #[test]
+    fn files_from_before_are_read_in_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, data) = (dir.path().join("config.toml"), dir.path().join("data"));
+        fs::create_dir_all(data.join("dry-run")).unwrap();
+        fs::write(&cfg, "\u{feff}language = \"en\"\n").unwrap();
+        fs::write(
+            data.join("state.json"),
+            r#"{"prs": {"o/r#1": {"title": "one", "status": "posted", "error": null}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("state-work.json"),
+            r#"{"prs": {"o/r#2": {"title": "two"}}}"#,
+        )
+        .unwrap();
+        fs::write(data.join("track-work.txt"), "o/r#2!\n\no/r#3\n").unwrap();
+        fs::write(data.join("track.approve"), "o/r#1 abc\n").unwrap();
+        fs::write(data.join("app.json"), r#"{"paused": true}"#).unwrap();
+        fs::write(
+            data.join("dry-run").join("state.json"),
+            r#"{"prs": {"o/r#9": {}}}"#,
+        )
+        .unwrap();
+        fs::write(data.join("autoreview.log"), "kept").unwrap();
+
+        let mut c = open_at(&dir.path().join("nod.db")).unwrap();
+        let done = import_from(&mut c, &cfg, &data).unwrap();
+        assert_eq!(done.len(), 7);
+        assert_eq!(get(&c, "config").as_deref(), Some("language = \"en\"\n"));
+        assert_eq!(get(&c, "paused").as_deref(), Some("1"));
+        assert_eq!(load_prs(&c, "github").unwrap()["o/r#1"].title, "one");
+        assert_eq!(load_prs(&c, "work").unwrap()["o/r#2"].title, "two");
+        assert!(load_prs(&c, "dry-run").unwrap().contains_key("o/r#9"));
+        assert_eq!(
+            take(&mut c, "work", kind::TRACK).unwrap(),
+            vec!["o/r#2!", "o/r#3"]
+        );
+        assert_eq!(
+            take(&mut c, "github", kind::APPROVE).unwrap(),
+            vec!["o/r#1 abc"]
+        );
+        assert!(
+            take(&mut c, "work", kind::TRACK).unwrap().is_empty(),
+            "taken once"
+        );
+        assert!(dir.path().join("config.toml.bak").exists() && !cfg.exists());
+        assert!(data.join("state.json.bak").exists());
+        assert!(data.join("autoreview.log").exists(), "logs are not data");
+
+        // nothing left to read in: a second start changes nothing
+        assert!(import_from(&mut c, &cfg, &data).unwrap().is_empty());
+        // a file that turns up later (the rename from the old app) is read in, and its backup gets its own name
+        fs::write(&cfg, "language = \"zh-CN\"\n").unwrap();
+        import_from(&mut c, &cfg, &data).unwrap();
+        assert_eq!(get(&c, "config").as_deref(), Some("language = \"zh-CN\"\n"));
+        assert!(dir.path().join("config.toml.bak2").exists());
+    }
+
+    /// Only what changed is written; a removed PR goes.
+    #[test]
+    fn prs_are_written_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open_at(&dir.path().join("nod.db")).unwrap();
+        write_prs(
+            &mut c,
+            "a",
+            &[("o/r#1", r#"{"title":"x"}"#), ("o/r#2", "{}")],
+            &[],
+        )
+        .unwrap();
+        write_prs(&mut c, "a", &[("o/r#1", r#"{"title":"y"}"#)], &["o/r#2"]).unwrap();
+        write_prs(&mut c, "b", &[("o/r#1", "{}")], &[]).unwrap();
+        let a = load_prs(&c, "a").unwrap();
+        assert_eq!((a.len(), a["o/r#1"].title.as_str()), (1, "y"));
+        assert_eq!(load_prs(&c, "b").unwrap().len(), 1);
+    }
+}

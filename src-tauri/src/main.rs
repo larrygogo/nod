@@ -7,6 +7,7 @@
 mod app;
 mod config;
 mod daemon;
+mod db;
 mod doctor;
 mod engine;
 #[cfg(test)]

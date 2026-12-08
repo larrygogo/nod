@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::{AlwaysRule, Config};
 use crate::daemon::Daemon;
-use crate::engine::{Engine, Entry, Store};
+use crate::engine::{Engine, Entry, Round, Store};
 use crate::forge::{DiffLines, Forge, Pr, PrStatus};
 use crate::notify::{ClickIds, Notifier};
 use crate::review::tests::{clean, finding};
@@ -152,7 +152,16 @@ impl Reviewer for Fake {
         thread::sleep(Duration::from_millis(d));
         Ok(("wt".into(), "ctx".into()))
     }
-    fn ask(&self, _: &Config, pr: &Pr, _: &Path, _: &Path, _: &str) -> Result<Verdict> {
+    fn ask(
+        &self,
+        _: &Config,
+        pr: &Pr,
+        _: &Path,
+        _: &Path,
+        _: &str,
+        _: &mut Vec<crate::reviewer::Failed>,
+        _: &dyn Fn(&str),
+    ) -> Result<Verdict> {
         let (proc_, fail, msg) = {
             let w = self.w();
             (w.claude_proc, w.claude_fail, w.fail_msg.clone())
@@ -229,7 +238,7 @@ fn setup() -> (Fake, Arc<Engine>, tempfile::TempDir) {
     })));
     let engine = Engine {
         cfg: Config::default(),
-        store: Arc::new(Store::open(Some(dir.path().join("state.json"))).unwrap()),
+        store: Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap()),
         me: "me".into(),
         forge: Arc::new(f.clone()),
         reviewer: Arc::new(f.clone()),
@@ -279,13 +288,9 @@ fn only_requests_from_chosen_authors_are_reviewed() {
         0,
         "alice is not on the list"
     );
-    let track = dir.path().join("track.txt");
-    std::fs::write(
-        &track, "o/r#1!
-",
-    )
-    .unwrap();
-    let d = Daemon::with_track("github", en2, track);
+    let track = dir.path().join("nod.db");
+    queue(&track, crate::db::kind::TRACK, "o/r#1!");
+    let d = Daemon::with_db("github", en2, track);
     d.poll_once().unwrap();
     assert_eq!(e(&en).status, "queued", "handed over by hand: reviewed");
 }
@@ -371,16 +376,9 @@ fn approve_from_the_window() {
     let (f, en, dir) = setup();
     en.review_one(&f.pr()); // bad(): commented, not approved
     assert_eq!(f.w().posts, vec!["COMMENT"]);
-    let track = dir.path().join("track.txt");
-    let d = Daemon::with_track("github", with_cfg(&en, |_| {}), track.clone());
-    std::fs::write(
-        crate::daemon::approve_file(&track),
-        format!(
-            "o/r#1 {HEAD}
-"
-        ),
-    )
-    .unwrap();
+    let track = dir.path().join("nod.db");
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), track.clone());
+    queue(&track, crate::db::kind::APPROVE, &format!("o/r#1 {HEAD}"));
     d.take_approvals();
     assert_eq!(f.w().posts, vec!["COMMENT", "APPROVE"]);
     assert_eq!(e(&en).status, "direct_approved");
@@ -389,12 +387,7 @@ fn approve_from_the_window() {
 
     // "Withdraw approval": the approval is dismissed and the record says so
     f.w().reviews = vec![(2, "APPROVED".into())];
-    std::fs::write(
-        crate::daemon::approve_file(&track),
-        "withdraw o/r#1
-",
-    )
-    .unwrap();
+    queue(&track, crate::db::kind::APPROVE, "withdraw o/r#1");
     d.take_approvals();
     assert_eq!(f.w().dismissed, vec![2]);
     let x = e(&en);
@@ -409,14 +402,7 @@ fn approve_from_the_window() {
 
     // a commit the window showed before a new push: refused, and the record says why
     f.w().pr_head = "bbbbbbb2".into();
-    std::fs::write(
-        crate::daemon::approve_file(&track),
-        format!(
-            "o/r#1 {HEAD}
-"
-        ),
-    )
-    .unwrap();
+    queue(&track, crate::db::kind::APPROVE, &format!("o/r#1 {HEAD}"));
     d.take_approvals();
     assert_eq!(f.w().posts.len(), 2);
     assert!(!e(&en).action_msg.is_empty() && !e(&en).direct_busy);
@@ -428,24 +414,16 @@ fn review_again_starts_over_whatever_happened() {
     let (f, en, dir) = setup();
     en.review_one(&f.pr());
     assert_eq!(f.w().posts, vec!["COMMENT"]);
-    let track = dir.path().join("track.txt");
-    let d = Daemon::with_track("github", with_cfg(&en, |_| {}), track.clone());
-    std::fs::write(
-        &track, "o/r#1!
-",
-    )
-    .unwrap();
+    let track = dir.path().join("nod.db");
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), track.clone());
+    queue(&track, crate::db::kind::TRACK, "o/r#1!");
     d.poll_once().unwrap();
     assert_eq!(
         e(&en).status,
         "posted",
         "the Review dialog alone does not redo a posted review"
     );
-    std::fs::write(
-        &track, "o/r#1!!
-",
-    )
-    .unwrap();
+    queue(&track, crate::db::kind::TRACK, "o/r#1!!");
     d.poll_once().unwrap();
     let x = e(&en);
     assert_eq!(
@@ -513,6 +491,48 @@ fn failure_retries_then_notifies() {
     assert_eq!(e(&en).status, "failed");
     assert_eq!(f.w().updates.last().unwrap().1, "manual");
     assert!(f.w().posts.is_empty());
+    // both attempts are on record, folded into one failed round of that commit
+    let x = e(&en);
+    assert_eq!(x.rounds.len(), 1);
+    let r = &x.rounds[0];
+    assert_eq!(
+        (r.error.as_deref(), r.tries, r.event.as_deref()),
+        (Some("boom"), 2, None)
+    );
+}
+
+/// A failed round stays apart from the reviews that worked: a later verdict is a round of its own, posting attaches
+/// to that one, and a new failure on another engine is a round of its own too.
+#[test]
+fn failed_reviews_leave_their_own_rounds() {
+    let mut x = Entry::default();
+    x.record_failure("a", "claude", "opus", "usage limit reached");
+    x.record_failure("a", "codex", "", "not signed in");
+    x.record_failure("a", "claude", "opus", "usage limit reached again");
+    assert_eq!(
+        x.rounds.len(),
+        2,
+        "one per engine while the failures repeat"
+    );
+    assert_eq!(
+        (x.rounds[0].tries, x.rounds[0].error.as_deref()),
+        (2, Some("usage limit reached again"))
+    );
+    x.push_round(Round {
+        sha: "a".into(),
+        engine: "codex".into(),
+        summary: "fine".into(),
+        ..Default::default()
+    });
+    x.record_outcome("a", "APPROVE", "u", false);
+    assert_eq!(x.rounds[2].event.as_deref(), Some("APPROVE"));
+    assert!(x.rounds[..2].iter().all(|r| r.event.is_none()));
+    x.record_failure("a", "claude", "opus", "usage limit reached");
+    assert_eq!(
+        x.rounds.len(),
+        4,
+        "a failure after a verdict starts a new round"
+    );
 }
 
 #[test]
@@ -618,7 +638,7 @@ fn reviewing_a_failed_pr_again_on_request() {
     en.review_one(&f.pr());
     en.review_one(&f.pr());
     assert_eq!(e(&en).status, "failed");
-    let track = dir.path().join("track.txt");
+    let track = dir.path().join("nod.db");
     let en2 = Engine {
         cfg: en.cfg.clone(),
         store: en.store.clone(),
@@ -627,23 +647,15 @@ fn reviewing_a_failed_pr_again_on_request() {
         reviewer: en.reviewer.clone(),
         notifier: en.notifier.clone(),
     };
-    let d = Daemon::with_track("github", en2, track.clone());
-    std::fs::write(
-        &track, "o/r#1
-",
-    )
-    .unwrap();
+    let d = Daemon::with_db("github", en2, track.clone());
+    queue(&track, crate::db::kind::TRACK, "o/r#1");
     d.poll_once().unwrap();
     assert_eq!(
         e(&en).status,
         "failed",
         "only following it does not review the same commit again"
     );
-    std::fs::write(
-        &track, "o/r#1!
-",
-    )
-    .unwrap();
+    queue(&track, crate::db::kind::TRACK, "o/r#1!");
     d.poll_once().unwrap();
     let x = e(&en);
     assert_eq!(
@@ -651,7 +663,7 @@ fn reviewing_a_failed_pr_again_on_request() {
         ("queued", 0),
         "asked again: starts over"
     );
-    let text = std::fs::read_to_string(&track).unwrap();
+    let text = queued(&track, crate::db::kind::TRACK);
     assert!(
         text.contains("o/r#1") && !text.contains('!'),
         "once: {text}"
@@ -1264,7 +1276,7 @@ fn robot_channels_announce_an_outcome_once_across_refreshes() {
     cfg.notify.slack.url = format!("{}/hook", srv.url);
     let engine = Engine {
         cfg: cfg.clone(),
-        store: Arc::new(Store::open(Some(dir.path().join("state2.json"))).unwrap()),
+        store: Arc::new(Store::open(Some(dir.path().join("nod2.db")), "github").unwrap()),
         me: "me".into(),
         forge: Arc::new(f.clone()),
         reviewer: Arc::new(f.clone()),
@@ -1342,8 +1354,8 @@ fn restart_keeps_reviewed_and_tracked_prs_coming_back() {
         e.posted_at = 0.0;
     });
     f.w().pr_draft = true;
-    let track = dir.path().join("track.txt");
-    std::fs::write(&track, "o/r#1\n").unwrap();
+    let track = dir.path().join("nod.db");
+    queue(&track, crate::db::kind::TRACK, "o/r#1");
     let en2 = Engine {
         cfg: en.cfg.clone(),
         store: en.store.clone(),
@@ -1352,20 +1364,20 @@ fn restart_keeps_reviewed_and_tracked_prs_coming_back() {
         reviewer: en.reviewer.clone(),
         notifier: en.notifier.clone(),
     };
-    let d2 = Daemon::with_track("github", en2, track);
+    let d2 = Daemon::with_db("github", en2, track);
     d2.requeue_unfinished();
     f.w().pr_draft = false;
     d2.poll_once().unwrap();
     assert_eq!(e(&en).status, "queued", "tracked PR is queued again");
 }
 
-/// Regression (code review): the poll rewrote track.txt with the lines it had read, so a PR the window appended while
-/// the lookups ran was lost.
+/// Regression (code review): the poll rewrote the tracked list with the lines it had read, so a PR the window handed
+/// over while the lookups ran was lost. Now every tracked PR that is still open stays queued, once.
 #[test]
 fn tracking_a_pr_during_a_poll_is_not_lost() {
     let (f, en, dir) = setup();
     f.w().pr_head = "bbbbbbb2".into();
-    let track = dir.path().join("track.txt");
+    let track = dir.path().join("nod.db");
     let en2 = Engine {
         cfg: en.cfg.clone(),
         store: en.store.clone(),
@@ -1374,23 +1386,32 @@ fn tracking_a_pr_during_a_poll_is_not_lost() {
         reviewer: en.reviewer.clone(),
         notifier: en.notifier.clone(),
     };
-    let d = Daemon::with_track("github", en2, track.clone());
-    // a poll was interrupted after taking the list aside; meanwhile the window tracked another PR
-    std::fs::write(
-        track.with_extension("polling"),
-        "o/r#1
-",
-    )
-    .unwrap();
-    std::fs::write(
-        &track, "o/r#2
-",
-    )
-    .unwrap();
+    let d = Daemon::with_db("github", en2, track.clone());
+    queue(&track, crate::db::kind::TRACK, "o/r#1");
+    queue(&track, crate::db::kind::TRACK, "o/r#2");
+    queue(&track, crate::db::kind::TRACK, "o/r#1!");
     d.poll_once().unwrap();
-    let text = std::fs::read_to_string(&track).unwrap();
-    assert!(text.contains("o/r#1") && text.contains("o/r#2"), "{text}");
-    assert!(!track.with_extension("polling").exists());
+    let text = queued(&track, crate::db::kind::TRACK);
+    assert_eq!(
+        text,
+        "o/r#1
+o/r#2"
+    );
+}
+
+/// Queue a line for the "github" account's worker in a test database.
+fn queue(db: &std::path::Path, kind: &str, line: &str) {
+    let c = crate::db::open_at(db).unwrap();
+    crate::db::push(&c, "github", kind, &[line.to_string()]).unwrap();
+}
+
+/// What is queued for the "github" account (taken).
+fn queued(db: &std::path::Path, kind: &str) -> String {
+    let mut c = crate::db::open_at(db).unwrap();
+    crate::db::take(&mut c, "github", kind).unwrap().join(
+        "
+",
+    )
 }
 
 /// Regression: the poll read a PR as "reviewed" just before its verdict went up, then

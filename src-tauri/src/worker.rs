@@ -14,7 +14,7 @@ use anyhow::Result;
 use crate::config::{self, Config};
 use crate::engine::Store;
 use crate::forge::resolve;
-use crate::{daemon, notify, paths, util};
+use crate::{daemon, notify, util};
 
 pub const ARG_WORKER: &str = "--worker";
 pub const ARG_DRY_RUN: &str = "--dry-run-review";
@@ -70,11 +70,7 @@ fn dry_run(pr: &str) -> Result<()> {
     let mut cfg: Config = config::load()?;
     cfg.dry_run = true;
     let (acc, repo, n) = resolve(&cfg, pr)?;
-    let mut engine = daemon::build_engine(
-        cfg,
-        &acc,
-        Store::open(Some(paths::data_dir().join("dry-run").join("state.json")))?,
-    )?;
+    let mut engine = daemon::build_engine(cfg, &acc, Store::open(None, "dry-run")?)?;
     engine.notifier = Arc::new(notify::NoNotify);
     let forge = engine.forge.clone();
     let p = forge.fetch_pr(&repo, n)?;

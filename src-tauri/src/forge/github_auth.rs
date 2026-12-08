@@ -151,10 +151,10 @@ fn key(account: &str) -> String {
     format!("forge.{account}.github")
 }
 
-/// Where the tokens go when the system keychain cannot be used (e.g. Linux without a Secret Service), like the
-/// other secrets fall back to config.toml.
-fn fallback_file(account: &str) -> std::path::PathBuf {
-    crate::paths::data_dir().join(format!("github-{account}.json"))
+/// Where the tokens go when the system keychain cannot be used (e.g. Linux without a Secret Service): a value in the
+/// local database, like the other secrets fall back to the saved configuration.
+fn fallback_key(account: &str) -> String {
+    format!("github-tokens.{account}")
 }
 
 pub fn load(account: &str) -> Option<Tokens> {
@@ -163,11 +163,9 @@ pub fn load(account: &str) -> Option<Tokens> {
     let file = if crate::secrets::is_fake() {
         None
     } else {
-        std::fs::read_to_string(fallback_file(account))
-            .ok()
-            .and_then(parse)
+        crate::db::value(&fallback_key(account)).and_then(parse)
     };
-    // Both exist when a keychain write failed once after a refresh: the file then holds the newer pair, and the
+    // Both exist when a keychain write failed once after a refresh: the database then holds the newer pair, and the
     // keychain's refresh token has already been spent. Take whichever expires later.
     newest(kc, file)
 }
@@ -179,38 +177,18 @@ fn newest(a: Option<Tokens>, b: Option<Tokens>) -> Option<Tokens> {
     }
 }
 
-/// Write the fallback file readable by this user only: it holds a live token.
-fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    std::io::Write::write_all(&mut o.open(path)?, text.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        // an older file kept its mode
-    }
-    Ok(())
-}
-
 pub fn save(account: &str, t: &Tokens) -> Result<()> {
     let text = serde_json::to_string(t)?;
     match crate::secrets::set_value(&key(account), &text) {
         Ok(()) => {
-            let _ = std::fs::remove_file(fallback_file(account));
+            let _ = crate::db::remove_value(&fallback_key(account));
             Ok(())
         }
         Err(e) => {
             crate::warn!(
-                "github: keychain unavailable ({e:#}); keeping the sign-in in the data folder"
+                "github: keychain unavailable ({e:#}); keeping the sign-in in the local database"
             );
-            write_private(&fallback_file(account), &text)
+            crate::db::set_value(&fallback_key(account), &text)
         }
     }
 }
@@ -218,7 +196,7 @@ pub fn save(account: &str, t: &Tokens) -> Result<()> {
 pub fn forget(account: &str) {
     crate::secrets::forget_value(&key(account));
     if !crate::secrets::is_fake() {
-        let _ = std::fs::remove_file(fallback_file(account));
+        let _ = crate::db::remove_value(&fallback_key(account));
     }
 }
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value> {
@@ -796,20 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_storage_is_private_and_newest_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("sub").join("github-x.json");
-        write_private(&f, "{}").unwrap();
-        write_private(&f, "{\"access\":\"a\"}").unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"access\":\"a\"}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
+    fn the_newest_sign_in_wins() {
         let t = |a: &str, exp: f64| {
             Some(Tokens {
                 access: a.into(),

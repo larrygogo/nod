@@ -53,11 +53,130 @@ export function daily(rows: Row[], days: number, now = Date.now() / 1000) {
   return out;
 }
 
+export interface EngineMetric {
+  engine: string;
+  rounds: number;
+  prs: number;
+  approved: number;
+  commented: number;
+  failed: number;
+  sev: Record<Sev, number>;
+  ownFindings: number;
+  oldFindings: number;
+  followUps: number;
+  fixed: number;
+  /** Settled PRs whose last posted review was this engine's and held back. */
+  heldSettled: number;
+  /** Of those, the ones you approved anyway with "Approve now". */
+  overridden: number;
+}
+
+/** Per-engine quality metrics computed from recorded review history:
+ *  - approve rate: auto-approved rounds / decided rounds
+ *  - fix rate: after this engine flagged high/medium PR issues, how often the next reviewed commit had fewer
+ *  - bypass rate: among settled PRs this engine's last posted review held back, how often you approved anyway
+ *    ("Approve now"); someone else's approval or merge is theirs, and PRs on an "always approve" rule are left out
+ *  - avg findings & severity mix: PR-introduced findings per round, plus pre-existing issue noise
+ *  `since` (epoch seconds, 0 = everything): only rounds from then on count, so a reset starts the comparison afresh
+ *  without deleting any review. */
+export function engineMetrics(all: Row[], since = 0): EngineMetric[] {
+  const rows = since > 0
+    ? all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= since) })).filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= since))
+    : all;
+  const map = new Map<string, EngineMetric & { prSet: Set<string> }>();
+  const get = (id: string) => {
+    let m = map.get(id);
+    if (!m) {
+      m = {
+        engine: id, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0,
+        sev: { high: 0, medium: 0, low: 0, nit: 0 }, ownFindings: 0, oldFindings: 0,
+        followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, prSet: new Set(),
+      };
+      map.set(id, m);
+    }
+    return m;
+  };
+  const serious = (fs: Finding[]) => fs.filter((f) => f.introduced_by_pr && (f.severity === "high" || f.severity === "medium")).length;
+
+  for (const r of rows) {
+    const prKey = `${r.account}/${r.key}`;
+    // Failures: one per failed round (per engine that ran); records from
+    // before failed rounds were kept count the PR's failed status instead.
+    const failedRounds = r.rounds.filter((x) => x.error && x.engine);
+    for (const x of failedRounds) {
+      const m = get(x.engine);
+      m.failed++;
+      m.prSet.add(prKey);
+    }
+    if (failedRounds.length === 0 && r.status === "failed" && r.engine) {
+      const m = get(r.engine);
+      m.failed++;
+      m.prSet.add(prKey);
+    }
+    // Chronological AI-reviewed rounds (skip bare human direct-approve entries with no AI review content).
+    const aiRounds = [...r.rounds].reverse().filter((x) => (x.summary || x.findings.length > 0) && (x.engine || r.engine));
+    for (let i = 0; i < aiRounds.length; i++) {
+      const x = aiRounds[i];
+      const eid = x.engine || r.engine;
+      if (!eid) continue;
+      const m = get(eid);
+      m.rounds++;
+      m.prSet.add(prKey);
+      const sNow = serious(x.findings);
+      if (x.event === "APPROVE" && !x.direct && !x.withdrawn && sNow === 0) m.approved++;
+      else if (x.event === "COMMENT") m.commented++;
+
+      for (const f of x.findings) {
+        if (f.introduced_by_pr) {
+          m.ownFindings++;
+          if (f.severity in m.sev) m.sev[f.severity as Sev]++;
+        } else {
+          m.oldFindings++;
+        }
+      }
+
+      // Convergence: engine flagged blocking issues and a subsequent commit was reviewed.
+      if (x.event !== "APPROVE" && sNow > 0 && i + 1 < aiRounds.length) {
+        m.followUps++;
+        if (serious(aiRounds[i + 1].findings) < sNow) m.fixed++;
+      }
+    }
+
+    // Bypass rate: among settled PRs whose latest posted AI review was by this engine and held back (high/medium PR
+    // issues or not recommended), how many you approved anyway ("Approve now"). Only your own call counts: a merge on
+    // someone else's approval is not yours, and a PR on an "always approve" rule is approved by the rule.
+    // Only a round whose outcome actually went up on the code host counts: a review that finished after the PR was
+    // already merged (nothing posted) blocked nobody.
+    const lastAi = aiRounds.filter((x) => x.event).pop();
+    if (lastAi) {
+      const eid = lastAi.engine || r.engine;
+      const settled = r.direct || !isOpen(r);
+      if (eid && settled && !r.always) {
+        // r.ai_blocked describes the current verdict, which is only this round's when no later commit was reviewed.
+        const current = lastAi === aiRounds[aiRounds.length - 1] && lastAi.sha === r.sha;
+        // An "Approve now" round keeps the AI's own review, so it still says whether the AI held back.
+        const aiBlocked = (lastAi.event !== "APPROVE" || lastAi.direct) && (current && r.ai_blocked != null ? r.ai_blocked : serious(lastAi.findings) > 0);
+        if (aiBlocked) {
+          const m = get(eid);
+          m.heldSettled++;
+          if (r.direct) m.overridden++;
+        }
+      }
+    }
+  }
+
+  return [...map.values()]
+    .map(({ prSet, ...m }) => ({ ...m, prs: prSet.size }))
+    .filter((m) => m.rounds > 0 || m.failed > 0)
+    .sort((a, b) => b.rounds - a.rounds || b.prs - a.prs);
+}
+
 /** The last seven days (today and the six before, not the calendar week) in numbers: PRs reviewed, review rounds, PRs
  *  Nod approved, PRs held back with a high-severity issue. */
 export function week(rows: Row[], now = Date.now() / 1000) {
   const from = dayStart(now, 6);
-  const rounds = allRounds(rows).filter((x) => x.at >= from);
+  // a review that failed gave no verdict: not counted as one done
+  const rounds = allRounds(rows).filter((x) => x.at >= from && !x.error);
   const prs = new Set(rounds.map((x) => `${x.row.account}/${x.row.key}`));
   const inWeek = rows.filter((r) => prs.has(`${r.account}/${r.key}`));
   return {

@@ -13,8 +13,8 @@ export interface Finding { severity: string; title: string; path: string; line: 
 export interface Row {
   account: string; platform: string; engine: string;
   key: string; title: string; url: string; author: string; status: string; pr_state: string; event: string | null;
-  summary: string | null; findings: Finding[]; reasons: string[]; review_url: string | null; error: string | null; wait_until: number; wait_signin: boolean; sha: string; head: string; action_msg: string; direct_busy: boolean; my_approvals: boolean;
-  rounds: { sha: string; at: number; engine: string; summary: string; findings: Finding[]; event: string | null; url: string | null; comment_url: string | null; direct: boolean; withdrawn: boolean }[]; earlier_approved: boolean; commented: boolean; direct: boolean; at: number;
+  summary: string | null; findings: Finding[]; reasons: string[]; review_url: string | null; error: string | null; wait_until: number; wait_signin: boolean; running_engine?: string; running_model?: string; sha: string; head: string; action_msg: string; direct_busy: boolean; my_approvals: boolean;
+  rounds: { sha: string; at: number; engine: string; summary: string; findings: Finding[]; event: string | null; url: string | null; comment_url: string | null; direct: boolean; withdrawn: boolean; model?: string; error?: string | null; tries?: number }[]; earlier_approved: boolean; commented: boolean; direct: boolean; ai_blocked?: boolean; always?: boolean; at: number;
 }
 export interface Overview {
   version: string; configured: boolean; status: Status; rows: Row[]; legacy: string[]; old_install: boolean; autostart: boolean;
@@ -40,7 +40,7 @@ export interface Config {
   language: string;
   forges?: Account[];
   plugins?: Record<string, Record<string, unknown>>;
-  review: Record<string, any> & { engine: string; per_repo: { repo: string; engine: string }[] };
+  review: Record<string, any> & { engines?: string[] | null; per_repo: { repo: string; engine: string }[] };
   scope: { repos: string[]; exclude_repos: string[]; authors?: string[]; exclude_authors?: string[]; team_requests: boolean };
   approve: { mode: string; repos: string[]; authors: string[]; exclude_repos: string[]; exclude_authors: string[]; always?: { repo: string; author: string }[] };
   daemon: { poll_seconds: number; refresh_seconds: number };
@@ -61,15 +61,21 @@ export const api = {
   save: (cfg: Config, clear: string[] = []) => invoke<string[]>("save_config", { cfg, clear }),
   catalog: (lang?: string) => invoke<Plugin[]>("catalog", { lang }),
   checkAll: (cfg: Config, live: boolean, clear: string[] = []) => invoke<Check[]>("check_tools", { cfg, live, clear }),
+  /** An engine's model list: the last one kept (instant), or fetched now with the window's settings. */
+  engineModelsCached: (engine: string) => invoke<ModelList | null>("engine_models_cached", { engine }),
+  engineModels: (cfg: Config, engine: string, clear: string[] = []) => invoke<ModelList>("engine_models", { cfg, engine, clear }),
   checkPlugin: (cfg: Config, kind: string, id: string, clear: string[] = [], live = true) => invoke<Check[]>("check_plugin", { cfg, kind, id, clear, live }),
   testChannel: (cfg: Config, channel: string, clear: string[] = []) => invoke<string>("test_notification", { cfg, channel, clear }),
   fix: (action: string) => invoke<void>("fix", { action }),
   pause: (paused: boolean) => invoke<void>("set_paused", { paused }),
   restart: () => invoke<void>("restart_worker"),
   autostart: (on: boolean) => invoke<void>("set_autostart", { on }),
-  track: (pr: string, again = false) => invoke<string>("track_pr", { pr, again }),
+  /** `engine` (and `model`): review with that one first instead of one switched on at random. */
+  track: (pr: string, again = false, engine = "", model = "") => invoke<string>("track_pr", { pr, again, engine: engine || null, model: model || null }),
   importOld: () => invoke<string[]>("import_old"),
-  open: (which: "config" | "data" | "log" | "plugins") => invoke<void>("open_location", { which }),
+  open: (which: "data" | "log" | "plugins") => invoke<void>("open_location", { which }),
+  exportConfig: () => invoke<string>("export_config"),
+  importConfig: (text: string) => invoke<string[]>("import_config", { text }),
   url: (url: string) => invoke<void>("open_url", { url }).catch(() => {}),
   githubSession: (account: Account) => invoke<GithubSession>("github_session", { account }),
   githubLoginStart: (account: Account) => invoke<DeviceCode>("github_login_start", { account }),
@@ -95,6 +101,47 @@ export type UpdateState = {
 export function activeChannels(c: Config): string[] {
   if (c.notify.channels?.length) return c.notify.channels.filter((x) => x !== "none");
   return c.notify.channel && c.notify.channel !== "none" ? [c.notify.channel] : [];
+}
+
+/** An extra OpenAI-compatible endpoint ([[review.apis]]): the engine `api:<id>`. */
+/** An engine's models as last fetched; `error` when the last refresh failed (the list is the one before). */
+export interface ModelList { models: ApiModel[]; at: number; error?: string | null }
+
+export interface ApiModel { id: string; context?: number; name?: string }
+export interface ApiEndpoint { id: string; name: string; protocol: string; base_url: string; model: string; key: string; params: string; models?: ApiModel[] }
+
+/** The engines switched on (src-tauri/src/config.rs enabled_engines). Each review takes one at random and, when it
+ *  fails, the next. Settings never read from text have no list yet: Claude Code, as there. */
+export function enabledEngines(c: Config): string[] {
+  return Array.isArray(c.review.engines) ? c.review.engines : ["claude"];
+}
+export const engineOn = (c: Config, e: string) => enabledEngines(c).includes(e);
+
+export function setEngineOn(c: Config, e: string, on: boolean) {
+  const cur = enabledEngines(c).filter((x) => x !== e);
+  c.review.engines = on ? [...cur, e] : cur;
+}
+
+/** The catalog with one engine per extra API endpoint, right after the built-in one: same fields, pointed at that
+ *  endpoint's settings (`review.apis.<i>.…`), so every page names and configures them like any other engine. */
+export function withApis(catalog: Plugin[], c: Config | null): Plugin[] {
+  const base = catalog.find((p) => p.id === "api");
+  if (!base || !c) return catalog;
+  // the name is edited in the pane's title (apiNamePath), not as a field
+  const main: Plugin = { ...base, name: c.review.api?.name || base.name };
+  const extra = ((c.review.apis ?? []) as ApiEndpoint[]).map((a, i): Plugin => ({
+    ...base, id: `api:${a.id}`, name: a.name || `${base.name} ${i + 2}`,
+    fields: base.fields.map((f) => ({ ...f, key: f.key.replace(/^review\.api\./, `review.apis.${i}.`) })),
+  }));
+  const at = catalog.indexOf(base);
+  return [...catalog.slice(0, at), main, ...extra, ...catalog.slice(at + 1)];
+}
+
+/** Where an API engine's name is kept: `review.api.name`, or `review.apis.<i>.name`; null for other engines. */
+export function apiNamePath(c: Config, engine: string): string | null {
+  if (engine === "api") return "review.api.name";
+  const i = ((c.review.apis ?? []) as ApiEndpoint[]).findIndex((a) => `api:${a.id}` === engine);
+  return i >= 0 ? `review.apis.${i}.name` : null;
 }
 
 /** The accounts in effect: [[forges]], or the implicit GitHub account of older configurations. */

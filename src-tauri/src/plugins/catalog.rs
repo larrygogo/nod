@@ -80,6 +80,13 @@ impl Field {
         self.optional = true;
         self
     }
+    fn options(mut self, o: &[(&str, &str)]) -> Self {
+        self.options = o
+            .iter()
+            .map(|(v, l)| (v.to_string(), l.to_string()))
+            .collect();
+        self
+    }
 }
 
 fn b(tone: &'static str, text: String) -> Badge {
@@ -192,17 +199,19 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
           ],
           vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
           "https://moonshotai.github.io/kimi-code/"),
-        p("api", "engine", l.t("OpenAI 兼容 API", "OpenAI-compatible API").as_str(),
+        p("api", "engine", l.t("模型 API", "Model API").as_str(),
           l.t(
-              "OpenAI、DeepSeek、通义千问、Ollama 等兼容接口。接口不支持工具调用时只看代码改动。",
-              "OpenAI, DeepSeek, Qwen, Ollama and other compatible services. An endpoint without tool calls reviews only the changes.",
+              "直接调用模型接口，支持 OpenAI、OpenAI Responses、Anthropic、Google GenAI 四种协议；DeepSeek、Kimi、通义千问、Ollama 等兼容服务走 OpenAI 协议。接口不支持工具调用时只看代码改动。",
+              "Calls a model's API directly over the OpenAI, OpenAI Responses, Anthropic or Google GenAI protocol; DeepSeek, Kimi, Qwen, Ollama and other compatible services use the OpenAI one. An endpoint without tool calls reviews only the changes.",
           ),
           "api",
           vec![
+              f("review.api.protocol", l.t("协议", "Protocol"), "select")
+                  .options(&[("openai", "OpenAI"), ("openai-responses", "OpenAI Responses"), ("anthropic", "Anthropic"), ("google", "Google GenAI")]),
               f("review.api.base_url", l.t("接口地址", "Base URL"), "text").ph("https://api.deepseek.com/v1")
                   .help(l.t("Ollama 填 http://localhost:11434/v1", "For Ollama: http://localhost:11434/v1")),
               f("review.api.model", l.t("模型", "Model"), "text").ph("deepseek-chat"),
-              f("review.api.key", l.t("API 密钥", "API key"), "password").ph(&l.t("本地模型可留空", "May be empty for local models")),
+              f("review.api.key", l.t("API 密钥", "API key"), "password").ph(&l.t("本地模型可留空", "May be empty for local models")).opt(),
               f("review.api.params", l.t("额外请求参数（JSON，可选）", "Extra request parameters (JSON, optional)"), "text")
                   .ph(r#"{"temperature": 0.2, "top_p": 0.9}"#)
                   .help(l.t(

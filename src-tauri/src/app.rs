@@ -1,6 +1,5 @@
 //! The desktop app: window, tray, commands the window calls, and start-up.
 
-use std::io::Write;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +25,7 @@ pub struct AppState {
 }
 
 fn lang() -> String {
-    config::load_from(&paths::config_file(), false)
+    config::load_saved(false)
         .map(|c| c.language)
         .unwrap_or_else(|_| "zh-CN".into())
 }
@@ -133,6 +132,9 @@ struct Row {
     reasons: Vec<String>,
     review_url: Option<String>,
     error: Option<String>,
+    /// While reviewing: the engine at it and its model ("" = the engine's own default).
+    running_engine: String,
+    running_model: String,
     /// A retry waits for the engine's quota until this time (unix seconds); 0 = not waiting for quota.
     wait_until: f64,
     /// While waiting: the engine cannot run (signed out, not installed) rather than out of quota.
@@ -155,6 +157,11 @@ struct Row {
     /// The approval on record is yours by hand ("Approve now"), after Nod itself did not approve: its reasons are why
     /// Nod held back, not why the PR is unapproved.
     direct: bool,
+    /// The AI verdict itself blocked approval (high/medium PR finding, not recommended, or unable), as opposed to
+    /// policy/allowlist/CI rules alone.
+    ai_blocked: bool,
+    /// On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
+    always: bool,
     at: f64,
 }
 
@@ -203,6 +210,8 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
         review_url: e.review_url.clone(),
         error: e.error.clone(),
         wait_until: if e.waits > 0 && e.status == "retry" { e.retry_at } else { 0.0 },
+        running_engine: e.running.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+        running_model: e.running.as_ref().map(|r| r.1.clone()).unwrap_or_default(),
         wait_signin: e.waits > 0
             && e.status == "retry"
             && e.error.as_deref().is_some_and(|m| {
@@ -222,6 +231,7 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
                     "sha": r.sha.chars().take(7).collect::<String>(), "at": r.at, "engine": r.engine,
                     "summary": r.summary, "event": r.event, "url": r.url, "comment_url": r.comment_url,
                     "direct": r.direct, "withdrawn": r.withdrawn,
+                    "model": r.model, "error": r.error, "tries": r.tries,
                     "findings": r.findings.iter().map(|f| json!({"severity": f.severity, "title": f.title,
                         "path": f.path, "line": f.line, "introduced_by_pr": f.introduced_by_pr})).collect::<Vec<_>>(),
                 })
@@ -234,8 +244,25 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
                 && e.direct_approve_id.is_some_and(|id| {
                     e.review_url.as_deref().is_some_and(|u| u.ends_with(&id.to_string()))
                 })),
+        ai_blocked: e.verdict.as_ref().is_some_and(|v| {
+            !v.approve_recommended
+                || !v.unable_reason.is_empty()
+                || v.findings
+                    .iter()
+                    .any(|f| f.introduced_by_pr && (f.severity == "high" || f.severity == "medium"))
+        }),
+        always: false,
         at: e.posted_at.max(e.queued_at).max(e.direct_at),
     }
+}
+
+/// Whether a PR is on an "always approve" rule. `@me` is left unmatched: your own PRs cannot be approved by you.
+fn on_always(cfg: &config::Config, key: &str, author: &str) -> bool {
+    let repo = key.rsplit_once('#').map_or(key, |(r, _)| r);
+    cfg.approve
+        .always
+        .iter()
+        .any(|r| r.matches(repo, author, ""))
 }
 
 #[derive(Serialize)]
@@ -252,10 +279,14 @@ struct Overview {
 #[tauri::command]
 fn overview(app: AppHandle, state: State<AppState>) -> Overview {
     let lang = lang();
+    let cfg = config::load_saved(false).unwrap_or_default();
     let mut rows: Vec<Row> = supervisor::load_all()
         .iter()
         .filter(|(_, _, e)| !e.title.is_empty())
-        .map(|(acc, k, e)| row(&lang, acc, k, e))
+        .map(|(acc, k, e)| Row {
+            always: on_always(&cfg, k, &e.author),
+            ..row(&lang, acc, k, e)
+        })
         .collect();
     rows.sort_by(|a, b| b.at.total_cmp(&a.at));
     rows.truncate(100);
@@ -275,7 +306,7 @@ fn overview(app: AppHandle, state: State<AppState>) -> Overview {
 /// read is reported next to the defaults instead of failing, so the window can still open Settings and repair it.
 #[tauri::command]
 fn get_config() -> Value {
-    match config::load_from(&paths::config_file(), false) {
+    match config::load_saved(false) {
         Ok(c) => {
             json!({"config": secrets::redacted(&c), "secrets": secrets::present(&c), "error": null})
         }
@@ -287,7 +318,8 @@ fn get_config() -> Value {
 /// ones the user cleared, keychain names in `clear`).
 fn from_window(v: Value, clear: &[String]) -> Result<Config, String> {
     let mut c: Config = serde_json::from_value(v).map_err(|e| e.to_string())?;
-    let current = config::load_from(&paths::config_file(), false).unwrap_or_default();
+    c.upgrade();
+    let current = config::load_saved(false).unwrap_or_default();
     secrets::keep_unchanged(&mut c, &current, clear);
     Ok(c)
 }
@@ -468,13 +500,12 @@ fn catalog(lang: Option<String>) -> Vec<crate::plugins::catalog::Plugin> {
     crate::plugins::catalog(&lang.unwrap_or_else(self::lang))
 }
 
-/// Keep a copy of a configuration file that cannot be read before it is replaced, so nothing is lost silently.
+/// Keep a copy of a saved configuration that cannot be read before it is replaced, so nothing is lost silently.
 fn back_up_broken_config() {
-    let p = paths::config_file();
-    if p.exists() && config::load_from(&p, false).is_err() {
-        let to = p.with_extension(format!("toml.broken-{}", util::now() as u64));
-        if std::fs::rename(&p, &to).is_ok() {
-            crate::warn!("unreadable configuration kept as {}", to.display());
+    if let (Some(text), Err(_)) = (crate::db::config_text(), config::load_saved(false)) {
+        let key = format!("config.broken-{}", util::now() as u64);
+        if crate::db::set_value(&key, &text).is_ok() {
+            crate::warn!("unreadable configuration kept in the database as {key}");
         }
     }
 }
@@ -485,7 +516,7 @@ fn parse_config(v: Value, clear: &[String]) -> Result<Config, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Save: secrets go to the keychain, everything else to config.toml; then reviewing restarts with the new settings.
+/// Save: secrets go to the keychain, everything else to the database; then reviewing restarts with the new settings.
 /// Returns the secret fields that had to stay in the file because the keychain is unavailable.
 #[tauri::command]
 async fn save_config(
@@ -494,7 +525,7 @@ async fn save_config(
     clear: Option<Vec<String>>,
 ) -> Result<Vec<String>, String> {
     let c = parse_config(cfg, &clear.unwrap_or_default())?;
-    let previous = config::load_from(&paths::config_file(), false).unwrap_or_default();
+    let previous = config::load_saved(false).unwrap_or_default();
     back_up_broken_config();
     let (disk, kept) = secrets::stash(&c, &previous);
     config::save(&disk).map_err(|e| format!("{e:#}"))?;
@@ -505,6 +536,45 @@ async fn save_config(
             crate::forge::github_auth::forget(&a.id);
         }
     }
+    let sup = state.sup.clone();
+    tauri::async_runtime::spawn_blocking(move || sup.restart())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(kept)
+}
+
+/// "Export": the saved settings as a TOML file in Downloads, shown in the file manager. Secrets in the keychain are not
+/// in it. Returns where it went.
+#[tauri::command]
+fn export_config() -> Result<String, String> {
+    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+    let dir = [paths::home_dir().join("Downloads"), paths::home_dir()]
+        .into_iter()
+        .find(|d| d.is_dir())
+        .unwrap_or_else(paths::home_dir);
+    let day = chrono::Local::now().format("%Y%m%d");
+    let mut p = dir.join(format!("nod-config-{day}.toml"));
+    let mut n = 1;
+    while p.exists() {
+        n += 1;
+        p = dir.join(format!("nod-config-{day}-{n}.toml"));
+    }
+    std::fs::write(&p, config::dumps(&c)).map_err(|e| e.to_string())?;
+    let _ = tauri_plugin_opener::reveal_item_in_dir(&p);
+    Ok(p.display().to_string())
+}
+
+/// "Import": settings from an exported (or hand-written) TOML file replace the saved ones, like saving them in the
+/// window: secrets written in it go to the keychain, keychain secrets it leaves out stay. Reviewing restarts.
+#[tauri::command]
+async fn import_config(state: State<'_, AppState>, text: String) -> Result<Vec<String>, String> {
+    let mut c = config::parse(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{e:#}"))?;
+    let previous = config::load_saved(false).unwrap_or_default();
+    secrets::keep_unchanged(&mut c, &previous, &[]);
+    let c = c.validate().map_err(|e| format!("{e:#}"))?;
+    back_up_broken_config();
+    let (disk, kept) = secrets::stash(&c, &previous);
+    config::save(&disk).map_err(|e| format!("{e:#}"))?;
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
         .await
@@ -651,6 +721,27 @@ async fn github_logout(state: State<'_, AppState>, account: Value) -> Result<(),
     // the worker must stop acting as this user right away, not when its cached token runs out
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The last model list fetched for an engine (instant, for the model picker); `null` before the first.
+#[tauri::command]
+fn engine_models_cached(engine: String) -> Option<crate::reviewer::models::Listed> {
+    crate::reviewer::models::cached(&engine)
+}
+
+/// Fetch an engine's model list now, with the window's unsaved settings (an API engine's address and key, an
+/// engine's command), and keep it. A failure keeps the last list and says why.
+#[tauri::command]
+async fn engine_models(
+    cfg: Value,
+    engine: String,
+    clear: Option<Vec<String>>,
+) -> Result<crate::reviewer::models::Listed, String> {
+    let mut c = from_window(cfg, &clear.unwrap_or_default())?;
+    secrets::hydrate(&mut c);
+    tauri::async_runtime::spawn_blocking(move || crate::reviewer::models::refresh(&c, &engine))
         .await
         .map_err(|e| e.to_string())
 }
@@ -834,7 +925,7 @@ pub fn fix_target(action: &str, cfg: &Config) -> Option<Fix> {
 /// Start a fix: one of a fixed set of commands, completed only from the saved configuration (the claude path).
 #[tauri::command]
 fn fix(action: String) -> Result<(), String> {
-    let c = config::load_from(&paths::config_file(), false).unwrap_or_default();
+    let c = config::load_saved(false).unwrap_or_default();
     match fix_target(&action, &c) {
         Some(Fix::Terminal(cmd, env)) => open_terminal(&cmd, &env).map_err(|e| e.to_string()),
         Some(Fix::Url(url)) => {
@@ -907,16 +998,13 @@ fn withdraw_approval(account: String, key: String) -> Result<(), String> {
 
 /// One request for the account's worker (see `Daemon::take_approvals`), and wake it.
 fn hand_to_worker(account: &str, line: &str) -> Result<(), String> {
-    let track = crate::daemon::track_file(account);
-    let _ = std::fs::create_dir_all(paths::data_dir());
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(crate::daemon::approve_file(&track))
-        .map_err(|e| e.to_string())?;
-    writeln!(f, "{line}").map_err(|e| e.to_string())?;
-    let _ = std::fs::write(crate::daemon::wake_file(&track), "");
-    Ok(())
+    crate::db::hand_over(
+        &crate::db::path(),
+        account,
+        crate::db::kind::APPROVE,
+        &[line.to_string()],
+    )
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -935,8 +1023,13 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn track_pr(pr: String, again: Option<bool>) -> Result<String, String> {
-    let c = config::load_from(&paths::config_file(), false).map_err(|e| format!("{e:#}"))?;
+async fn track_pr(
+    pr: String,
+    again: Option<bool>,
+    engine: Option<String>,
+    model: Option<String>,
+) -> Result<String, String> {
+    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
     let (acc, r, n) = crate::forge::resolve(&c, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
     let (cc, acc2, r2) = (c.clone(), acc.clone(), r.clone());
@@ -976,25 +1069,28 @@ async fn track_pr(pr: String, again: Option<bool>) -> Result<String, String> {
     if let Some(p) = problem {
         return Err(p);
     }
-    let p = crate::daemon::track_file(&acc.id);
-    let _ = std::fs::create_dir_all(paths::data_dir());
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&p)
-        .map_err(|e| e.to_string())?;
     // "!": review it again if its last review of this commit failed or is waiting for the engine;
     // "!!" ("Review again"): review this commit from scratch whatever happened before
     let mark = if again == Some(true) { "!!" } else { "!" };
-    writeln!(f, "{key}{mark}").map_err(|e| e.to_string())?;
-    // wake the account's worker now instead of at its next poll
-    let _ = std::fs::write(crate::daemon::wake_file(&p), "");
+    // an engine picked for this review (and its model): it goes first
+    let pick = match engine.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => crate::daemon::pick_suffix(e, model.as_deref().unwrap_or("").trim()),
+        None => String::new(),
+    };
+    // queued for the account's worker, which wakes now instead of at its next poll
+    crate::db::hand_over(
+        &crate::db::path(),
+        &acc.id,
+        crate::db::kind::TRACK,
+        &[format!("{key}{mark}{pick}")],
+    )
+    .map_err(|e| format!("{e:#}"))?;
     Ok(key)
 }
 
 #[tauri::command]
 async fn dry_run(pr: String) -> Result<Value, String> {
-    let c = config::load_from(&paths::config_file(), false).map_err(|e| format!("{e:#}"))?;
+    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
     let (acc, r, n) = crate::forge::resolve(&c, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
     let text = pr.trim().to_string();
@@ -1043,7 +1139,6 @@ async fn import_old(state: State<'_, AppState>) -> Result<Vec<String>, String> {
 #[tauri::command]
 fn open_location(which: String) -> Result<(), String> {
     let p = match which.as_str() {
-        "config" => paths::config_dir(),
         "plugins" => crate::plugins::external::plugins_dir(),
         "log" => paths::data_dir().join("autoreview.log"),
         _ => paths::data_dir(),
@@ -1067,7 +1162,7 @@ fn open_url(url: String) -> Result<(), String> {
 #[tauri::command]
 fn locations() -> Value {
     json!({
-        "config": paths::config_file(),
+        "database": crate::db::path(),
         "data": paths::data_dir(),
         "log": paths::data_dir().join("autoreview.log"),
     })
@@ -1179,6 +1274,8 @@ fn tray_items_say_what_the_window_says() {
         review_url: None,
         error: None,
         wait_until: 0.0,
+        running_engine: String::new(),
+        running_model: String::new(),
         wait_signin: false,
         sha: String::new(),
         head: String::new(),
@@ -1189,6 +1286,8 @@ fn tray_items_say_what_the_window_says() {
         earlier_approved: false,
         commented: false,
         direct: false,
+        ai_blocked: false,
+        always: false,
         at: 0.0,
     };
     assert_eq!(
@@ -1336,8 +1435,12 @@ pub fn run(hidden: bool) {
             overview,
             get_config,
             save_config,
+            export_config,
+            import_config,
             check_tools,
             check_plugin,
+            engine_models,
+            engine_models_cached,
             github_session,
             github_login_start,
             github_login_poll,

@@ -208,6 +208,9 @@ fn fields_with<'a>(
         ("notify.slack.url".into(), &mut n.slack.url),
         ("review.api.key".into(), &mut c.review.api.key),
     ];
+    for a in c.review.apis.iter_mut() {
+        v.push((format!("review.apis.{}.key", a.id), &mut a.key));
+    }
     for a in c.forges.iter_mut() {
         let k = forge_key(a);
         let id = a.id.clone();
@@ -241,6 +244,17 @@ fn fields_with<'a>(
 fn binding(c: &Config, name: &str) -> String {
     match name {
         "review.api.key" => c.review.api.base_url.trim_end_matches('/').to_string(),
+        n if n.starts_with("review.apis.") => {
+            let id = n
+                .trim_start_matches("review.apis.")
+                .trim_end_matches(".key");
+            c.review
+                .apis
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.base_url.trim_end_matches('/').to_string())
+                .unwrap_or_default()
+        }
         "notify.webhook.secret" => c.notify.webhook.url.clone(),
         "notify.feishu.app_secret" => {
             format!("{}|{}", c.notify.feishu.app_id, c.notify.feishu.domain)
@@ -474,6 +488,26 @@ mod tests {
         );
     }
 
+    /// Regression: the worker validated the saved settings before filling in the keychain's secrets, so a Feishu app
+    /// whose secret is (as it should be) only in the keychain failed with "app_secret is required".
+    #[test]
+    fn saved_settings_load_with_their_keychain_secrets() {
+        use_fake();
+        let text = r#"
+[notify]
+channel = "feishu"
+[notify.feishu]
+app_id = "cli_a"
+app_secret = ""
+recipient = "email:me@example.com"
+"#;
+        let (disk, _) = stash(&crate::config::parse(text).unwrap(), &Config::default());
+        crate::config::save(&disk).unwrap();
+        fake_put("notify.feishu.app_secret", "S");
+        let c = crate::config::load().unwrap();
+        assert_eq!(c.notify.feishu.app_secret, "S");
+    }
+
     /// An installation from before plugins: one implicit GitHub account, a single `notify.channel`, Claude settings at
     /// the top of [review], the Feishu secret in plain text. It must load and behave the same, and saving moves the
     /// secret into the keychain without changing anything else.
@@ -502,12 +536,8 @@ recipient = "email:me@example.com"
             (1, "github", "github")
         );
         assert_eq!(c.notify.active(), vec!["feishu".to_string()]);
-        assert_eq!(c.review.engine, "claude");
-        assert_eq!(c.engine_for("acme/app", "me"), "claude");
-        assert_eq!(
-            crate::daemon::state_file("github").file_name().unwrap(),
-            "state.json"
-        );
+        assert_eq!(c.enabled_engines(), ["claude"]);
+        assert_eq!(c.engine_order("acme/app", "me"), ["claude"]);
         let (disk, kept) = stash(&c, &c);
         assert!(kept.is_empty());
         let text = crate::config::dumps(&disk);

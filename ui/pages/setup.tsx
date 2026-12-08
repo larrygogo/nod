@@ -1,6 +1,6 @@
 // First launch: code host → review engine → notifications → done.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { activeChannels, api, getPath, setPath, type Check, type Config, type Plugin } from "../api";
+import { activeChannels, api, enabledEngines, getPath, setPath, type Check, type Config, type Plugin } from "../api";
 import { useStore } from "../app";
 import { GithubSignIn } from "./plugins";
 import { Icon, Tile } from "../icons";
@@ -68,15 +68,22 @@ function PluginFields({ p, get, set, more, openIfSet }: { p: Plugin; get: Get; s
 function FieldList({ fields, get, set }: { fields: Plugin["fields"]; get: Get; set: Set }) {
   return (
     <div class="fields">
-      {fields.map((f) => (
-        <label class={`field${f.kind === "bool" ? " inline" : ""}`}>
+      {fields.map((f) => f.kind === "bool" ? (
+        <div key={f.key} class="field-switch">
+          <div class="field-switch-text">
+            <span class="field-label">{f.label}</span>
+            {f.help && <span class="muted small">{f.help}</span>}
+          </div>
+          <Switch on={!!get(f.key)} onChange={(v) => set(f.key, v)} label={f.label} />
+        </div>
+      ) : (
+        <label key={f.key} class="field">
           <span class="field-label">{f.label}</span>
-          {f.kind === "bool" ? <Switch on={!!get(f.key)} onChange={(v) => set(f.key, v)} />
-            : f.kind === "select" ? <Select value={String(get(f.key) ?? "")} options={f.options} onChange={(v) => set(f.key, v)} />
-              : f.kind === "password"
-                ? <SecretInput value={String(get(f.key) ?? "")} placeholder={f.placeholder} onInput={(v) => set(f.key, v)} address={isAddress(f)} />
-                : <TextInput type={f.kind === "number" ? "number" : "text"} mono
-                  value={(get(f.key) as string) ?? ""} placeholder={f.placeholder} onInput={(v) => set(f.key, f.kind === "number" ? Number(v) : v)} />}
+          {f.kind === "select" ? <Select value={String(get(f.key) ?? "")} options={f.options} onChange={(v) => set(f.key, v)} />
+            : f.kind === "password"
+              ? <SecretInput value={String(get(f.key) ?? "")} placeholder={f.placeholder} onInput={(v) => set(f.key, v)} address={isAddress(f)} />
+              : <TextInput type={f.kind === "number" ? "number" : "text"} mono
+                value={(get(f.key) as string) ?? ""} placeholder={f.placeholder} onInput={(v) => set(f.key, f.kind === "number" ? Number(v) : v)} />}
           {f.help && <span class="muted small">{f.help}</span>}
         </label>
       ))}
@@ -102,14 +109,15 @@ export function Setup() {
   }, []);
   const accKind = draft.forges?.[0]?.kind;
   // a result belongs to what was checked: clear it when the step or the choice changes
-  useEffect(() => { checkRun.current++; setChecks(null); setMsg(null); setChecking(false); }, [step, accKind, draft.review.engine]);
+  useEffect(() => { checkRun.current++; setChecks(null); setMsg(null); setChecking(false); }, [step, accKind, enabledEngines(draft)[0]]);
 
   const forges = catalog.filter((p) => p.kind === "forge");
   const engines = catalog.filter((p) => p.kind === "engine");
   const channels = catalog.filter((p) => p.kind === "notify");
   const acc = draft.forges?.[0];
   const forge = forges.find((p) => p.id === acc?.kind) ?? forges[0];
-  const engine = engines.find((p) => p.id === draft.review.engine) ?? engines[0];
+  // the first review engine: the one switched on (more can be switched on later under Plugins)
+  const engine = engines.find((p) => p.id === enabledEngines(draft)[0]) ?? engines[0];
 
   // only the latest check may show its result: switching engines while one runs must not show the old engine's
   const checkRun = useRef(0);
@@ -187,7 +195,7 @@ export function Setup() {
         {step === 1 && <>
           <h2>{t("ob.s2")}</h2><p class="muted">{t("ob.s2_help")}</p>
           <div class="choices">
-            {engines.map((p) => <Choice p={p} selected={engine?.id === p.id} onPick={() => edit((c) => { c.review.engine = p.id; })}>
+            {engines.map((p) => <Choice p={p} selected={engine?.id === p.id} onPick={() => edit((c) => { c.review.engines = [p.id]; })}>
               <PluginFields p={p} get={(k) => getPath(draft, k)} set={(k, v) => edit((c) => setPath(c, k, v))} />
             </Choice>)}
           </div>
