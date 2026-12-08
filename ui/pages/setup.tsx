@@ -27,12 +27,11 @@ function Choice({ p, selected, onPick, multi, children }: {
 }) {
   return (
     <div class={`choice-wrap${selected ? " selected" : ""}`}>
-      <button class={`choice${selected ? " selected" : ""}`} onClick={onPick} aria-pressed={selected}>
+      <button class={`choice${selected ? " selected" : ""}`} onClick={onPick} aria-pressed={selected} title={p.description}>
         <Tile icon={p.icon} size={28} />
         <span class="grow">
           <span class="choice-name">{p.name}
             {p.badges.map((b) => <Badge tone={b.tone === "warn" ? "warn" : "cap"}>{b.text}</Badge>)}</span>
-          <span class="muted small">{p.description}</span>
         </span>
         <span class={`pick${multi ? " square" : ""}`}>{selected && <Icon name="check" size={12} />}</span>
       </button>
@@ -157,7 +156,6 @@ export function Setup() {
       <div class="setup-side">
         <div class="brand big"><img src="./logo.svg" alt="" />Nod</div>
         <h1>{t("ob.welcome")}</h1>
-        <p class="muted">{t("ob.intro")}</p>
         <ol class="steps">
           {steps.map((s, i) => <li class={i === step ? "current" : i < step ? "done" : ""}><span>{i < step ? <Icon name="check" size={12} /> : i + 1}</span>{s}</li>)}
         </ol>
@@ -169,7 +167,7 @@ export function Setup() {
       <div class="setup-main">
         <div class="setup-scroll">
         {step === 0 && <>
-          <h2>{t("ob.s1")}</h2><p class="muted">{t("ob.s1_help")}</p>
+          <h2>{t("ob.s1")}</h2>
           {ov.old_install && <Note>{t("ob.old")} <Button small onClick={async () => {
             try { const r = await api.importOld(); toast(r.join(" · ")); await reloadConfig(); await refresh(); }
             catch (e) { setMsg({ tone: "bad", text: errText(e) }); }
@@ -188,12 +186,11 @@ export function Setup() {
           </div>
           <div class="setup-check">
             <Button icon="check" busy={checking} onClick={() => runCheck(() => api.checkPlugin(draft, "forge", acc!.id))}>{t("btn.check")}</Button>
-            {!checks && <span class="muted small">{t("ob.check_first")}</span>}
           </div>
         </>}
 
         {step === 1 && <>
-          <h2>{t("ob.s2")}</h2><p class="muted">{t("ob.s2_help")}</p>
+          <h2>{t("ob.s2")}</h2>
           <div class="choices">
             {engines.map((p) => <Choice p={p} selected={engine?.id === p.id} onPick={() => edit((c) => { c.review.engines = [p.id]; })}>
               <PluginFields p={p} get={(k) => getPath(draft, k)} set={(k, v) => edit((c) => setPath(c, k, v))} />
@@ -201,12 +198,12 @@ export function Setup() {
           </div>
           <div class="setup-check">
             <Button icon="check" busy={checking} onClick={() => runCheck(() => api.checkPlugin(draft, "engine", engine.id))}>{t("btn.check")}</Button>
-            {checking ? <span class="muted small">{t(!quick && engine?.id === "claude" ? "ck.running" : "ck.running_quick")}</span> : !checks && <span class="muted small">{t("ob.check_first")}</span>}
+            {checking ? <span class="muted small">{t(!quick && engine?.id === "claude" ? "ck.running" : "ck.running_quick")}</span> : null}
           </div>
         </>}
 
         {step === 2 && <>
-          <h2>{t("ob.s3")}</h2><p class="muted">{t("ob.s3_help")}</p>
+          <h2>{t("ob.s3")}</h2>
           <div class="choices">
             {channels.map((p) => {
               const on = activeChannels(draft).includes(p.id);

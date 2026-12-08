@@ -60,21 +60,26 @@ export function findingsText(r: Row): { text: string; short: string; tone: strin
   return { text: [count, worst, oldText].filter(Boolean).join(" · "), short: worst || count, tone: high ? "bad" : medium ? "warn" : "" };
 }
 
-export function ReviewRow({ r, onClick, selected, flag }: { r: Row; onClick: () => void; selected?: boolean; flag?: { text: string; hint: string } }) {
+/** One review in the list: a dot (a turning ring while Nod is at it), the title, "repo#12 · author", and on the right
+ *  the time, or the verdict in its colour when the review needs you (a failure, the worst issue). The full status is in
+ *  the tooltip. */
+export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => void; selected?: boolean }) {
   const f = findingsText(r);
+  const tn = tone(r);
   const doneUnapproved = !isOpen(r) && !isApproved(r);
-  // open is the usual case; skip repeating merged/closed in the subtitle when it is already the right-hand status
-  const pr = r.pr_state !== "open" && !doneUnapproved ? prState(r) : null;
+  const pr = r.pr_state !== "open" ? prState(r) : null;
+  const loud = tn === "warn" || tn === "bad";
+  const right = loud ? (f && f.tone && r.status !== "failed" ? { text: f.short, tone: f.tone } : { text: rowStatusLabel(r), tone: tn }) : null;
+  const tip = [rowStatusLabel(r), f?.text, pr && !doneUnapproved ? pr.text : ""].filter(Boolean).join(" · ");
   return (
-    <button class={`review-row${selected ? " selected" : ""}${flag ? " flagged" : ""}${doneUnapproved ? " settled" : ""}`} onClick={onClick}>
-      <span class={`state-dot ${tone(r)}`} />
+    <button class={`review-row${selected ? " selected" : ""}${doneUnapproved ? " settled" : ""}`} onClick={onClick} title={tip}>
+      <span class={`state-dot ${tn}`} aria-label={rowStatusLabel(r)} />
       <span class="grow">
         <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis">{flag && <span class="row-flag" title={flag.hint}>{flag.text}</span>}<Key k={r.key} /> · {r.author} · {ago(r.at)}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
+        <span class="row-sub ellipsis"><Key k={r.key} /> · {r.author}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
       </span>
       <span class="row-right">
-        <span class={`state-label ${tone(r)}`}>{rowStatusLabel(r)}</span>
-        {f && <span class={`find ${doneUnapproved ? "" : f.tone}`} title={f.text}><span class="find-full">{f.text}</span><span class="find-short">{f.short}</span></span>}
+        {right ? <span class={`state-label ${right.tone}`}>{right.text}</span> : <span class="row-time">{ago(r.at)}</span>}
       </span>
     </button>
   );

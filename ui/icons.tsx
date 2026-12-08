@@ -29,6 +29,9 @@ const paths: Record<string, JSX.Element> = {
   "arrow-right": <><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></>,
   more: <><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" /></>,
   plus: <path d="M12 5v14M5 12h14" />,
+  filter: <path d="M4 6h16M7 12h10M10 18h4" />,
+  // an empty slot: keeps menu labels aligned next to the one item that has a check
+  blank: <></>,
   trash: <><path d="M4 7h16M10 11v6M14 11v6" /><path d="M6 7l1 13h10l1-13M9 7V4h6v3" /></>,
   folder: <path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />,
   bell: <><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0" /></>,

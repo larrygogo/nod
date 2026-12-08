@@ -1,14 +1,13 @@
-// Overview: is it working (and the fix if not); one sentence on whether anything waits on you and what Nod did this
-// week, with the week drawn next to it; then the latest reviews by day, newest first, flagged in place.
+// The home pane (right of the review list while nothing is picked): is it working (and the fix if not), what waits on
+// you, the week, the engines compared, and the chain a review runs through.
 import type { Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, lang, t, type Key } from "../i18n";
+import { lang, t } from "../i18n";
 import { useState } from "preact/hooks";
 import { Button, Dialog, Note, Switch } from "../ui";
-import { SEV, daily, dayStart, engineMetrics, needsYou, week, type EngineMetric } from "../derive";
-import { ReviewRow } from "../components/review-row";
+import { SEV, daily, dayStart, engineMetrics, needsYou, type EngineMetric } from "../derive";
 import { healthOf, usePluginHealth } from "../health";
 
 /** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
@@ -33,7 +32,9 @@ export function dayLabel(ts: number): string {
   return new Date(ts * 1000).toLocaleDateString(lang(), { month: "short", day: "numeric" });
 }
 
-export function OverviewPage() {
+/** The right side of the review list while no review is picked: what is wrong (with the fix), what waits on you,
+ *  the week, the engines side by side, and the chain a review runs through. */
+export function OverviewPane() {
   const { ov, draft, catalog, go, refresh, loaded } = useStore();
   const engineKey = (pid: string) => `engine:${pid}`;
   const s = ov.status;
@@ -58,169 +59,99 @@ export function OverviewPage() {
   });
   const brokenTone = broken.some((b) => b.tone === "bad") ? "bad" : "warn";
   const channels = activeChannels(draft);
-  const problem = s.state === "error" || s.state === "paused";
-
-  // One list, newest first, by day: rows that need you are flagged in place, never pinned above newer reviews.
-  const latest = ov.rows.slice(0, 12);
-  const groups: { label: string; rows: Row[] }[] = [];
-  for (const r of latest) {
-    const label = dayLabel(r.at);
-    if (groups[groups.length - 1]?.label === label) groups[groups.length - 1].rows.push(r);
-    else groups.push({ label, rows: [r] });
-  }
-
   const activeForges = accounts(draft).filter((a) => a.enabled);
+  const chainItem = (key: string, icon: string, name: string, h?: string) => (
+    <span class={`chain-item${h ? " " + h : ""}`} key={key} title={h ? `${name} · ${t(h === "bad" ? "pl.broken" : "pl.attention")}` : name}>
+      <Tile icon={icon} size={22} />{h && <Icon name="alert" size={12} />}</span>
+  );
 
   return (
-    <div class="page overview-page">
-      <div class="page-inner">
-        <header class="page-head">
-          <div>
-            <h1>{t("ov.title")}</h1>
-            <div class={`status-line ${s.state}`}>
-              <span class="dot" /><span>{problem ? t(`state.${s.state}` as Key) : stateLabel(s)}</span>
-              {s.state !== "error" && <span class="muted">· {t("status.last_poll", { t: ago(s.last_poll) })}</span>}
-            </div>
+    <div class="home scroll">
+      {/* Paused needs no banner: the title bar's dot says so and its button resumes. */}
+      {s.state === "error" && (
+        <div class="banner bad">
+          <Icon name="alert" />
+          <div class="grow">
+            <div class="banner-title">{stateLabel(s)}</div>
+            {s.error && <details><summary>{t("status.detail")}</summary><code class="small">{s.error}</code></details>}
           </div>
-          <Button icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("btn.by_hand")}</Button>
-        </header>
-
-        {/* Paused needs no banner: the status line says so, and the title bar's status button resumes. */}
-        {s.state === "error" && (
-          <div class="banner bad">
-            <Icon name="alert" />
-            <div class="grow">
-              <div class="banner-title">{stateLabel(s)}</div>
-              {s.error && <details><summary>{t("status.detail")}</summary><code class="small">{s.error}</code></details>}
-            </div>
-            {s.action && <Button kind="primary" small onClick={() => s.action === "settings" || s.action === "plugins" ? go(s.action === "plugins" ? "plugins" : "settings") : api.fix(s.action!)}>{t("btn.fix")}</Button>}
-            <Button small icon="refresh" onClick={async () => { await api.restart(); setTimeout(refresh, 600); }}>{t("btn.retry")}</Button>
-          </div>
-        )}
-
-        {broken.length > 0 && (
-          <div class={`banner ${brokenTone}`}>
-            <Icon name="alert" />
-            <div class="grow">
-              <div class="banner-title">{broken.map((b) => b.title).join(t("ov.broken_join"))}</div>
-              <div class="small">{broken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
-            </div>
-            <Button kind="primary" small onClick={() => go("plugins", `__plugin:${broken[0].k}`)}>{t("ov.broken_go")}</Button>
-          </div>
-        )}
-
-        {ov.legacy.length > 0 && <Note>{t("ov.legacy")} {ov.legacy.join("；")}</Note>}
-
-        <Digest />
-
-        <div class="chain">
-          <div class="chain-stages">
-            <div class="chain-stage">
-              {activeForges.map((a, i) => {
-                const p = plugin(a.kind);
-                const h = healthOf(health[`forge:${a.id}`]);
-                return <span class={`chain-item${h ? " " + h : ""}`} key={`${a.id}-${i}`} title={h ? t(h === "bad" ? "pl.broken" : "pl.attention") : undefined}>
-                  <Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? a.kind}</span>{h && <Icon name="alert" size={12} />}</span>;
-              })}
-            </div>
-            <Icon name="arrow-right" size={12} />
-            <div class="chain-stage">
-              {/* every engine switched on: each review draws one, the next takes over when it fails */}
-              {enabledEngines(draft).map((pid) => {
-                const p = plugin(pid);
-                const h = healthOf(health[engineKey(pid)]);
-                return <span class={`chain-item${h ? " " + h : ""}`} key={pid} title={h ? t(h === "bad" ? "pl.broken" : "pl.attention") : undefined}>
-                  <Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? pid}</span>{h && <Icon name="alert" size={12} />}</span>;
-              })}
-            </div>
-            <Icon name="arrow-right" size={12} />
-            <div class="chain-stage">
-              {channels.length > 0 ? channels.map((c, i) => {
-                const p = plugin(c);
-                return <span class="chain-item" key={`${c}-${i}`}><Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? c}</span></span>;
-              }) : <span class="chain-item muted">{t("ov.no_channel")}</span>}
-            </div>
-          </div>
-          <button class="link small chain-edit" onClick={() => go("plugins")}>{t("ov.change")}<Icon name="chevron" size={13} /></button>
+          {s.action && <Button kind="primary" small onClick={() => s.action === "settings" || s.action === "plugins" ? go(s.action === "plugins" ? "plugins" : "settings") : api.fix(s.action!)}>{t("btn.fix")}</Button>}
+          <Button small icon="refresh" onClick={async () => { await api.restart(); setTimeout(refresh, 600); }}>{t("btn.retry")}</Button>
         </div>
+      )}
 
-        <EngineComparison />
+      {broken.length > 0 && (
+        <div class={`banner ${brokenTone}`}>
+          <Icon name="alert" />
+          <div class="grow">
+            <div class="banner-title">{broken.map((b) => b.title).join(t("ov.broken_join"))}</div>
+            <div class="small">{broken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
+          </div>
+          <Button kind="primary" small onClick={() => go("plugins", `__plugin:${broken[0].k}`)}>{t("ov.broken_go")}</Button>
+        </div>
+      )}
 
-        {groups.map((g, i) => (
-          <section class="block" key={g.label}>
-            <header class="block-head">
-              <div class="block-title-row">
-                <h2 class="block-title">{g.label}</h2>
-                <span class="block-count">{g.rows.length}</span>
-              </div>
-              {i === 0 && <button class="link small" onClick={() => go("reviews")}>{t("btn.all_reviews")} <Icon name="chevron" size={13} /></button>}
-            </header>
-            <div class="list-card">{g.rows.map((r) => <ReviewRow key={id(r)} r={r} flag={needsYou(r) ? needWhy(r) : undefined} onClick={() => go("reviews", id(r))} />)}</div>
-          </section>
-        ))}
-      </div>
+      {ov.legacy.length > 0 && <Note>{t("ov.legacy")} {ov.legacy.join("；")}</Note>}
+
+      <Digest />
+
+      <EngineComparison />
+
+      {/* the chain a review runs through, as marks: code hosts → engines (the next takes over when one fails) → channels */}
+      <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
+        {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
+        <Icon name="arrow-right" size={12} />
+        {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
+        <Icon name="arrow-right" size={12} />
+        {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
+          : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+      </button>
     </div>
   );
 }
 
-/** The first thing on the page: does anything wait on you (and which), what is happening now, and the week in one
- *  sentence with the days drawn next to it. */
+/** What waits on you, large, with each one as a chip that opens it; and the last seven days drawn. Reviews in progress
+ *  are not repeated here: the list on the left shows them turning. */
 function Digest() {
   const { ov, go } = useStore();
   const needs = ov.rows.filter(needsYou);
-  const reviewing = ov.rows.filter((r) => r.status === "reviewing" || r.status === "queued");
   // after an error the rows may be stale: do not claim that nothing waits on you
   const stale = ov.status.state === "error";
-  const ci = ov.rows.filter((r) => r.status === "awaiting_ci");
-  const w = week(ov.rows);
-  // English needs the singular for one; Chinese counts the same either way
-  const n = (k: number, one: string, many: string) => (lang() === "en" ? `${k} ${k === 1 ? one : many}` : String(k));
-  // two clauses that wrap between each other, never leaving two characters alone on the last line
-  const sentence = !w.prs ? t("ov.week_none") : <>
-    <span class="clause">{t("ov.week", { prs: n(w.prs, "PR", "PRs"), rounds: n(w.rounds, "round", "rounds") })}</span>
-    <span class="clause">{t("ov.week_ok", { ok: w.approved }) + (w.held ? t("ov.week_held", { n: w.held }) : "") + t("ov.week_end")}</span>
-  </>;
-  const lead = !ov.rows.length ? t("ov.lead_new") : needs.length ? t(needs.length === 1 ? "ov.lead_need_one" : "ov.lead_need", { n: needs.length })
-    : stale ? t("ov.lead_stale") : t("ov.lead_clear");
-  const tone = !ov.rows.length || (stale && !needs.length) ? "" : needs.length ? "warn" : "good";
+  if (!ov.rows.length) return (
+    <section class="digest empty">
+      <Icon name="pr" size={28} />
+      <div class="digest-lead">{t("ov.lead_new")}</div>
+      <Button kind="primary" icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("ov.first_review")}</Button>
+    </section>
+  );
+  const tone = needs.length ? "warn" : stale ? "" : "good";
   return (
     <section class="digest">
-      <div class="digest-main grow">
-        <div class={`digest-lead ${tone}`}>
-          <span class={`digest-icon ${tone || "neutral"}`}>
-            <Icon name={!ov.rows.length ? "pr" : needs.length ? "inbox" : stale ? "alert" : "check-circle"} size={16} />
-          </span>
-          <span>{lead}</span>
-        </div>
-        <p class="digest-sub">{ov.rows.length ? sentence : t("ov.lead_new_sub")}</p>
-        {!ov.rows.length && <div class="digest-chips"><Button small kind="primary" icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("ov.first_review")}</Button></div>}
-        {(needs.length > 0 || reviewing.length > 0 || ci.length > 0) && (
-          <div class="digest-chips">
-            {needs.slice(0, 3).map((r) => (
-              <button key={id(r)} class="chip warn" title={needWhy(r).hint} onClick={() => go("reviews", id(r))}>
-                <b class="mono">{short(r.key)}</b><span class="ellipsis">{needWhy(r).text}</span>
-              </button>
-            ))}
-            {needs.length > 3 && <button class="chip" onClick={() => go("reviews", "__filter:needs")}>{t("ov.more_needs", { n: needs.length - 3 })}</button>}
-            {reviewing.slice(0, 2).map((r) => (
-              <button key={id(r)} class="chip busy" onClick={() => go("reviews", id(r))}><span class="spinner" />
-                <span class="ellipsis">{t(r.status === "queued" ? "ov.now_queued" : "ov.now_reviewing", { k: short(r.key) })}</span></button>
-            ))}
-            {reviewing.length > 2 && <button class="chip busy" onClick={() => go("reviews", "__filter:active")}><span class="ellipsis">{t("ov.more_active", { n: reviewing.length - 2 })}</span></button>}
-            {ci.length > 0 && <button class="chip busy" onClick={() => go("reviews", id(ci[0]))}><Icon name="check" size={12} />
-              <span class="ellipsis">{t("ov.now_ci", { n: ci.length })}</span></button>}
-          </div>
-        )}
+      <div class={`digest-lead ${tone}`}>
+        {needs.length > 0 ? <><b class="digest-n">{needs.length}</b><span>{t(needs.length === 1 ? "ov.lead_need_one_unit" : "ov.lead_need_unit")}</span></>
+          : <><Icon name={stale ? "alert" : "check-circle"} size={22} /><span>{t(stale ? "ov.lead_stale" : "ov.lead_clear")}</span></>}
       </div>
-      {ov.rows.length > 0 && <WeekBars rows={ov.rows} />}
+      {needs.length > 0 && (
+        <div class="digest-chips">
+          {needs.slice(0, 4).map((r) => (
+            <button key={id(r)} class="chip warn" title={needWhy(r).hint} onClick={() => go("reviews", id(r))}>
+              <span class={`state-dot ${r.status === "failed" ? "bad" : "warn"}`} /><b class="mono">{short(r.key)}</b><span class="ellipsis">{needWhy(r).text}</span>
+            </button>
+          ))}
+          {needs.length > 4 && <button class="chip" onClick={() => go("reviews", "__filter:needs")}>{t("ov.more_needs", { n: needs.length - 4 })}</button>}
+        </div>
+      )}
+      <WeekBars rows={ov.rows} />
     </section>
   );
 }
 
-/** Seven columns, one per day: reviews Nod approved (green) under the ones it only commented on (amber). */
+/** Seven columns, one per day: reviews Nod approved (green) under the ones it only commented on (amber); the legend
+ *  carries the week's totals. */
 function WeekBars({ rows }: { rows: Row[] }) {
   const d = daily(rows, 7);
   const max = Math.max(1, ...d.map((x) => x.approved + x.commented));
+  const ok = d.reduce((a, x) => a + x.approved, 0), no = d.reduce((a, x) => a + x.commented, 0);
   // "周一" / "Mon", not the one-letter form: a lone "一" reads as a dash
   const wd = (ts: number) => new Date(ts * 1000).toLocaleDateString(lang(), { weekday: "short" });
   return (
@@ -233,12 +164,13 @@ function WeekBars({ rows }: { rows: Row[] }) {
               {x.approved > 0 && <span class="seg good" style={{ height: `${(x.approved / max) * 100}%` }} />}
               {x.approved + x.commented === 0 && <span class="seg none" />}
             </div>
-            <span class={`week-day${i === d.length - 1 ? " today" : ""}`}>{wd(x.day)}</span>
+            <span class={`week-day${i === d.length - 1 ? " today" : ""}`}>{i === d.length - 1 ? t("day.today") : wd(x.day)}</span>
           </div>
         ))}
       </div>
       <figcaption class="week-legend">
-        <span><i class="good" />{t("ov.legend_ok")}</span><span><i class="warn" />{t("ov.legend_no")}</span>
+        <span title={t("ov.legend_ok")}><i class="good" />{t("ov.legend_ok_n", { n: ok })}</span>
+        <span title={t("ov.legend_no")}><i class="warn" />{t("ov.legend_no_n", { n: no })}</span>
       </figcaption>
     </figure>
   );
@@ -282,11 +214,10 @@ function EngineComparison() {
       <header class="block-head">
         <div class="block-title-row">
           <h2 class="block-title">{t("ov.engines_title")}</h2>
-          <span class="block-count">{metrics.length}</span>
         </div>
         <span class="engine-tools">
-          <span class="muted small">{prefs.since ? t("ov.eng.since", { d: dateOf(prefs.since) }) : t("ov.engines_sub")}</span>
-          <button class="link small" onClick={() => setManaging(true)}>{t("ov.eng.manage")}</button>
+          {prefs.since > 0 && <span class="muted small">{t("ov.eng.since_short", { d: dateOf(prefs.since) })}</span>}
+          <button class="icon-btn" aria-label={t("ov.eng.manage_title")} title={t("ov.eng.manage_title")} onClick={() => setManaging(true)}><Icon name="settings" size={15} /></button>
         </span>
       </header>
       {managing && <ManageEngines all={everything.map((m) => m.engine)} prefs={prefs} plugin={plugin}

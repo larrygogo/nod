@@ -54,8 +54,7 @@ function Fields({ fields, get, set, secretName, fold, custom }: {
       {fs.map((f) => custom?.(f) ?? (f.kind === "bool" ? (
         <div key={f.key} class="field-switch">
           <div class="field-switch-text">
-            <span class="field-label">{f.label}</span>
-            {f.help && <span class="muted small">{f.help}</span>}
+            <span class="field-label title-line">{f.label}{f.help && <InfoTip text={f.help} />}</span>
           </div>
           <FieldInput f={f} value={get(f.key)} onChange={(v) => set(f.key, v)} secretName={secretName(f.key)} />
         </div>
@@ -63,7 +62,8 @@ function Fields({ fields, get, set, secretName, fold, custom }: {
         <label key={f.key} class="field">
           <span class="field-label">{f.label}</span>
           <FieldInput f={f} value={get(f.key)} onChange={(v) => set(f.key, v)} secretName={secretName(f.key)} />
-          {f.help && <span class="muted small">{f.help}</span>}
+          {/* after the input: a label's click goes to its first control, which must stay the input */}
+          {f.help && <InfoTip text={f.help} />}
         </label>
       )))}
     </div>
@@ -121,19 +121,17 @@ function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, ac
         <header class="pane-head">
           <Tile icon={p.icon} size={40} />
           <div class="grow">
-            <h2>{p.name} {!p.builtin && <Badge tone="info">{t("pl.third")}</Badge>}</h2>
+            <h2 class="title-line">{p.name}{p.description && <InfoTip text={p.description} />} {!p.builtin && <Badge tone="info">{t("pl.third")}</Badge>}</h2>
             {status && <div class="pane-status">{status}</div>}
             {sub && <div class="muted small">{sub}</div>}
           </div>
           {control && <div class="pane-control">{control}</div>}
         </header>
-        <p class="pane-desc">{p.description}</p>
         {p.badges.length > 0 && <div class="caps">{p.badges.map((b) => <Badge tone={b.tone === "warn" ? "warn" : "cap"}>{b.text}</Badge>)}</div>}
       </div>
       {trouble && <section class="pane-card pane-trouble"><Checks checks={result as Check[]} /></section>}
       {account && <section class="pane-card"><h3>{accountTitle ?? t("gh.account")}</h3>{account}</section>}
       <section class="pane-card">
-        <h3>{t("pl.settings")}</h3>
         {children || <p class="muted">{t("pl.no_settings")}</p>}
       </section>
       {(onCheck || p.help_url) && (
@@ -173,7 +171,8 @@ function Item({ icon, name, sub, state, selected, onClick }: {
   );
 }
 
-const On = ({ on }: { on: boolean }) => <span class={`onoff${on ? " on" : ""}`}>{on ? t("pl.enabled") : t("pl.disabled")}</span>;
+/** Switched on: a green dot (the words are its name for screen readers and the tooltip); off: nothing. */
+const On = ({ on }: { on: boolean }) => <span class={`onoff${on ? " on" : ""}`} role="img" aria-label={on ? t("pl.enabled") : t("pl.disabled")} title={on ? t("pl.enabled") : t("pl.disabled")} />;
 
 /** The fields a plugin needs filled in that are still empty (a secret kept in the keychain counts as filled). */
 function missingFields(p: Plugin, get: (k: string) => unknown, secretName: (k: string) => string, secrets: Record<string, boolean>, cleared: string[]): Field[] {
@@ -192,7 +191,7 @@ function SetupState({ missing, health }: { missing: Field[]; health: "bad" | "wa
   if (health) return <span class={`setup-state ${health}`}>{t(health === "bad" ? "pl.broken" : "pl.attention")}</span>;
   return missing.length
     ? <span class="setup-state warn" title={t("pl.missing", { f: missing.map((f) => f.label).join(t("ov.broken_join")) })}>{t("pl.unset")}</span>
-    : <span class="setup-state">{t("pl.set_up")}</span>;
+    : null;
 }
 
 /** A new extra API endpoint's id: api2, api3, … not taken yet. */
@@ -208,7 +207,7 @@ function Group({ title, help, action, children }: {
 }) {
   return (
     <section class="pl-group">
-      <header title={help}><span>{title}</span>{action}</header>
+      {(title || action) && <header title={help}><span>{title}</span>{action}</header>}
       {children}
     </section>
   );
@@ -314,11 +313,11 @@ export function PluginsPage() {
     const baseName = catalog.find((x) => x.id === "api")?.name ?? "";
     const prefix = namePath?.replace(/\.name$/, "");
     pane = p && (
-      <Pane key={p.id} p={p} sub={enabled ? t("pl.random_help") : undefined}
+      <Pane key={p.id} p={p}
         status={<SetupState missing={missingOf(p)} health={healthOf(health[`engine:${p.id}`])} />}
         control={<>
           {/* switched on apart from its settings: every engine that is on takes reviews, in random order */}
-          <span title={isLast ? t("pl.last_engine") : undefined}>
+          <span title={isLast ? t("pl.last_engine") : t("pl.random_help")}>
             <Switch on={enabled} label={t("pl.enabled")} disabled={isLast} onChange={(v) => edit((c) => setEngineOn(c, p.id, v))} />
           </span>
         </>}
@@ -365,12 +364,11 @@ export function PluginsPage() {
   return (
     <div class={`split plugins${showPane ? " has-sel" : ""}`}>
       <div class="split-list pl-list">
-        <header class="page-head"><h1>{t("pl.title")}</h1></header>
         <div class="scroll">
           <Group title={t("pl.forges")} action={<button class="icon-btn" title={t("pl.add_account")} aria-label={t("pl.add_account")} onClick={() => { setAdding(true); setShowPane(true); }}><Icon name="plus" /></button>}>
             {list.map((a) => {
               const p = forgeKinds.find((k) => k.id === a.kind);
-              return <Item key={`${a.id}|${a.kind}`} icon={p?.icon ?? "plugin"} name={p?.name ?? a.kind} sub={`${a.id}${hostOf(a) ? " · " + hostOf(a) : ""}`}
+              return <Item key={`${a.id}|${a.kind}`} icon={p?.icon ?? "plugin"} name={p?.name ?? a.kind} sub={list.length > 1 ? `${a.id}${hostOf(a) ? " · " + hostOf(a) : ""}` : hostOf(a)}
                 state={a.enabled ? flag(`forge:${a.id}`, <On on />) : <On on={false} />} selected={isSel(`forge:${a.id}`)} onClick={() => pick(`forge:${a.id}`)} />;
             })}
             {adding && <div class="pl-item selected"><span class="tile-icon small"><Icon name="plus" size={14} /></span><span class="pl-name">{t("pl.add_account")}</span></div>}
@@ -392,15 +390,15 @@ export function PluginsPage() {
                 selected={isSel(`engine:${p.id}`)} onClick={() => pick(`engine:${p.id}`)} />;
             })}
             <Item icon="rules" name={t("pl.per_repo")}
-              sub={rules.length ? rules.map((r) => `${r.repo || "…"} → ${name(r.engine)}`).join(", ") : t("pl.rules_none")}
+              sub={rules.length ? rules.map((r) => `${r.repo || "…"} → ${name(r.engine)}`).join(", ") : undefined}
               selected={isSel("rules")} onClick={() => pick("rules")} />
           </Group>
           <Group title={t("pl.channels")}>
-            {channels.map((p) => <Item key={p.id} icon={p.icon} name={p.name} sub={<SetupState missing={missingOf(p)} health={null} />} state={<On on={on.includes(p.id)} />}
+            {channels.map((p) => <Item key={p.id} icon={p.icon} name={p.name} sub={on.includes(p.id) ? <SetupState missing={missingOf(p)} health={null} /> : undefined} state={<On on={on.includes(p.id)} />}
               selected={isSel(`notify:${p.id}`)} onClick={() => pick(`notify:${p.id}`)} />)}
           </Group>
-          <Group title={t("pl.third")}>
-            <Item icon="plugin" name={t("pl.third")} sub={third.length ? third.map((p) => p.name).join(", ") : t("pl.no_third")}
+          <Group title="">
+            <Item icon="plugin" name={t("pl.third")} sub={third.length ? third.map((p) => p.name).join(", ") : undefined}
               state={third.some((p) => p.kind === "invalid") ? <span class="onoff bad">{t("pl.invalid_short")}</span> : undefined}
               selected={isSel("third")} onClick={() => pick("third")} />
           </Group>
@@ -538,7 +536,7 @@ function FeishuConnectApp({ fields }: { fields: Field[] }) {
               <span class="field-label">{f.label}</span>
               <FieldInput f={f} value={getPath(draft, f.key)} secretName={pluginSecretName(f.key)}
                 onChange={(v) => edit((c) => { setPath(c, f.key, v); setPath(c, "notify.feishu.app_name", ""); })} />
-              {f.help && <span class="muted small">{f.help}</span>}
+              {f.help && <InfoTip text={f.help} />}
             </label>
           ))}
         </div>
@@ -615,10 +613,9 @@ function FeishuRecipient({ f }: { f: Field }) {
       <>
         <div class="gh-signed">
           <span class="state-dot good" />
-          <span class="grow">{t("fs.sends_to")} <b>{name === ME ? t("fs.you") : name || shortRecipient(recipient)}</b></span>
+          <span class="grow">{t("fs.sends_to")} <b>{name === ME ? t("fs.you") : name || shortRecipient(recipient)}</b>{!name && <InfoTip text={t("fs.no_name")} />}</span>
           <Button small onClick={start} busy={busy} disabled={!ready}>{name ? t("fs.again") : t("fs.sign_in")}</Button>
         </div>
-        {!name && <span class="muted small">{t("fs.no_name")}</span>}
         <button class="link small stack-link" onClick={() => setManual(true)}>{t("fs.type_it")}</button>
       </>
     );
@@ -735,7 +732,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
           // an address that was empty or another protocol's usual one follows the protocol
           if (!base || PROTOCOLS.some(([, , u]) => u === base.replace(/\/$/, ""))) setPath(c, `${prefix}.base_url`, PROTOCOLS.find(([id]) => id === v)![2]);
         })} />
-        <span class="muted small">{t("api.protocol_help")}</span>
+        <InfoTip text={t("api.protocol_help")} />
       </label>
       <label class="field">
         <span class="field-label">{t("api.base_url")}<i class="req">*</i></span>
@@ -753,7 +750,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
 
       <div class="api-models">
         <div class="api-models-head">
-          <span class="field-label">{t("api.models")} <span class="muted">{t("api.n_models", { n: rows.length })}</span></span>
+          <span class="field-label">{t("api.models")}</span>
         </div>
         {rows.length > 0 && <div class="api-model-grid">
           <span class="muted small" title={t("api.use_help")}>{t("api.use")}</span>
@@ -784,7 +781,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
       {params && <label class="field">
         <span class="field-label">{params.label}</span>
         <FieldInput f={params} value={get("params")} onChange={(v) => set("params", v)} />
-        {params.help && <span class="muted small">{params.help}</span>}
+        {params.help && <InfoTip text={params.help} />}
       </label>}
     </div>
   );

@@ -8,7 +8,6 @@ import "./theme";
 import { Icon } from "./icons";
 import { ago, setLang, t, type Key } from "./i18n";
 import { Button, errText } from "./ui";
-import { OverviewPage } from "./pages/overview";
 import { ReviewsPage } from "./pages/reviews";
 import { PluginsPage } from "./pages/plugins";
 import { SettingsPage } from "./pages/settings";
@@ -18,14 +17,14 @@ const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
 
 // ------------------------------------------------------------------ app
 
-const PAGES: Page[] = ["overview", "reviews", "plugins", "settings"];
+const PAGES: Page[] = ["reviews", "plugins", "settings"];
 
 export function App() {
   const [ov, setOv] = useState<Overview | null>(null);
   const [loaded, setLoaded] = useState<LoadedConfig | null>(null);
   const [draft, setDraft] = useState<Config | null>(null);
   const [catalog, setCatalog] = useState<Plugin[]>([]);
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPage] = useState<Page>("reviews");
   const [review, setReview] = useState<string | null>(null);
   const [toastMsg, setToast] = useState<{ text: string; tone: string } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
@@ -54,7 +53,7 @@ export function App() {
     return () => { clearInterval(timer); un.then((f) => f()); };
   }, []);
 
-  // Cmd/Ctrl + 1..4 switches between the four primary views
+  // Cmd/Ctrl + 1..3 switches between the three primary views
   const configured = !!ov?.configured;
   useEffect(() => {
     if (!configured) return;
@@ -108,7 +107,6 @@ export function App() {
       <div class="frame">
         <TopBar />
         <main class="main">
-          {page === "overview" && <OverviewPage />}
           {page === "reviews" && <ReviewsPage />}
           {page === "plugins" && <PluginsPage />}
           {page === "settings" && <SettingsPage />}
@@ -173,11 +171,11 @@ function SetupTitleBar() {
   );
 }
 
-/** Unified top navigation bar: brand + 4 primary destinations on the left, live daemon status & window controls on the right. */
+/** The top bar: the logo (home: the list with nothing picked), then on the right the three places as icons, the update
+ *  and the watch state with its pause button, and the window controls. */
 function TopBar() {
-  const { page, go, ov } = useStore();
+  const { page, go } = useStore();
   const items: [Page, string, Key][] = [
-    ["overview", "home", "nav.overview"],
     ["reviews", "pr", "nav.reviews"],
     ["plugins", "puzzle", "nav.plugins"],
     ["settings", "settings", "nav.settings"],
@@ -186,24 +184,21 @@ function TopBar() {
   return (
     <header class={`topbar${isMac ? " mac" : ""}${!ownTitleBar ? " native" : ""}`} data-tauri-drag-region={drag}>
       <div class="tb-left" data-tauri-drag-region={drag}>
-        <button class="tb-brand" onClick={() => go("overview")} title="Nod">
+        <button class="tb-brand" onClick={() => go("reviews", null as unknown as string)} title="Nod" aria-label="Nod">
           <img src="./logo.svg" alt="" />
-          <span>Nod</span>
         </button>
-        <span class="tb-sep" aria-hidden="true" />
-        <nav class="topnav" aria-label="Main">
-          {items.map(([id, icon, label]) => (
-            <button key={id} class={`nav${page === id ? " active" : ""}`} aria-current={page === id ? "page" : undefined} onClick={() => go(id)}>
-              <Icon name={icon} size={15} />
-              <span>{t(label)}</span>
-              {id === "reviews" && ov.status.active > 0 && <span class="count">{ov.status.active}</span>}
-            </button>
-          ))}
-        </nav>
       </div>
       <div class="tb-fill" data-tauri-drag-region={drag} />
       <div class="tb-right">
         <UpdatePill />
+        <nav class="topnav" aria-label="Main">
+          {items.map(([id, icon, label]) => (
+            <button key={id} class={`nav${page === id ? " active" : ""}`} aria-current={page === id ? "page" : undefined}
+              aria-label={t(label)} title={t(label)} onClick={() => go(id)}>
+              <Icon name={icon} size={17} />
+            </button>
+          ))}
+        </nav>
         <StatusPill />
         {ownTitleBar && !isMac && <WindowControls />}
       </div>
@@ -220,31 +215,27 @@ function UpdatePill() {
     setU({ ...u, installing: true });
     try { await api.installUpdate(); } catch (e) { toast(errText(e), "bad"); setU({ ...u, installing: false }); }
   };
+  const label = `${t("up.available", { v: u.available })} · ${t("up.restart_hint")}`;
   return (
-    <button class="update-pill" disabled={u.installing} title={`${t("up.available", { v: u.available })} · ${t("up.restart_hint")}`} onClick={install}>
-      {u.installing ? <span class="spinner" /> : <Icon name="download" size={13} />}
-      <span>{u.installing ? t("up.installing") : `v${u.available}`}</span>
+    <button class="update-pill" disabled={u.installing} title={label} aria-label={label} onClick={install}>
+      {u.installing ? <span class="spinner" /> : <Icon name="download" size={15} />}
     </button>
   );
 }
 
+/** The watch state as a dot (its words in the tooltip) and the pause / resume button next to it. */
 function StatusPill() {
-  const { ov, refresh, go } = useStore();
+  const { ov, refresh } = useStore();
   const s = ov.status;
   const paused = s.state === "paused";
   const detail = s.active > 0 ? t("status.active", { n: s.active }) : t("status.last_poll", { t: ago(s.last_poll) });
+  const act = paused ? t("btn.resume") : t("btn.pause");
   return (
-    <div class={`status-pill ${s.state}`}>
-      <button class="status-pill-main" title={`${stateLabel(s)} · ${detail}`} onClick={() => go("overview")}>
-        <span class="dot" />
-        <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : t(`state.${s.state}` as Key)}</span>
-      </button>
-      <span class="status-pill-div" aria-hidden="true" />
-      <button class="status-pill-act" title={paused ? t("btn.resume") : t("btn.pause")} aria-label={paused ? t("btn.resume") : t("btn.pause")}
-        onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
-        <Icon name={paused ? "play" : "pause"} size={12} />
-      </button>
-    </div>
+    <button class={`status-pill ${s.state}`} title={`${stateLabel(s)} · ${detail} · ${act}`} aria-label={`${stateLabel(s)} · ${act}`}
+      onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
+      <span class="dot" />
+      <Icon name={paused ? "play" : "pause"} size={12} />
+    </button>
   );
 }
 
