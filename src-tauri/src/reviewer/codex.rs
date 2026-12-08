@@ -7,13 +7,65 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 
+use super::registry::Builtin;
 use super::{json_only, safe_env, verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
+use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::review::{build_prompt, Verdict, SCHEMA};
 use crate::util::{run_raw, which, RunOpts};
 
 pub struct Codex;
+
+/// OpenAI Codex in the engine registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "codex",
+    name: "OpenAI Codex",
+    make: || Box::new(Codex),
+    model: |r| &r.codex.model,
+    model_mut: |r| &mut r.codex.model,
+    signin_fix: (
+        "在终端运行 codex login 重新登录",
+        "run codex login in a terminal",
+    ),
+    models: |cfg| {
+        super::models::codex_list(&super::models::run(
+            &cfg.review.codex.exe,
+            &["debug", "models"],
+        )?)
+    },
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "codex",
+        "engine",
+        "OpenAI Codex",
+        l.t(
+            "用你自己的 OpenAI 账号，在系统只读沙箱里运行。",
+            "OpenAI's Codex CLI on your own account, in its read-only OS sandbox.",
+        ),
+        "openai",
+        vec![
+            f("review.codex.exe", l.t("程序路径", "Program"), "text")
+                .ph("codex")
+                .opt(),
+            f("review.codex.model", l.t("模型", "Model"), "text")
+                .ph(&l.t("默认", "Default"))
+                .opt(),
+        ],
+        vec![
+            b("good", l.t("读整个仓库", "Reads the whole repository")),
+            b(
+                "good",
+                l.t("只读沙箱，不能联网", "Read-only sandbox, no network"),
+            ),
+        ],
+        "https://developers.openai.com/codex/cli",
+    )
+}
 
 pub fn tools(lang: &str) -> &'static str {
     if lang == "en" {

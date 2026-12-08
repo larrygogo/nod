@@ -9,8 +9,6 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::paths;
-
 pub const LANGUAGES: [&str; 2] = ["zh-CN", "en"];
 pub const APPROVE_MODES: [&str; 2] = ["auto", "never"];
 /// Built-in notification channels ("none" is the legacy single-channel value for "nothing").
@@ -56,12 +54,13 @@ pub fn feishu_recipient(raw: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Review {
-    /// The default engine: one of ENGINES or `ext:<plugin>`.
+    /// Before: the default engine, always switched on. Read from older settings into `engines`, never written.
+    #[serde(skip_serializing)]
     pub engine: String,
     /// Use another engine for some repositories (first match wins).
     pub per_repo: Vec<EngineRule>,
-    /// Review with this engine when the chosen one fails for any reason (out of quota, signed out, a timeout, an
-    /// error); "" = none, retry or wait for it instead.
+    /// Before: the engine to use when the default failed. Read from older settings into `engines`, never written.
+    #[serde(skip_serializing)]
     pub fallback: String,
     /// Claude Code (the original settings, kept at the top level of [review] for older files).
     pub claude: String,
@@ -87,6 +86,14 @@ pub struct Review {
     #[serde(skip_serializing)]
     pub gemini: Gemini,
     pub api: ApiEngine,
+    /// More OpenAI-compatible endpoints, each an engine of its own (`api:<id>`), beside `api`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apis: Vec<ApiEngine>,
+    /// The engines switched on. Each review takes one of them at random (a repository's own engine first, when a
+    /// rule names one) and, when it fails, the next, until one gives a verdict. Not set (older files): the ones in
+    /// use (default, fallback, per-repository rules); `upgrade` fills it in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engines: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -172,9 +179,19 @@ impl Default for Gemini {
 }
 
 /// Any OpenAI-compatible chat completions endpoint (OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, …).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default, deny_unknown_fields)]
+#[ts(rename = "ApiEndpoint")]
 pub struct ApiEngine {
+    /// For an endpoint in `review.apis`: its engine is `api:<id>`. Empty for `review.api` itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// What the window calls it; empty = "OpenAI-compatible API".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The wire protocol, one of API_PROTOCOLS: "openai" (chat completions), "openai-responses", "anthropic"
+    /// (Messages) or "google" (Gemini generateContent).
+    pub protocol: String,
     pub base_url: String,
     pub model: String,
     /// Stored in the system keychain; only kept here when the keychain is unavailable.
@@ -185,17 +202,42 @@ pub struct ApiEngine {
     /// No longer used: the engine finds the model's context by itself. Still read so that settings files of 0.1.x
     /// load; never written.
     #[serde(skip_serializing)]
+    #[ts(skip)]
     pub max_diff_kb: u64,
+    /// The endpoint's models as listed in the window; `model` is the one that reviews.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ApiModel>,
+}
+
+/// One model of an API endpoint.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiModel {
+    pub id: String,
+    /// Context length in tokens; 0 = not known (the engine finds out by itself).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context: u64,
+    /// What the window shows; empty = the id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Default for ApiEngine {
     fn default() -> Self {
         ApiEngine {
+            id: String::new(),
+            name: String::new(),
+            protocol: "openai".into(),
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
             key: String::new(),
             params: String::new(),
             max_diff_kb: 0,
+            models: vec![],
         }
     }
 }
@@ -203,7 +245,19 @@ impl Default for ApiEngine {
 /// Request fields the API engine fills in itself; `review.api.params` cannot set them.
 pub const API_RESERVED: [&str; 5] = ["model", "messages", "tools", "tool_choice", "stream"];
 
+/// Protocols an API endpoint can speak.
+pub const API_PROTOCOLS: [&str; 4] = ["openai", "openai-responses", "anthropic", "google"];
+
 impl ApiEngine {
+    /// The context length (tokens) listed for the reviewing model, if any.
+    pub fn context(&self) -> Option<u64> {
+        self.models
+            .iter()
+            .find(|m| m.id == self.model)
+            .map(|m| m.context)
+            .filter(|&c| c > 0)
+    }
+
     /// `params` read as a JSON object (empty when it is empty).
     pub fn extra(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
         if self.params.trim().is_empty() {
@@ -228,7 +282,7 @@ impl ApiEngine {
 impl Default for Review {
     fn default() -> Self {
         Review {
-            engine: "claude".into(),
+            engine: String::new(),
             per_repo: vec![],
             fallback: String::new(),
             claude: "claude".into(),
@@ -247,6 +301,8 @@ impl Default for Review {
             kimi: Kimi::default(),
             gemini: Gemini::default(),
             api: ApiEngine::default(),
+            apis: vec![],
+            engines: None,
         }
     }
 }
@@ -512,6 +568,21 @@ pub struct ForgeAccount {
     pub settings: toml::Table,
 }
 
+impl ForgeAccount {
+    /// The keychain name of this account's token.
+    pub fn secret_name(&self) -> String {
+        format!("forge.{}.token", self.id)
+    }
+
+    /// The account's token (keychain, or the saved settings as a fallback).
+    pub fn token(&self) -> String {
+        if !self.token.is_empty() {
+            return self.token.clone();
+        }
+        crate::secrets::get(&self.secret_name()).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -533,6 +604,9 @@ pub struct Config {
     /// Development aid, not documented.
     #[serde(skip)]
     pub test_direct_button_on_own_pr: bool,
+    /// Runtime only: the engine someone picked for this one review ("Review" with an engine chosen), tried first.
+    #[serde(skip)]
+    pub engine_first: String,
 }
 
 impl Default for Config {
@@ -548,6 +622,7 @@ impl Default for Config {
             notify: Notify::default(),
             dry_run: false,
             test_direct_button_on_own_pr: false,
+            engine_first: String::new(),
         }
     }
 }
@@ -592,6 +667,33 @@ impl Config {
                 *e = "antigravity".into();
             }
         }
+        // "Default" and "fallback" gave way to one list of engines switched on, tried in random order. The default
+        // was always on, so it joins the list; the fallback only when the list was not set (it was off otherwise).
+        let legacy = std::mem::take(&mut r.engine);
+        let fallback = std::mem::take(&mut r.fallback);
+        let derived = r.engines.is_none();
+        let mut on = r.engines.take().unwrap_or_default();
+        let mut add = |e: &str| {
+            if !e.is_empty() && !on.iter().any(|x| x == e) {
+                on.push(e.to_string());
+            }
+        };
+        add(&legacy);
+        if derived {
+            add(&fallback);
+            for rule in &r.per_repo {
+                add(&rule.engine);
+            }
+        }
+        if derived && on.is_empty() {
+            on.push("claude".into()); // an old file that never named an engine used Claude Code
+        }
+        // the default came first; keep it first so the list reads as before
+        if let Some(i) = on.iter().position(|e| *e == legacy) {
+            let d = on.remove(i);
+            on.insert(0, d);
+        }
+        r.engines = Some(on);
         let a = &mut self.approve;
         for author in std::mem::take(&mut a.always_authors) {
             a.always.push(AlwaysRule {
@@ -651,6 +753,35 @@ impl Config {
         }
         if let Err(e) = r.api.extra() {
             errs.push(e.to_string());
+        }
+        for a in std::iter::once(&r.api).chain(&r.apis) {
+            if !a.protocol.is_empty() && !API_PROTOCOLS.contains(&a.protocol.as_str()) {
+                errs.push(format!(
+                    "review.api{}: protocol must be one of {API_PROTOCOLS:?}, got {:?}",
+                    if a.id.is_empty() {
+                        String::new()
+                    } else {
+                        format!("s.{}", a.id)
+                    },
+                    a.protocol
+                ));
+            }
+        }
+        let mut api_ids = std::collections::HashSet::new();
+        for a in &r.apis {
+            let id_ok = !a.id.is_empty()
+                && a.id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !id_ok || !api_ids.insert(a.id.clone()) {
+                errs.push(format!(
+                    "review.apis: id {:?} must be unique and made of letters, digits, - and _",
+                    a.id
+                ));
+            }
+            if let Err(e) = a.extra() {
+                errs.push(format!("review.apis.{}: {e}", a.id));
+            }
         }
         if self.daemon.poll_seconds < 10.0 {
             errs.push(
@@ -733,18 +864,18 @@ impl Config {
                 ));
             }
         }
-        let engine_ok = |e: &str| ENGINES.contains(&e) || e.starts_with("ext:");
-        if !engine_ok(&self.review.engine) {
-            errs.push(format!(
-                "review.engine must be one of {ENGINES:?}, got {:?}",
-                self.review.engine
-            ));
+        let engine_ok =
+            |e: &str| ENGINES.contains(&e) || e.starts_with("ext:") || self.api_for(e).is_some();
+        let on = self.enabled_engines();
+        if on.is_empty() {
+            errs.push("review.engines: switch on at least one review engine".into());
         }
-        if !self.review.fallback.is_empty() && !engine_ok(&self.review.fallback) {
-            errs.push(format!(
-                "review.fallback must be empty or one of {ENGINES:?}, got {:?}",
-                self.review.fallback
-            ));
+        for e in &on {
+            if !engine_ok(e) {
+                errs.push(format!(
+                    "review.engines: {e:?} is not one of {ENGINES:?}, an `api:` endpoint or an `ext:` plugin"
+                ));
+            }
         }
         for rule in &self.review.per_repo {
             if !engine_ok(&rule.engine) || !is_repo_pattern(&rule.repo) {
@@ -802,14 +933,48 @@ impl Config {
         self.forges.clone()
     }
 
-    /// The engine for `repo` (per-repository rules first, then the default).
-    pub fn engine_for(&self, repo: &str, me: &str) -> String {
-        self.review
+    /// The engines to try for `repo`, in order: the one a per-repository rule names (when it is switched on), then
+    /// the others switched on in random order. A review takes the first that gives a verdict.
+    pub fn engine_order(&self, repo: &str, me: &str) -> Vec<String> {
+        let mut rest = self.enabled_engines();
+        shuffle(&mut rest);
+        if let Some(r) = self
+            .review
             .per_repo
             .iter()
-            .find(|r| repo_matches(&r.repo, repo, me))
-            .map(|r| r.engine.clone())
-            .unwrap_or_else(|| self.review.engine.clone())
+            .find(|r| self.engine_on(&r.engine) && repo_matches(&r.repo, repo, me))
+        {
+            rest.retain(|e| *e != r.engine);
+            rest.insert(0, r.engine.clone());
+        }
+        // picked for this review: first, switched on or not (the others still take over when it fails)
+        if !self.engine_first.is_empty() {
+            rest.retain(|e| *e != self.engine_first);
+            rest.insert(0, self.engine_first.clone());
+        }
+        rest
+    }
+
+    /// The settings of an OpenAI-compatible engine: `api`, or `api:<id>` from `review.apis`.
+    pub fn api_for(&self, engine: &str) -> Option<&ApiEngine> {
+        if engine == "api" {
+            return Some(&self.review.api);
+        }
+        let id = engine.strip_prefix("api:")?;
+        self.review.apis.iter().find(|a| a.id == id)
+    }
+
+    /// The engines switched on (see `review.engines`).
+    pub fn enabled_engines(&self) -> Vec<String> {
+        // not set only in settings that were never read from text (`parse` fills it in): Nod's own default
+        self.review
+            .engines
+            .clone()
+            .unwrap_or_else(|| vec!["claude".into()])
+    }
+
+    pub fn engine_on(&self, engine: &str) -> bool {
+        self.enabled_engines().iter().any(|e| e == engine)
     }
 
     pub fn feishu_secret(&self) -> String {
@@ -824,6 +989,23 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.notify.webhook.secret.clone())
+    }
+}
+
+/// Put `v` in random order (seeded from the clock: picking an engine needs no better randomness).
+pub fn shuffle<T>(v: &mut [T]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        | 1;
+    for i in (1..v.len()).rev() {
+        // xorshift64*
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let j = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) % (i as u64 + 1)) as usize;
+        v.swap(i, j);
     }
 }
 
@@ -853,40 +1035,41 @@ pub fn load_from(path: &Path, validate: bool) -> Result<Config> {
     }
 }
 
-/// The configuration with secrets filled in from the keychain, validated.
-pub fn load() -> Result<Config> {
-    let mut c = load_from(&paths::config_file(), false)?;
-    if !paths::config_file().exists() {
-        return Err(anyhow!(
-            "no configuration at {}; finish the setup in the Nod window first",
-            paths::config_file().display()
-        ));
+/// The saved configuration (from the database), as stored: defaults when there is none yet.
+pub fn load_saved(validate: bool) -> Result<Config> {
+    let Some(text) = crate::db::config_text() else {
+        if validate {
+            return Err(anyhow!(
+                "no configuration yet; finish the setup in the Nod window first"
+            ));
+        }
+        return Ok(Config::default());
+    };
+    let cfg = parse(&text).map_err(|e| anyhow!("saved configuration: {e}"))?;
+    if validate {
+        cfg.validate()
+    } else {
+        Ok(cfg)
     }
-    crate::secrets::hydrate(&mut c);
-    let mut c = c.validate()?;
-    // Development aid: show "Approve now" on your own PRs so the button can be tested end to end.
-    c.test_direct_button_on_own_pr =
-        std::env::var("NOD_TEST_DIRECT_ON_OWN").is_ok_and(|v| v == "1");
-    Ok(c)
 }
 
+/// Whether a configuration was saved.
+pub fn exists() -> bool {
+    crate::db::config_text().is_some()
+}
+
+/// The configuration as TOML: how it is stored, and what "Export" writes.
 pub fn dumps(cfg: &Config) -> String {
     format!(
-        "# Nod configuration. Docs: https://github.com/larrygogo/nod#configuration\n{}",
+        "# Nod configuration. Docs: https://github.com/larrygogo/nod#configuration
+{}",
         toml::to_string_pretty(cfg).unwrap_or_default()
     )
 }
 
-pub fn save(cfg: &Config) -> Result<std::path::PathBuf> {
-    let path = paths::config_file();
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, dumps(cfg))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?; // may hold the Feishu app secret
-    }
-    Ok(path)
+/// Save the configuration to the database.
+pub fn save(cfg: &Config) -> Result<()> {
+    crate::db::save_config_text(&dumps(cfg))
 }
 
 #[cfg(test)]
@@ -1079,8 +1262,7 @@ allow_approve = true
 ",
         )
         .unwrap();
-        assert_eq!(c.review.engine, "antigravity");
-        assert_eq!(c.review.fallback, "antigravity");
+        assert_eq!(c.enabled_engines(), ["antigravity"]);
         assert_eq!(c.review.per_repo[0].engine, "antigravity");
         assert!(
             !c.review.antigravity.allow_approve,
@@ -1089,6 +1271,96 @@ allow_approve = true
         let out = toml::to_string(&c).unwrap();
         assert!(!out.contains("gemini") && out.contains("[review.antigravity]"));
         c.validate().unwrap();
+    }
+
+    /// "Default" and "fallback" became the list of engines switched on: the default joins it (it was always on), the
+    /// fallback only when the list was not set, and neither is written again.
+    #[test]
+    fn the_default_and_fallback_join_the_engines_switched_on() {
+        let c = parse(
+            "[review]
+engine = \"kimi\"
+fallback = \"codex\"
+",
+        )
+        .unwrap();
+        assert_eq!(c.enabled_engines(), ["kimi", "codex"]);
+        let c = parse(
+            "[review]
+engine = \"kimi\"
+fallback = \"codex\"
+engines = [\"claude\"]
+",
+        )
+        .unwrap();
+        assert_eq!(
+            c.enabled_engines(),
+            ["kimi", "claude"],
+            "the fallback was off"
+        );
+        let out = dumps(&c);
+        assert!(
+            !out.contains("fallback") && !out.contains("engine ="),
+            "{out}"
+        );
+        let back = parse(&out).unwrap();
+        assert_eq!(back.enabled_engines(), ["kimi", "claude"]);
+        // a list switched all off stays so (and does not validate)
+        assert!(parse(
+            "[review]
+engines = []
+"
+        )
+        .unwrap()
+        .enabled_engines()
+        .is_empty());
+        assert_eq!(parse("").unwrap().enabled_engines(), ["claude"]);
+    }
+
+    #[test]
+    fn an_engine_picked_for_one_review_goes_first_with_its_model() {
+        let mut c = Config::default();
+        c.review.engines = Some(vec!["claude".into(), "kimi".into()]);
+        c.review.per_repo = vec![EngineRule {
+            repo: "o/r".into(),
+            engine: "kimi".into(),
+        }];
+        let p = crate::reviewer::registry::with_pick(&c, "codex", "gpt-x");
+        let o = p.engine_order("o/r", "me");
+        assert_eq!(
+            o,
+            ["codex", "kimi", "claude"],
+            "picked, then the rule's, then the rest"
+        );
+        assert_eq!(p.review.codex.model, "gpt-x");
+        assert_eq!(
+            crate::reviewer::registry::with_pick(&c, "kimi", "")
+                .review
+                .kimi
+                .model,
+            c.review.kimi.model
+        );
+        assert_eq!(
+            crate::reviewer::registry::with_pick(&c, "kimi", "k3")
+                .review
+                .kimi
+                .model,
+            "k3"
+        );
+    }
+
+    #[test]
+    fn every_engine_switched_on_gets_its_turn() {
+        let mut c = Config::default();
+        c.review.engines = Some(vec!["claude".into(), "codex".into(), "kimi".into()]);
+        let mut firsts = std::collections::HashSet::new();
+        for _ in 0..300 {
+            let o = c.engine_order("o/r", "me");
+            assert_eq!(o.len(), 3);
+            firsts.insert(o[0].clone());
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        assert_eq!(firsts.len(), 3, "{firsts:?}");
     }
 
     #[test]
@@ -1116,5 +1388,76 @@ max_diff_kb = 64
         )
         .unwrap();
         assert!(!toml::to_string(&c).unwrap().contains("max_diff_kb"));
+    }
+
+    /// Engines are switched on apart from being configured; a rule naming an engine that is off does not apply;
+    /// extra API endpoints are engines of their own.
+    #[test]
+    fn engines_switched_on_and_extra_api_endpoints() {
+        let mut c = Config::default();
+        c.review.engines = Some(vec!["kimi".into(), "codex".into(), "api:ds".into()]);
+        c.review.per_repo = vec![EngineRule {
+            repo: "o/a".into(),
+            engine: "api:ds".into(),
+        }];
+        c.review.apis = vec![ApiEngine {
+            id: "ds".into(),
+            name: "DeepSeek".into(),
+            model: "deepseek-chat".into(),
+            ..Default::default()
+        }];
+        assert_eq!(c.api_for("api:ds").unwrap().model, "deepseek-chat");
+        assert!(c.api_for("api:nope").is_none() && c.api_for("api").is_some());
+        // the repository's own engine first, then the others
+        let o = c.engine_order("o/a", "me");
+        assert_eq!(o[0], "api:ds");
+        let mut rest = o[1..].to_vec();
+        rest.sort();
+        assert_eq!(rest, ["codex", "kimi"]);
+        assert!(c.clone().validate().is_ok());
+
+        c.review.engines = Some(vec!["kimi".into()]);
+        assert_eq!(
+            c.engine_order("o/a", "me"),
+            ["kimi"],
+            "the rule's engine is off"
+        );
+        c.review.engines = Some(vec![]);
+        assert!(c
+            .clone()
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("at least one"));
+        c.review.engines = Some(vec!["kimi".into()]);
+
+        c.review.apis.push(ApiEngine {
+            id: "ds".into(),
+            ..Default::default()
+        });
+        assert!(c
+            .clone()
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must be unique"));
+        c.review.apis.pop();
+        c.review.engines = Some(vec!["api:gone".into()]);
+        assert!(c.validate().is_err());
+
+        // written back: the extra endpoint keeps its id and name, the main one stays as it was
+        let mut c = Config::default();
+        c.review.apis = vec![ApiEngine {
+            id: "ds".into(),
+            name: "DeepSeek".into(),
+            ..Default::default()
+        }];
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("[[review.apis]]") && text.contains("name = \"DeepSeek\""));
+        assert!(!text.contains("engines ="));
+        assert_eq!(
+            toml::from_str::<Config>(&text).unwrap().review.apis[0].id,
+            "ds"
+        );
     }
 }

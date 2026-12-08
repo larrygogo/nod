@@ -5,8 +5,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(test)]
+mod architecture;
+#[cfg(test)]
+mod bindings;
+mod catalog;
 mod config;
 mod daemon;
+mod db;
 mod doctor;
 mod engine;
 #[cfg(test)]
@@ -19,6 +25,7 @@ mod notify;
 mod osnotify;
 mod paths;
 mod plugins;
+mod record;
 mod rename;
 mod review;
 mod reviewer;
@@ -27,6 +34,7 @@ mod supervisor;
 mod tray;
 mod update;
 mod util;
+mod vault;
 mod worker;
 
 fn main() {

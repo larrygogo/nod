@@ -2,7 +2,6 @@
 //! back-off when it dies. Also computes the status shown in the tray and window.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -10,11 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::engine::{parse_state, Entry};
+use crate::forge::{is_network, is_rate_limited};
+use crate::record::Entry;
 use crate::util::now;
-use crate::{config, paths, worker};
+use crate::{config, worker};
 
 /// Called with (title, body, url) for each notification line the worker prints.
 pub type OnNotify = Arc<dyn Fn(String, String, String) + Send + Sync>;
@@ -45,9 +45,10 @@ pub struct Supervisor {
     on_notify: OnNotify,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 pub struct Status {
     /// setup | paused | starting | idle | reviewing | error
+    #[ts(type = "\"setup\" | \"paused\" | \"starting\" | \"idle\" | \"reviewing\" | \"error\"")]
     pub state: &'static str,
     /// For "error": a plain explanation, the technical detail, and what the fix button does (see doctor::FIX_*).
     pub title: Option<String>,
@@ -55,25 +56,6 @@ pub struct Status {
     pub action: Option<&'static str>,
     pub last_poll: f64,
     pub active: usize,
-}
-
-/// Whether an error is a network hiccup that the next poll may well not have.
-pub fn is_network(raw: &str) -> bool {
-    let r = raw.to_lowercase();
-    [
-        "timeout",
-        "timed out",
-        "eof",
-        "connection",
-        "dial tcp",
-        "tls",
-        "network",
-        "resolve",
-        "no such host",
-        "cannot reach github",
-    ]
-    .iter()
-    .any(|k| r.contains(k))
 }
 
 /// A plain explanation of a worker error, and the fix the window can offer.
@@ -118,6 +100,14 @@ pub fn explain_for(lang: &str, raw: &str, kind: Option<&str>) -> (String, Option
             ),
             Some("plugins"),
         )
+    } else if is_rate_limited(raw) {
+        (
+            l(
+                "GitHub 暂时限流（这个账号短时间内请求太多），Nod 按要求暂停一会儿，会自动继续",
+                "GitHub is rate limiting this account for now (too many requests in a short time); Nod pauses as asked and carries on by itself",
+            ),
+            None,
+        )
     } else if is_network(raw) {
         (
             l(
@@ -139,25 +129,18 @@ pub fn explain_for(lang: &str, raw: &str, kind: Option<&str>) -> (String, Option
     }
 }
 
-fn app_file() -> std::path::PathBuf {
-    paths::data_dir().join("app.json")
-}
-
 pub fn paused() -> bool {
-    fs::read_to_string(app_file())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v["paused"].as_bool())
-        .unwrap_or(false)
+    crate::db::value("paused").as_deref() == Some("1")
 }
 
 fn set_paused_file(p: bool) {
-    let _ = fs::create_dir_all(paths::data_dir());
-    let _ = fs::write(app_file(), json!({ "paused": p }).to_string());
+    if let Err(e) = crate::db::set_value("paused", if p { "1" } else { "0" }) {
+        crate::warn!("saving paused failed: {e:#}");
+    }
 }
 
 pub fn configured() -> bool {
-    paths::config_file().exists()
+    config::exists()
 }
 
 /// The worker's command line: this same program with the internal worker argument.
@@ -361,7 +344,7 @@ impl Supervisor {
         let last_poll = hb.as_ref().and_then(|v| v["at"].as_f64()).unwrap_or(0.0);
         let g = self.lock();
         // read once: this runs every two seconds while the window is open
-        let cfg = config::load_from(&paths::config_file(), false).ok();
+        let cfg = config::load_saved(false).ok();
         let lang = cfg.as_ref().map(|c| c.language.clone()).unwrap_or_default();
         // the account whose error is shown, and so the kind of code host to blame
         let kind = hb
@@ -413,15 +396,21 @@ impl Supervisor {
             );
         };
         let fresh = last_poll > now() - r.started.elapsed().as_secs_f64();
+        let poll = cfg.as_ref().map(|c| c.daemon.poll_seconds).unwrap_or(30.0);
         if let Some(v) = hb.as_ref().filter(|_| fresh) {
             let err = v["error"].as_str().unwrap_or_default();
             let fails = v["fails"].as_u64().unwrap_or(1);
-            // one network hiccup is not worth a red icon; anything else, or a second failure, is
-            if v["ok"] == false && (fails >= 2 || !is_network(err)) {
+            // one network hiccup is not worth a red icon; anything else, or a second failure, is. GitHub's rate limit
+            // passes by itself: red only once it has lasted ten minutes.
+            let red = if is_rate_limited(err) {
+                fails as f64 * poll >= 600.0
+            } else {
+                fails >= 2 || !is_network(err)
+            };
+            if v["ok"] == false && red {
                 return base_with("error", Some(err.to_string()), true);
             }
         }
-        let poll = cfg.as_ref().map(|c| c.daemon.poll_seconds).unwrap_or(30.0);
         if !fresh {
             // no poll since this worker started
             return if r.started.elapsed().as_secs_f64() > poll * 3.0 + 60.0 {
@@ -450,29 +439,22 @@ fn backoff(failures: u32) -> Duration {
 }
 
 fn read_heartbeat() -> Option<Value> {
-    fs::read_to_string(paths::data_dir().join("heartbeat.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-}
-
-fn read_state(path: &std::path::Path) -> Vec<(String, Entry)> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| parse_state(&s).ok())
-        .map(|d| d.prs.into_iter().collect())
-        .unwrap_or_default()
+    crate::db::value("heartbeat").and_then(|s| serde_json::from_str(&s).ok())
 }
 
 /// Every account's PRs: ((account id, kind), key, entry).
 pub fn load_all() -> Vec<((String, String), String, Entry)> {
-    let cfg = config::load_from(&paths::config_file(), false).unwrap_or_default();
-    let mut out = vec![];
-    for acc in cfg.accounts() {
-        for (k, e) in read_state(&crate::daemon::state_file(&acc.id)) {
-            out.push(((acc.id.clone(), acc.kind.clone()), k, e));
-        }
-    }
-    out
+    let cfg = config::load_saved(false).unwrap_or_default();
+    let kinds: std::collections::HashMap<String, String> =
+        cfg.accounts().into_iter().map(|a| (a.id, a.kind)).collect();
+    crate::db::all_prs()
+        .into_iter()
+        .filter_map(|(acc, k, text)| {
+            let kind = kinds.get(&acc)?.clone();
+            let e = crate::record::parse_entry(&text).ok()?;
+            Some(((acc, kind), k, e))
+        })
+        .collect()
 }
 
 pub fn load_entries() -> Vec<(String, Entry)> {

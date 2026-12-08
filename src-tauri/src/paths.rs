@@ -66,3 +66,10 @@ pub fn config_file() -> PathBuf {
 pub fn home_dir() -> PathBuf {
     home()
 }
+
+/// Whether this copy runs against scratch directories (development); it must not touch the real installation.
+pub fn isolated() -> bool {
+    ["NOD_HOME", "NOD_CONFIG_DIR"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+}

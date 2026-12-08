@@ -23,7 +23,7 @@ pub const FIX_INSTALL_KIMI: &str = "install_kimi";
 pub const FIX_KIMI_LOGIN: &str = "kimi_login";
 pub const FIX_FEISHU_DOCS: &str = "feishu_docs";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Check {
     pub id: &'static str,
     pub name: String,
@@ -160,7 +160,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
             ),
             Err(e) => {
                 let msg = format!("{e:#}");
-                let fix = if crate::supervisor::is_network(&msg) {
+                let fix = if crate::forge::is_network(&msg) {
                     (
                         "连不上 GitHub，检查网络后重试",
                         "Cannot reach GitHub; check the network, then check again",
@@ -222,7 +222,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
         Ok(me) => me,
         Err(e) => {
             let msg = format!("{e:#}");
-            let (detail, fix) = if crate::supervisor::is_network(&msg) {
+            let (detail, fix) = if crate::forge::is_network(&msg) {
                 (
                     crate::util::truncate(&msg, 200),
                     (
@@ -387,13 +387,7 @@ pub fn all(cfg: &Config, live: bool) -> Vec<Check> {
     for acc in cfg.accounts().iter().filter(|a| a.enabled) {
         forge_check(&mut c, acc, cfg);
     }
-    let mut engines = vec![cfg.review.engine.clone()];
-    for r in &cfg.review.per_repo {
-        if !engines.contains(&r.engine) {
-            engines.push(r.engine.clone());
-        }
-    }
-    for e in engines {
+    for e in cfg.enabled_engines() {
         engine_check(&mut c, cfg, &e, live);
     }
     c.v
@@ -421,7 +415,7 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let network = crate::supervisor::is_network(&msg);
+            let network = crate::forge::is_network(&msg);
             let ch = c.push(
                 id,
                 (name, name),
@@ -453,6 +447,22 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
 /// One review engine.
 pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
     let lang = c.lang;
+    // an extra OpenAI-compatible endpoint: the API check, on its settings
+    if engine.starts_with("api:") {
+        let Some(a) = cfg.api_for(engine) else {
+            c.push(
+                "engine",
+                (engine, engine),
+                false,
+                l(lang, "没有这个引擎", "no such engine"),
+                None,
+            );
+            return;
+        };
+        let mut c2 = cfg.clone();
+        c2.review.api = a.clone();
+        return engine_check(c, &c2, "api", live);
+    }
     match engine {
         "claude" => claude_check(c, &cfg.review.claude, cfg, live),
         "codex" | "antigravity" | "kimi" => {
@@ -551,7 +561,11 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
         }
         "api" => {
             let a = &cfg.review.api;
-            let name = l(lang, "OpenAI 兼容 API", "OpenAI-compatible API");
+            let name = if a.name.is_empty() {
+                l(lang, "模型 API", "Model API")
+            } else {
+                a.name.clone()
+            };
             if a.model.is_empty() {
                 c.push(
                     "engine",
@@ -568,11 +582,7 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
                 );
                 return;
             }
-            let url = format!("{}/models", a.base_url.trim_end_matches('/'));
-            let mut req = ureq::get(&url).timeout(Duration::from_secs(20));
-            if !a.key.is_empty() {
-                req = req.set("Authorization", &format!("Bearer {}", a.key));
-            }
+            let req = crate::reviewer::api::models_request(a, Duration::from_secs(20));
             match req.call() {
                 Ok(_) => {
                     c.push(

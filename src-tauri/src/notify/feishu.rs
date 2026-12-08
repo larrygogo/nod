@@ -7,13 +7,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::registry::Builtin;
 use super::{ClickIds, Notifier, OnAction};
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::{reason_text, t, tf};
+use crate::plugins::form::{b, f, p, Plugin, L};
+use crate::record::{Channels, Entry};
 use crate::util::{hhmm, now, truncate};
 
 pub struct FeishuClient {
@@ -537,6 +540,38 @@ pub struct FeishuNotifier {
     dry_run: bool,
 }
 
+/// The card sent for a PR, kept in the record's `channels` under "feishu".
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Card {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    message_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    chat_id: String,
+    /// When it was first sent (unix seconds).
+    sent_at: f64,
+    /// What it shows now, to skip unchanged updates.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    sig: String,
+}
+
+impl Card {
+    const SLOT: &str = "feishu";
+
+    fn of(channels: &Channels) -> Card {
+        channels
+            .get(Self::SLOT)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, channels: &mut Channels) {
+        if let Ok(v) = serde_json::to_value(self) {
+            channels.insert(Self::SLOT.into(), v);
+        }
+    }
+}
+
 impl FeishuNotifier {
     pub fn new(cfg: &Config, me: &str) -> Self {
         let f = &cfg.notify.feishu;
@@ -552,10 +587,17 @@ impl FeishuNotifier {
 }
 
 impl Notifier for FeishuNotifier {
-    fn update(&self, key: &str, e: &mut Entry, st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         let card = render(&self.lang, key, e, st, &self.me, self.direct_on_own);
         let sig = signature(&card);
-        if sig == e.card_sig {
+        let mut sent = Card::of(channels);
+        if sig == sent.sig {
             return Ok(true);
         }
         if self.dry_run {
@@ -563,15 +605,16 @@ impl Notifier for FeishuNotifier {
                 "[dry-run] card {key}: {}",
                 card["header"]["text_tag_list"][0]["text"]["content"]
             );
-        } else if e.message_id.is_empty() {
+        } else if sent.message_id.is_empty() {
             let (m, c) = self.client.send_card(&self.recipient, &card)?;
-            e.message_id = m;
-            e.chat_id = c;
-            e.card_sent_at = now();
+            sent.message_id = m;
+            sent.chat_id = c;
+            sent.sent_at = now();
         } else {
-            self.client.update_card(&e.message_id, &card)?;
+            self.client.update_card(&sent.message_id, &card)?;
         }
-        e.card_sig = sig;
+        sent.sig = sig;
+        sent.save(channels);
         Ok(true)
     }
 
@@ -611,18 +654,27 @@ impl Notifier for FeishuNotifier {
     /// from that exact message in the one-to-one chat it was delivered to, so a forwarded card is useless to anyone
     /// else. When the recipient is configured by id, the operator id must match as well.
     fn may_act(&self, ids: &ClickIds, e: &Entry) -> bool {
-        if e.message_id.is_empty() || ids.message_id != e.message_id {
+        let sent = Card::of(&e.channels);
+        if sent.message_id.is_empty() || ids.message_id != sent.message_id {
             return false;
         }
-        if !e.chat_id.is_empty() && ids.chat_id != e.chat_id {
+        if !sent.chat_id.is_empty() && ids.chat_id != sent.chat_id {
             return false;
         }
         match self.recipient.split_once(':') {
             Some(("open_id", id)) => ids.open_id == id,
             Some(("union_id", id)) => ids.union_id == id,
             Some(("user_id", id)) => ids.user_id == id,
-            _ => !e.chat_id.is_empty(),
+            _ => !sent.chat_id.is_empty(),
         }
+    }
+
+    fn sent_at(&self, channels: &Channels) -> f64 {
+        Card::of(channels).sent_at
+    }
+
+    fn sent_message(&self, channels: &Channels, message_id: &str) -> bool {
+        Card::of(channels).message_id == message_id
     }
 
     fn render_for(&self, key: &str, e: &Entry, st: Option<&PrStatus>) -> Option<Value> {
@@ -630,10 +682,62 @@ impl Notifier for FeishuNotifier {
     }
 }
 
+// ------------------------------------------------------------ registry
+
+/// The feishu channel, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "feishu",
+    make: |cfg, me| std::sync::Arc::new(FeishuNotifier::new(cfg, me)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "feishu",
+        "notify",
+        l.t("飞书应用", "Feishu / Lark app").as_str(),
+        l.t(
+            "每个 PR 一张卡片，原地刷新。",
+            "One card per PR, updated in place.",
+        ),
+        "feishu",
+        vec![
+            f("notify.feishu.app_id", "App ID".into(), "text").ph("cli_…"),
+            f("notify.feishu.app_secret", "App Secret".into(), "password"),
+            f(
+                "notify.feishu.recipient",
+                l.t("接收人", "Recipient"),
+                "text",
+            )
+            .ph("you@example.com")
+            .help(l.t(
+                "填登录飞书用的邮箱、open_id（ou_ 开头）或 union_id（on_ 开头）。",
+                "Your Feishu / Lark sign-in email, an open_id (ou_…) or a union_id (on_…).",
+            )),
+            f(
+                "notify.feishu.domain",
+                l.t("开放平台地址", "Open platform URL"),
+                "text",
+            )
+            .help(l.t(
+                "Lark 国际版填 https://open.larksuite.com",
+                "Lark: https://open.larksuite.com",
+            ))
+            .opt(),
+        ],
+        vec![b(
+            "good",
+            l.t("可在卡片上直接通过", "Approve from the card"),
+        )],
+        &l.doc("feishu-setup"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Note;
+    use crate::record::Note;
     use crate::review::tests::{clean, finding};
 
     fn st() -> PrStatus {
@@ -826,11 +930,13 @@ mod tests {
         cfg.notify.feishu.app_secret = "b".into();
         cfg.notify.feishu.recipient = "email:me@example.com".into();
         let n = FeishuNotifier::new(&cfg, "me");
-        let e = Entry {
+        let mut e = Entry::default();
+        Card {
             message_id: "om_1".into(),
             chat_id: "oc_1".into(),
             ..Default::default()
-        };
+        }
+        .save(&mut e.channels);
         let ids = |m: &str, c: &str, o: &str| ClickIds {
             message_id: m.into(),
             chat_id: c.into(),

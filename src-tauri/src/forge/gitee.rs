@@ -18,7 +18,9 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::http::{basic, Api};
+use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Remote};
+use crate::plugins::form::{b, f, p, Plugin, L};
 
 /// Stands for "our 审查通过 on this PR" in `list_reviews` / `dismiss_review`.
 pub const APPROVAL_ID: u64 = 1;
@@ -506,6 +508,35 @@ pub fn diff_position(patch: &str, line: u64) -> Option<u64> {
         new_line = Some(n + 1);
     }
     None
+}
+
+// ------------------------------------------------------------ registry
+
+/// Gitee, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "gitee",
+    name: "Gitee",
+    default_host: "gitee.com",
+    make: |acc, cfg| {
+        std::sync::Arc::new(
+            Gitee::new(&acc.url, &acc.token())
+                .with_scope(&cfg.scope.repos, &cfg.scope.exclude_repos),
+        )
+    },
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("gitee", "forge", "Gitee",
+      l.t("用私人令牌连接 Gitee。", "Connects to Gitee with a personal access token."),
+      "gitee",
+      vec![
+          f("token", l.t("私人令牌", "Personal access token"), "password")
+              .help(l.t("在「设置 → 私人令牌」生成，勾选 user_info、projects、pull_requests。", "Generate it under Settings → Personal access tokens with user_info, projects and pull_requests.")),
+          f("url", l.t("地址", "Address"), "text").ph("https://gitee.com"),
+      ],
+      vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("approve 后无法撤回", "Approvals cannot be withdrawn"))], &l.doc("forges"))
 }
 
 #[cfg(test)]

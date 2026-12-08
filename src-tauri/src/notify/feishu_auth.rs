@@ -20,7 +20,8 @@ pub fn accounts_host(domain: &str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(rename = "FeishuDeviceCode")]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -264,7 +265,8 @@ fn get_json(url: &str, token: &str) -> Option<Value> {
 }
 
 /// What the window shows for a connected app and its recipient: names instead of IDs.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, ts_rs::TS)]
+#[ts(rename = "FeishuWho")]
 pub struct Who {
     /// the app's name; empty when it cannot be read
     pub app_name: String,
@@ -398,7 +400,7 @@ mod tests {
         if std::env::var("NOD_LIVE_FEISHU").as_deref() != Ok("1") {
             return;
         }
-        let cfg = crate::config::load().unwrap();
+        let cfg = crate::vault::load().unwrap();
         let f = &cfg.notify.feishu;
         eprintln!(
             "WHO {:?}",
@@ -419,7 +421,7 @@ mod tests {
         if std::env::var("NOD_LIVE_FEISHU").as_deref() != Ok("1") {
             return;
         }
-        let cfg = crate::config::load().unwrap();
+        let cfg = crate::vault::load().unwrap();
         let (d, id, secret) = (
             &cfg.notify.feishu.domain,
             &cfg.notify.feishu.app_id,

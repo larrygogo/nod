@@ -29,6 +29,8 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"

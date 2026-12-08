@@ -30,9 +30,9 @@ export function Badge({ tone = "muted", children }: { tone?: string; children: C
   return <span class={`badge ${tone}`}>{children}</span>;
 }
 
-export function Switch({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
+export function Switch({ on, onChange, label, disabled }: { on: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean }) {
   return (
-    <button role="switch" aria-checked={on} aria-label={label} class={`switch${on ? " on" : ""}`} onClick={() => onChange(!on)}>
+    <button role="switch" aria-checked={on} aria-label={label} disabled={disabled} class={`switch${on ? " on" : ""}`} onClick={() => onChange(!on)}>
       <span />
     </button>
   );
@@ -350,23 +350,38 @@ export function Segmented({ value, options, onChange }: { value: string; options
   );
 }
 
+/** Clean horizontal underline tabs for page-level sections (Settings). */
+export function Tabs({ value, options, onChange }: { value: string; options: [string, string][]; onChange: (v: string) => void }) {
+  return (
+    <div class="tabs" role="tablist">
+      {options.map(([v, l]) => (
+        <button role="tab" aria-selected={v === value} class={v === value ? "on" : ""} onClick={() => onChange(v)}>{l}</button>
+      ))}
+    </div>
+  );
+}
+
 export function Empty({ icon = "info", children, action }: { icon?: string; children: ComponentChildren; action?: ComponentChildren }) {
-  return <div class="empty"><Icon name={icon} size={20} /><p>{children}</p>{action}</div>;
+  return <div class="empty"><span class="empty-icon"><Icon name={icon} size={20} /></span><p>{children}</p>{action}</div>;
 }
 
 /** An inline message: result of an action, with its tone. */
 export function Note({ tone = "info", children }: { tone?: "info" | "good" | "warn" | "bad"; children: ComponentChildren }) {
-  const icon = { info: "info", good: "check", warn: "alert", bad: "alert" }[tone];
+  const icon = { info: "info", good: "check-circle", warn: "alert", bad: "alert" }[tone];
   return <div class={`note ${tone}`}><Icon name={icon} /><div>{children}</div></div>;
 }
 
 export function Dialog({ title, onClose, children, footer }: {
   title: string; onClose: () => void; children: ComponentChildren; footer?: ComponentChildren;
 }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
   // drawn at the page root: a dialog opened inside a pane must not pick up the pane's styles or be clipped by it
   return createPortal(
-    <div class="overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-      onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}>
+    <div class="overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="dialog" role="dialog" aria-label={title}>
         <header><h2>{title}</h2><button class="icon-btn" aria-label={t("btn.close")} onClick={() => onClose()}><Icon name="x" /></button></header>
         <div class="dialog-body">{children}</div>

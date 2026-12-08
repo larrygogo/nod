@@ -312,10 +312,14 @@ pub fn run(old_dir: Option<&Path>) -> Result<Vec<String>> {
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
 
-    msgs.push(format!("wrote {}", config::save(&cfg)?.display()));
+    config::save(&cfg)?;
+    msgs.push("saved the settings".into());
     move_data(&old_data, &paths::data_dir(), &mut msgs)?;
     let n = convert_reasons(&paths::data_dir().join("state.json"))?;
     msgs.push(format!("converted {n} stored reason(s)"));
+    // the moved records go into the database
+    let read = crate::db::import_from(&mut crate::db::open()?, Path::new(""), &paths::data_dir())?;
+    msgs.push(format!("read {} file(s) into the database", read.len()));
     Ok(msgs)
 }
 

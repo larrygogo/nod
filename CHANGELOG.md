@@ -5,12 +5,59 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Storage
+
+- Settings and review records now live in a local database (`nod.db` in the data folder) instead of `config.toml`,
+  `state*.json` and the small hand-over files between the window and the reviewing process. On the first start the old
+  files are read in and kept beside themselves with `.bak` added. Secrets stay in the system keychain.
+- *Export settings* and *Import settings* in Settings write and read the settings as a TOML file. The settings file can
+  no longer be edited in place; *Config folder* is gone from Settings.
+
+### GitHub
+
+- Nod asks GitHub far less often, so other tools signed in as the same user no longer push it over GitHub's limit
+  together. Review requests are noticed through the notification inbox, looked at as often as GitHub asks (once a
+  minute); an unchanged inbox costs nothing. The full "review requested from me" search runs when a review request
+  shows up there, and every ten minutes anyway. Other reads send the `ETag` of last time, and an unchanged answer
+  (HTTP 304) does not count against the limit either. A token that cannot read notifications searches every poll as
+  before.
+- When GitHub says to slow down (its secondary rate limit, or the hourly allowance used up), Nod stops asking until
+  the time GitHub gives, or for a pause that grows from one minute to fifteen. Before, it kept polling every 30 seconds,
+  which only made the limit last longer.
+- A rate limit no longer sends a "whole round failed" notification at once: it is told only once it has lasted ten
+  minutes, in words ("GitHub has been rate limiting this account…"), and the tray icon stays calm until then.
+
 ### Reviews
 
+- No more default and fallback engine: each review draws one of the engines switched on at random and, when it fails
+  for any reason (out of quota, signed out, a timeout, an answer that is not a verdict), the next one takes over,
+  until one gives a verdict. A per-repository rule still names the engine tried first there. Older settings switch on
+  what they used: the default engine, and the fallback unless it was switched off.
+- Reviews report fewer and calmer issues: medium now needs concrete steps a user takes in the main flow that end
+  in a visible error (timing, races and retry-after-failure cases are low); pre-existing issues are reported only
+  when high; and an issue carried over from earlier comments is repeated only while it is still medium or high.
+- The engine comparison on the overview has a *Manage* dialog: drag the engines into any order, switch off the
+  ones you do not want to see, and reset the statistics to count only reviews from now on (no review is deleted;
+  *Count all reviews* brings them back). These settings are kept on this computer.
+- The repository and the author in a review's header open a menu: show only their reviews, open them on the web,
+  copy the PR, stop reviewing them, only comment instead of approving, and (for an author, after a confirmation)
+  always approve. Each one is saved at once and shows its reverse once set.
+- *Review* (a pasted PR) and *Review again with a model…* (in a review's ⋯ menu) can pick the engine and model for
+  that one review; it goes first, and the engines switched on still take over if it fails.
+- While a review runs, its page says which engine and model are at it ("Reviewing with Kimi Code · K3.1 Pro…"), and
+  the last attempt's failure is no longer shown as if it were current.
+- The model menu is no longer cut off inside a dialog, and picking a model in Plugins no longer reopens the menu.
+- Every engine's model is picked from a list instead of typed: Kimi Code and Codex list their own models
+  (`kimi provider list --json`, `codex debug models`), Claude Code and Antigravity take theirs from the public
+  models.dev catalog, an API engine from its endpoint. The list syncs whenever the settings open (the last one shows
+  at once), and picking an API model fills in its context length.
 - The OpenAI-compatible API engine takes extra request parameters: *Extra request parameters* in its settings
   (`[review.api] params`), a JSON object merged into every request, such as `{"temperature": 0.2, "top_p": 0.9}`
   or `{"reasoning_effort": "high"}`. `null` leaves a default out (`{"temperature": null}`). Nod's own fields
   (`model`, `messages`, `tools`, `tool_choice`, `stream`) cannot be set.
+- A finding without `introduced_by_pr` (Kimi Code leaves it out now and then) no longer fails the whole review with
+  "malformed verdict": it counts as the PR's own on a changed line and as pre-existing elsewhere, so it still holds
+  the approval where it should.
 - A model that takes no temperature (`temperature is unavailable on this model`) is asked again without it. Before,
   every review with such a model failed, after first falling back to the diff alone as if the endpoint had no tools.
 

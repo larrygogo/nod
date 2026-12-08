@@ -27,7 +27,7 @@ ones without changing Nod — see [docs/plugins.md](docs/plugins.md).
 
 ```
 code host (GitHub / Gitee / Gitea: someone requests your review)
-   │  every 30 s: look up PRs that request your review
+   │  within a minute: new review requests (GitHub: watched through the notification inbox)
    ▼
 Nod (in the tray) ──► "reviewing" notification (Feishu card / webhook)
    │ checks the PR out into its own directory, prepares the diff and commit list
@@ -115,9 +115,11 @@ want to delete them too.
 
 ## Configuration
 
-Everything is editable in Settings. You can also edit the file (Windows `%APPDATA%\nod\config.toml`, macOS
-`~/Library/Application Support/nod/config.toml`, Linux `~/.config/nod/config.toml`); changes take effect
-the next time the app starts. Every option is described in
+Everything is editable in Settings. Settings and review records are kept in a local database (`nod.db` in the data
+folder: Windows `%LOCALAPPDATA%\nod`, macOS `~/Library/Application Support/nod/data`, Linux `~/.local/state/nod`);
+secrets stay in the system keychain. **Export settings** and **Import settings** in Settings write and read the same
+options as a TOML file, to keep a copy or move them to another machine. A `config.toml` from an earlier version is read
+in on the first start and kept as `config.toml.bak`. Every option is described in
 [examples/config.example.toml](examples/config.example.toml); the common ones:
 
 | Option | Default | |
@@ -130,7 +132,7 @@ the next time the app starts. Every option is described in
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
 | `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |
-| `review.engine` | `claude` | default engine: `claude`, `codex`, `antigravity`, `kimi`, `api` or `ext:<plugin>` |
+| `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one at random; when it fails, the next takes over |
 | `review.per_repo` | | another engine for some repositories, e.g. `[{ repo = "my-org/infra", engine = "codex" }]` |
 | `[[forges]]` | one GitHub account | code-host accounts: `id`, `kind` (`github`, `gitee`, `gitea`), `url`, `enabled` |
 | `notify.channels` | | channels on at once: `system`, `feishu`, `dingtalk`, `wecom`, `slack`, `webhook` |

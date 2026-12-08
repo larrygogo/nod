@@ -2,7 +2,7 @@
 // usage spent): the Plugins list marks a broken one, the overview says so before anything else. Shared so both pages
 // show the same answer, and cached briefly so moving between them does not start every check again.
 import { useEffect, useState } from "preact/hooks";
-import { accounts, api, type Check, type Config } from "./api";
+import { accounts, api, enabledEngines, type Check, type Config } from "./api";
 
 export type Health = Record<string, Check[]>;
 const TTL = 60_000;
@@ -14,8 +14,7 @@ const notify = () => listeners.forEach((f) => f());
 
 /** The plugins a configuration relies on, as Plugins-page ids: `forge:<account>` and `engine:<id>`. */
 export function inUse(cfg: Config): [string, () => Promise<Check[]>][] {
-  const engines = [...new Set([cfg.review.engine, cfg.review.fallback, ...(cfg.review.per_repo ?? []).map((r) => r.engine)]
-    .filter(Boolean))];
+  const engines = enabledEngines(cfg);
   return [
     ...accounts(cfg).filter((a) => a.enabled)
       .map((a) => [`forge:${a.id}`, () => api.checkPlugin(cfg, "forge", a.id, [], false)] as [string, () => Promise<Check[]>]),

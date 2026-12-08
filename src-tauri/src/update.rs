@@ -13,7 +13,8 @@ use crate::util::now;
 
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, ts_rs::TS)]
+#[ts(rename = "UpdateState")]
 pub struct State {
     /// This build's version.
     pub current: String,
@@ -67,8 +68,12 @@ pub async fn check(app: &AppHandle) -> State {
     })
 }
 
-/// Download, verify and install the newest release, then restart into it.
-pub async fn install(app: &AppHandle) -> Result<(), String> {
+/// Download, verify and install the newest release, then restart into it. `worker` is stopped before the installer
+/// runs and started again if the installation fails.
+pub async fn install(
+    app: &AppHandle,
+    worker: &crate::supervisor::Supervisor,
+) -> Result<(), String> {
     if with(|s| std::mem::replace(&mut s.installing, true)) {
         return Ok(()); // already on it
     }
@@ -85,7 +90,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         // The worker is a second nod.exe: stop it before the installer replaces the program (on Windows the
         // installer also ends this process). Its running reviews are re-queued when the new version starts.
-        crate::app::stop_worker(app);
+        worker.stop();
         stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::info!("installing Nod {}", up.version);
         up.install(bytes).map_err(|e| e.to_string())
@@ -99,7 +104,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         Err(e) => {
             crate::warn!("update failed: {e}");
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                crate::app::start_worker(app); // keep reviewing on the current version
+                worker.start(); // keep reviewing on the current version
             }
             with(|s| s.installing = false);
             Err(e)

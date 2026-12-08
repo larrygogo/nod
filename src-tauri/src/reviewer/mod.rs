@@ -6,10 +6,16 @@
 
 pub mod antigravity;
 pub mod api;
+pub mod api_anthropic;
+pub mod api_google;
+pub mod api_responses;
 pub mod api_tools;
 pub mod claude;
 pub mod codex;
+pub mod external;
 pub mod kimi;
+pub mod models;
+pub mod registry;
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 
 use crate::config::Config;
 use crate::forge::{Forge, Pr, Remote};
@@ -262,9 +268,20 @@ impl Workspace {
     }
 }
 
+/// One engine run that gave no verdict, for the PR's history.
+#[derive(Debug, Clone)]
+pub struct Failed {
+    pub engine: String,
+    /// The model the engine was set to use; empty = its default.
+    pub model: String,
+    pub error: String,
+}
+
 pub trait Reviewer: Send + Sync {
     /// Returns (checkout, context dir with diff/commit files).
     fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)>;
+    /// `started(engine)` is called as each engine begins, so the window can say which one is at it.
+    #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
         cfg: &Config,
@@ -272,45 +289,22 @@ pub trait Reviewer: Send + Sync {
         wt: &Path,
         ctx: &Path,
         discussion: &str,
+        failed: &mut Vec<Failed>,
+        started: &dyn Fn(&str),
     ) -> Result<Verdict>;
     fn cleanup(&self, pr: &Pr, wt: &Path);
+    /// The engine that reviews `pr` first; empty = not known.
+    fn primary(&self, _cfg: &Config, _pr: &Pr) -> String {
+        String::new()
+    }
 }
 
-/// The environment an engine runs with: everything except variables that look like credentials, minus `keep`
-/// (the engine's own login, e.g. OPENAI_API_KEY for Codex).
-pub fn safe_env(keep: &[&str]) -> HashMap<String, String> {
-    let secret = |k: &str| {
-        let u = k.to_uppercase();
-        if keep.iter().any(|x| x.eq_ignore_ascii_case(k)) {
-            return false;
-        }
-        [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "API_KEY",
-            "APIKEY",
-            "CREDENTIAL",
-        ]
-        .iter()
-        .any(|w| u.contains(w))
-            || [
-                "GH_", "GITHUB_", "GITLAB_", "GITEA_", "LARK", "FEISHU", "NOD_",
-            ]
-            .iter()
-            .any(|p| u.starts_with(p))
-    };
-    std::env::vars().filter(|(k, _)| !secret(k)).collect()
-}
+pub use crate::util::safe_env;
+pub use registry::{configured_model, engine_named};
 
 /// Display name of the code host, for the prompt.
 pub fn platform(kind: &str) -> &'static str {
-    match kind {
-        "gitee" => "Gitee",
-        "gitea" => "Gitea",
-        "github" => "GitHub",
-        _ => "Git",
-    }
+    crate::forge::registry::builtin(kind).map_or("Git", |b| b.name)
 }
 
 /// Picks the engine for each pull request (per-repository rules, then the default) and runs it on the shared
@@ -321,45 +315,53 @@ pub struct Router {
     pub me: String,
 }
 
-/// The engine called `name`: built-in, or `ext:<plugin>`.
-pub fn engine_named(cfg: &Config, name: &str) -> Result<Box<dyn Engine>> {
-    Ok(match name {
-        "claude" => Box::new(claude::Claude),
-        "codex" => Box::new(codex::Codex),
-        "antigravity" => Box::new(antigravity::Antigravity),
-        "kimi" => Box::new(kimi::Kimi),
-        "api" => Box::new(api::Api),
-        n if n.starts_with("ext:") => Box::new(crate::plugins::ExternalEngine::new(cfg, &n[4..])?),
-        n => return Err(anyhow!("unknown review engine {n:?}")),
-    })
-}
-
-/// Run `primary`; when it fails for any reason (out of quota, signed out, a timeout, an answer that is not a verdict)
-/// and a fallback engine is set, run that instead: a review that gets done beats one that waits. Not when the review
-/// was stopped on purpose (a direct approval, the worker exiting). When both fail, the error carries both messages,
-/// the primary's first.
-pub fn with_fallback(
+/// Run the engines in `order` until one gives a verdict: when one fails for any reason (out of quota, signed out, a
+/// timeout, an answer that is not a verdict) the next takes over, since a review that gets done beats one that waits.
+/// Not when the review was stopped on purpose (a direct approval, the worker exiting). When all fail, the error
+/// carries every message, in the order they ran. Every engine that ran and failed is added to `failed`.
+pub fn with_failover(
     cfg: &Config,
     key: &str,
-    primary: &str,
+    order: &[String],
+    failed: &mut Vec<Failed>,
+    started: &dyn Fn(&str),
     run: impl Fn(&str) -> Result<Verdict>,
 ) -> Result<Verdict> {
     crate::util::clear_aborted(key);
-    let err = match run(primary) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-    let fb = cfg.review.fallback.as_str();
-    if fb.is_empty() || fb == primary || crate::util::take_aborted(key) {
-        return Err(err);
+    if order.is_empty() {
+        bail!("no review engine is switched on");
     }
-    crate::warn!("{key}: {primary} failed ({err:#}); using {fb} instead");
-    run(fb).map_err(|e2| {
-        anyhow!(
-            "{err:#}
-{fb} (fallback): {e2:#}"
+    let mut errors: Vec<String> = vec![];
+    for (i, name) in order.iter().enumerate() {
+        started(name);
+        let err = match run(name) {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        failed.push(Failed {
+            engine: name.clone(),
+            model: configured_model(cfg, name),
+            error: format!("{err:#}"),
+        });
+        errors.push(if i == 0 {
+            format!("{err:#}")
+        } else {
+            format!("{name}: {err:#}")
+        });
+        if crate::util::take_aborted(key) {
+            break;
+        }
+        if let Some(next) = order.get(i + 1) {
+            crate::warn!("{key}: {name} failed ({err:#}); trying {next}");
+        }
+    }
+    Err(anyhow!(
+        "{}",
+        errors.join(
+            "
+"
         )
-    })
+    ))
 }
 
 /// Why an engine could not give a verdict, as far as its message tells.
@@ -532,11 +534,20 @@ impl Reviewer for Router {
         wt: &Path,
         ctx: &Path,
         discussion: &str,
+        failed: &mut Vec<Failed>,
+        started: &dyn Fn(&str),
     ) -> Result<Verdict> {
-        let primary = cfg.engine_for(&pr.repo, &self.me);
-        with_fallback(cfg, &pr.key(), &primary, |name| {
+        let order = cfg.engine_order(&pr.repo, &self.me);
+        with_failover(cfg, &pr.key(), &order, failed, started, |name| {
             engine_named(cfg, name)?.ask(cfg, pr, wt, ctx, discussion, self.platform)
         })
+    }
+
+    fn primary(&self, cfg: &Config, pr: &Pr) -> String {
+        cfg.engine_order(&pr.repo, &self.me)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 
     fn cleanup(&self, pr: &Pr, wt: &Path) {
@@ -750,39 +761,67 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_engine_steps_in_only_when_the_first_cannot_run() {
+    fn the_next_engine_steps_in_when_one_cannot_run() {
         use std::cell::RefCell;
-        let mut cfg = Config::default();
+        let cfg = Config::default();
         let ran = RefCell::new(vec![]);
-        let run = |fail: &'static str| {
+        let run = |fail: &'static str, bad: &'static [&'static str]| {
             let ran = &ran;
             move |name: &str| -> Result<Verdict> {
                 ran.borrow_mut().push(name.to_string());
-                if name == "claude" {
+                if bad.contains(&name) {
                     anyhow::bail!("{fail}")
                 }
                 Ok(crate::review::tests::clean())
             }
         };
-        // none set: the error stands
-        assert!(with_fallback(&cfg, "k", "claude", run("usage limit reached")).is_err());
-        cfg.review.fallback = "codex".into();
-        // any failure: the fallback reviews
+        let order = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // one engine only: its error stands
+        assert!(with_failover(
+            &cfg,
+            "k",
+            &order(&["claude"]),
+            &mut vec![],
+            &|_| {},
+            run("usage limit reached", &["claude"])
+        )
+        .is_err());
+        // any failure: the next reviews
         for msg in [
             "did not finish within 20 minutes",
             "the reply is not a verdict: expected value at line 1",
             "Claude exited Some(1): something broke",
             "usage limit reached",
             "Claude Code (\"claude\") not found on PATH",
-            // as Claude Code says it now (2026-11-26: the fallback did not take over)
             "Claude returned an error: \"You've hit your 5-hour limit · resets 4pm (Asia/Singapore)\"",
-            "Claude returned an error: \"You've hit your weekly limit · resets 5pm (Asia/Singapore)\"",
         ] {
             ran.borrow_mut().clear();
-            assert!(with_fallback(&cfg, "k", "claude", run(msg)).is_ok());
+            let mut failed = vec![];
+            assert!(with_failover(&cfg, "k", &order(&["claude", "codex", "kimi"]), &mut failed, &|_| {}, run(msg, &["claude"])).is_ok());
             assert_eq!(*ran.borrow(), ["claude", "codex"]);
+            // the failure is kept for the history
+            assert_eq!(failed.iter().map(|f| (f.engine.as_str(), f.error.as_str())).collect::<Vec<_>>(), [("claude", msg)]);
         }
-        // stopped on purpose (a direct approval) while it ran: no fallback
+        // all fail: every one ran, and the error says each
+        ran.borrow_mut().clear();
+        let mut failed = vec![];
+        let e = with_failover(
+            &cfg,
+            "k",
+            &order(&["claude", "codex"]),
+            &mut failed,
+            &|_| {},
+            run("broke", &["claude", "codex"]),
+        )
+        .unwrap_err();
+        assert_eq!(*ran.borrow(), ["claude", "codex"]);
+        assert_eq!(
+            format!("{e:#}"),
+            "broke
+codex: broke"
+        );
+        assert_eq!(failed.len(), 2);
+        // stopped on purpose (a direct approval) while it ran: no other engine
         ran.borrow_mut().clear();
         let stopped = |name: &str| -> Result<Verdict> {
             ran.borrow_mut().push(name.to_string());
@@ -790,17 +829,30 @@ mod tests {
             assert!(crate::util::abort("k-stopped"));
             anyhow::bail!("the review was stopped")
         };
-        assert!(with_fallback(&cfg, "k-stopped", "claude", stopped).is_err());
+        assert!(with_failover(
+            &cfg,
+            "k-stopped",
+            &order(&["claude", "codex"]),
+            &mut vec![],
+            &|_| {},
+            stopped
+        )
+        .is_err());
         assert_eq!(*ran.borrow(), ["claude"]);
         // the next review of that PR is not held back by the old stop
         ran.borrow_mut().clear();
-        assert!(with_fallback(&cfg, "k-stopped", "claude", run("usage limit reached")).is_ok());
+        assert!(with_failover(
+            &cfg,
+            "k-stopped",
+            &order(&["claude", "codex"]),
+            &mut vec![],
+            &|_| {},
+            run("usage limit reached", &["claude"])
+        )
+        .is_ok());
         assert_eq!(*ran.borrow(), ["claude", "codex"]);
-        // the fallback is the engine that failed: not run twice
-        ran.borrow_mut().clear();
-        cfg.review.fallback = "claude".into();
-        assert!(with_fallback(&cfg, "k", "claude", run("usage limit reached")).is_err());
-        assert_eq!(*ran.borrow(), ["claude"]);
+        // none switched on
+        assert!(with_failover(&cfg, "k", &[], &mut vec![], &|_| {}, run("x", &[])).is_err());
     }
 
     /// Codex prints a banner, echoes the whole prompt (the PR text, which may hold error lines of its own), retries,

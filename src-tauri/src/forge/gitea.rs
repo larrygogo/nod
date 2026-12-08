@@ -6,7 +6,9 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 use super::http::{basic, diff_lines_from_patch, Api};
+use super::registry::Builtin;
 use super::{DiffLines, Forge, Pr, PrStatus, Remote};
+use crate::plugins::form::{b, f, p, Plugin, L};
 
 pub struct Gitea {
     web: String,
@@ -239,6 +241,30 @@ impl Forge for Gitea {
             header: Some(basic(&self.me()?, &self.token)),
         })
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// Gitea, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "gitea",
+    name: "Gitea",
+    default_host: "",
+    make: |acc, _cfg| std::sync::Arc::new(Gitea::new(&acc.url, &acc.token())),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("gitea", "forge", "Gitea / Forgejo",
+      l.t("自建 Gitea / Forgejo（含 Codeberg），需要访问令牌。", "Connects to self-hosted Gitea or Forgejo, or Codeberg, with an access token."),
+      "gitea",
+      vec![
+          f("url", l.t("地址", "Address"), "text").ph("https://gitea.example.com"),
+          f("token", l.t("访问令牌", "Access token"), "password")
+              .help(l.t("在「设置 → 应用」创建，权限勾选 read:user、write:repository、write:issue。", "Create it under Settings → Applications with read:user, write:repository and write:issue.")),
+      ],
+      vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &l.doc("forges"))
 }
 
 #[cfg(test)]

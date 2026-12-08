@@ -1,13 +1,15 @@
 // Reviews: search and filter on the left, the selected review on the right; "review a PR by hand" as a dialog.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { api, type Row } from "../api";
-import { useStore } from "../app";
+import type { ComponentChildren } from "preact";
+import { api, type Config, type Row } from "../api";
+import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, has, t, type Key } from "../i18n";
+import { ago, t, type Key } from "../i18n";
 import { Badge, Button, Dialog, Empty, Note, Segmented, TextInput, errText } from "../ui";
-import { SEV, isApproved, isNotApproved, needsYou, sevCounts } from "../derive";
+import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
+import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
+import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 
-/** Nod's review result. The PR's own state (merged, closed) is shown apart, by prState. */
 /** "15:30" today, "11-20 15:30" another day. */
 export function clock(ts: number): string {
   const d = new Date(ts * 1000), now = new Date();
@@ -15,90 +17,23 @@ export function clock(ts: number): string {
   return d.toDateString() === now.toDateString() ? hm : `${d.getMonth() + 1}-${d.getDate()} ${hm}`;
 }
 
-export function statusLabel(r: Row): string {
-  if (r.status === "retry" && r.wait_until > 0) return t(r.wait_signin ? "st.waiting_signin" : "st.waiting");
-  // approved by you after Nod held back: say so, or its reasons below read like Nod approved despite them
-  const k = (r.status === "posted" || r.status === "closed") && r.direct ? "st.direct_approved"
-    : (r.status === "posted" || r.status === "closed") && r.earlier_approved ? "st.posted.APPROVE"
-    : (r.status === "posted" || r.status === "closed") && r.event ? `st.posted.${r.event}`
-    : r.status === "closed" && r.commented ? "st.posted.COMMENT"
-    : r.status === "closed" && r.summary ? (r.pr_state === "merged" ? "st.merged_first" : "st.closed_first")
-    : r.status === "closed" ? "st.not_posted" : `st.${r.status}`;
-  return has(k) ? t(k) : r.status;
-}
-
-/** The PR itself, in GitHub's colours: open green, merged purple, closed red, draft grey. */
-export function prState(r: Row): { text: string; tone: string } | null {
-  const tone = { open: "good", merged: "merged", closed: "bad", draft: "muted" }[r.pr_state];
-  return tone ? { text: t(`pr.${r.pr_state}` as Key), tone } : null;
-}
-export function tone(r: Row): string {
-  if (isApproved(r)) return "good";
-  if (r.status === "failed") return "bad";
-  if (r.status === "retry" && r.wait_until > 0) return "warn";
-  if (["queued", "reviewing", "awaiting_ci", "retry"].includes(r.status)) return "busy";
-  if (r.event === "COMMENT") return "warn";
-  return "muted";
-}
-
-/** "4 findings · 1 high": the count, and the worst severity when it matters. */
-/** "3 issues · 1 high" for a row, and `short` ("1 high", or "3 issues" when none is high or medium) for the narrow
- *  review list, where the long form leaves the title a few characters. */
-export function findingsText(r: Row): { text: string; short: string; tone: string } | null {
-  if (!r.findings.length) return null;
-  // counts and the worst severity are the PR's own: two old issues are not "2 high" against the author
-  const own = r.findings.filter((f) => f.introduced_by_pr);
-  const old = r.findings.length - own.length;
-  const oldText = old ? t("rv.n_old", { n: old }) : "";
-  const n = own.length;
-  if (!n) return { text: oldText, short: oldText, tone: "" };
-  const high = own.filter((f) => f.severity === "high").length;
-  const medium = own.filter((f) => f.severity === "medium").length;
-  const worst = high ? t("rv.n_high", { n: high }) : medium ? t("rv.n_medium", { n: medium }) : "";
-  const count = n === 1 ? t("rv.one_finding") : t("rv.n_findings", { n });
-  return { text: [count, worst, oldText].filter(Boolean).join(" · "), short: worst || count, tone: high ? "bad" : medium ? "warn" : "" };
-}
-
-export function ReviewRow({ r, onClick, selected, flag }: { r: Row; onClick: () => void; selected?: boolean; flag?: { text: string; hint: string } }) {
-  const f = findingsText(r);
-  // open is the usual case: only a merged, closed or draft PR is worth a word in the list
-  const pr = r.pr_state !== "open" ? prState(r) : null;
-  return (
-    <button class={`review-row${selected ? " selected" : ""}${flag ? " flagged" : ""}`} onClick={onClick}>
-      <span class={`state-dot ${tone(r)}`} />
-      <span class="grow">
-        <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis">{flag && <span class="row-flag" title={flag.hint}>{flag.text}</span>}<Key k={r.key} /> · {r.author} · {ago(r.at)}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
-      </span>
-      <span class="row-right">
-        <span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span>
-        {f && <span class={`find ${f.tone}`} title={f.text}><span class="find-full">{f.text}</span><span class="find-short">{f.short}</span></span>}
-      </span>
-    </button>
-  );
-}
-
 // "needs" is the overview's "N more": open PRs that wait on you; not a tab, a removable bar above the list
-/** "owner/repo#12": the owner is dropped in the narrow review list (CSS), so the PR number is not the part cut off. */
-function Key({ k }: { k: string }) {
-  const i = k.indexOf("/");
-  return i > 0 && k.indexOf("/", i + 1) < 0 ? <span title={k}><span class="key-owner">{k.slice(0, i + 1)}</span>{k.slice(i + 1)}</span> : <>{k}</>;
-}
 
 type Filter = "all" | "approved" | "commented" | "active" | "failed" | "needs";
 const match: Record<Filter, (r: Row) => boolean> = {
   all: () => true,
   approved: isApproved,
-  commented: isNotApproved,
+  // Once a PR is merged or closed it no longer needs attention, so "Not approved" focuses on open PRs only.
+  commented: (r) => isOpen(r) && isNotApproved(r),
   active: (r) => ["queued", "reviewing", "awaiting_ci", "retry"].includes(r.status),
-  failed: (r) => r.status === "failed",
+  failed: (r) => isOpen(r) && r.status === "failed",
   needs: needsYou,
 };
 
 /** An empty list says why: a search that found nothing names what was searched and offers to clear it; an empty
  *  filter says what it means ("no failed reviews" is good news, not "no matching reviews"). */
 function NoRows({ q, filter, anything, onClear, onAll }: { q: string; filter: Filter; anything: boolean; onClear: () => void; onAll: () => void }) {
-  if (!anything) return <Empty icon="list">{t("ov.empty")}</Empty>;
+  if (!anything) return <Empty icon="pr">{t("ov.empty")}</Empty>;
   // searched inside a filter: the filter may be what hides it, so offer to search everything instead
   if (q && filter !== "all") return <Empty icon="search" action={<Button kind="quiet" small onClick={onAll}>{t("rv.search_all")}</Button>}>
     {t("rv.none_q_in", { q, f: filterName(filter) })}</Empty>;
@@ -111,16 +46,17 @@ const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved",
   failed: "rv.f.failed", needs: "rv.f.needs" } as const)[f]);
 
 export function ReviewsPage() {
-  const { ov, review, go } = useStore();
+  const { ov, review, go, catalog } = useStore();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const [engineFilter, setEngineFilter] = useState<string | null>(null);
   const [hand, setHand] = useState(review === "__hand__");
   // a PR just sent for review by hand: opened as soon as its row is there (it may take a poll to appear)
   const [want, setWant] = useState<string | null>(null);
   useEffect(() => {
     const r = want && ov.rows.find((x) => x.key === want);
     if (r) {
-      setWant(null); setQ(""); setFilter("all"); go("reviews", `${r.account}/${r.key}`);
+      setWant(null); setQ(""); setFilter("all"); setEngineFilter(null); go("reviews", `${r.account}/${r.key}`);
       // it may sit far down the list
       setTimeout(() => document.querySelector(".split-list .review-row.selected")?.scrollIntoView({ block: "nearest" }), 50);
     }
@@ -128,29 +64,40 @@ export function ReviewsPage() {
   useEffect(() => {
     if (review === "__hand__") { setHand(true); go("reviews", null as unknown as string); }
     // the overview's "N more" opens the list filtered
-    if (review?.startsWith("__filter:")) { setFilter(review.slice(9) as Filter); go("reviews", null as unknown as string); }
+    if (review?.startsWith("__filter:")) { setFilter(review.slice(9) as Filter); setEngineFilter(null); go("reviews", null as unknown as string); }
+    // the overview's engine comparison row opens the list filtered to that engine
+    if (review?.startsWith("__engine:")) { setEngineFilter(review.slice(9)); setFilter("all"); go("reviews", null as unknown as string); }
+    // a review's repository or author menu: "only this repository / this person", the review stays open
+    if (review?.startsWith("__search:")) {
+      const [needle, keep] = review.slice(9).split("\n");
+      setQ(needle); setFilter("all"); setEngineFilter(null); go("reviews", keep);
+    }
   }, [review]);
 
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return ov.rows.filter((r) => match[filter](r)
+      && (!engineFilter || r.engine === engineFilter || r.rounds.some((x) => x.engine === engineFilter))
       && (!needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle))));
-  }, [ov.rows, q, filter]);
+  }, [ov.rows, q, filter, engineFilter]);
   const id = (r: Row) => `${r.account}/${r.key}`;
   // wide windows always show a review on the right (the first one until another is picked)
-  const wide = typeof window !== "undefined" && window.innerWidth > 900;
+  const wide = typeof window !== "undefined" && window.innerWidth > 760;
   const picked = ov.rows.find((r) => id(r) === review) ?? null;
   const selected = picked ?? (wide ? rows[0] ?? null : null);
 
+  const listW = useListWidth();
+
   return (
-    <div class={`split${picked ? " has-sel" : ""}`}>
+    <div class={`split reviews-split${picked ? " has-sel" : ""}`} style={{ "--list-w": `${listW.w}px` }}>
       <div class="split-list">
+        <Sash {...listW} />
         <header class="page-head"><h1>{t("rv.title")}</h1>
-          <Button icon="hand" small onClick={() => setHand(true)}>{t("btn.by_hand")}</Button></header>
+          <Button icon="pr-add" small onClick={() => setHand(true)}>{t("btn.by_hand")}</Button></header>
         <div class="toolbar">
           {/* Esc or the × clears it, like a system search field */}
           <div class="search" onKeyDown={(e) => { if (e.key === "Escape" && q) { e.stopPropagation(); setQ(""); } }}>
-            <Icon name="search" /><TextInput value={q} onInput={setQ} placeholder={t("rv.search")} />
+            <Icon name="search" size={14} /><TextInput value={q} onInput={setQ} placeholder={t("rv.search")} />
             {q && <button class="search-clear" aria-label={t("rv.clear_search")} title={t("rv.clear_search")}
               onClick={(e) => { setQ(""); (e.currentTarget.parentElement?.querySelector("input") as HTMLInputElement | null)?.focus(); }}><Icon name="x" size={12} /></button>}
           </div>
@@ -163,8 +110,13 @@ export function ReviewsPage() {
               <button class="icon-btn" aria-label={t("btn.cancel")} title={t("btn.cancel")} onClick={() => setWant(null)}><Icon name="x" size={14} /></button></div>
           )}
           {filter === "needs" && (
-            <div class="filter-bar"><Icon name="hand" size={14} /><span class="grow">{t("rv.f.needs_n", { n: ov.rows.filter(needsYou).length })}</span>
+            <div class="filter-bar"><Icon name="inbox" size={14} /><span class="grow">{t("rv.f.needs_n", { n: ov.rows.filter(needsYou).length })}</span>
               <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setFilter("all")}><Icon name="x" size={14} /></button></div>
+          )}
+          {engineFilter && (
+            <div class="filter-bar info"><Tile icon={catalog.find((p) => p.id === engineFilter)?.icon ?? "plugin"} size={15} />
+              <span class="grow ellipsis">{t("rv.f.engine", { e: catalog.find((p) => p.id === engineFilter)?.name ?? engineFilter })}</span>
+              <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setEngineFilter(null)}><Icon name="x" size={14} /></button></div>
           )}
         </div>
         <div class="list scroll">
@@ -172,8 +124,8 @@ export function ReviewsPage() {
             : rows.map((r) => <ReviewRow key={id(r)} r={r} selected={!!selected && id(r) === id(selected)} onClick={() => go("reviews", id(r))} />)}
         </div>
       </div>
-      <div class="split-detail">
-        {selected ? <><button class="link back" onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={14} /> {t("rv.title")}</button><Detail r={selected} /></> : (wide && rows.length === 0) ? null : <Empty icon="file">{t("rv.pick")}</Empty>}
+      <div class="split-detail detail-surface">
+        {selected ? <><button class="link back" onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={14} /> {t("rv.title")}</button><Detail r={selected} /></> : (wide && rows.length === 0) ? null : <Empty icon="pr">{t("rv.pick")}</Empty>}
       </div>
       {hand && <HandDialog onClose={(k) => { setHand(false); if (typeof k === "string" && k) setWant(k); }} />}
     </div>
@@ -267,6 +219,7 @@ function RoundTrend({ rounds }: { rounds: Round[] }) {
 
 /** What went up to GitHub for one review. */
 function roundOutcome(x: Round): { text: string; tone: string } {
+  if (x.error) return { text: (x.tries ?? 1) > 1 ? t("rd.failed_n", { n: x.tries! }) : t("rd.failed"), tone: "bad" };
   if (x.event === "APPROVE") {
     return x.withdrawn ? { text: t("rd.withdrawn"), tone: "muted" } : { text: t(x.direct ? "rd.direct" : "rd.approved"), tone: "good" };
   }
@@ -275,8 +228,62 @@ function roundOutcome(x: Round): { text: string; tone: string } {
   return { text: t("rd.not_posted"), tone: "muted" };
 }
 
+const LIST_W = { def: 376, min: 340, store: "reviews.listW" };
+const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6)));
+const clampW = (w: number) => Math.round(Math.min(maxListW(), Math.max(LIST_W.min, w)));
+
+/** The review list's width: dragged by the sash, kept between visits. */
+function useListWidth() {
+  const [w, setW] = useState(() => {
+    try { const v = Number(localStorage.getItem(LIST_W.store)); return v > 0 ? clampW(v) : LIST_W.def; } catch { return LIST_W.def; }
+  });
+  const save = (v: number) => { const c = clampW(v); setW(c); try { localStorage.setItem(LIST_W.store, String(c)); } catch { /* not kept */ } };
+  return { w, set: (v: number) => setW(clampW(v)), save };
+}
+
+/** The draggable edge between the list and the review: drag, arrow keys, or double-click to reset. */
+function Sash({ w, set, save }: { w: number; set: (v: number) => void; save: (v: number) => void }) {
+  const [drag, setDrag] = useState(false);
+  const start = useRef({ x: 0, w: 0, last: 0 });
+  return (
+    <div class={`sash${drag ? " dragging" : ""}`} role="separator" aria-orientation="vertical" tabIndex={0}
+      aria-valuenow={w} aria-valuemin={LIST_W.min} aria-valuemax={maxListW()} title={t("rv.sash")}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        start.current = { x: e.clientX, w, last: w };
+        setDrag(true);
+      }}
+      onPointerMove={(e) => {
+        if (!drag) return;
+        const v = clampW(start.current.w + e.clientX - start.current.x);
+        start.current.last = v;
+        set(v);
+      }}
+      onPointerUp={() => { if (drag) { setDrag(false); save(start.current.last); } }}
+      onPointerCancel={() => { if (drag) { setDrag(false); save(start.current.last); } }}
+      onDblClick={() => save(LIST_W.def)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 48 : 16;
+        if (e.key === "ArrowLeft") { e.preventDefault(); save(w - step); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); save(w + step); }
+        else if (e.key === "Home") { e.preventDefault(); save(LIST_W.def); }
+      }} />
+  );
+}
+
+type MenuItem = { label: string; icon: string; danger?: boolean; onClick: () => void } | "-";
+
 /** "⋯": the less common actions, out of the way. */
-function MoreMenu({ items }: { items: { label: string; icon: string; danger?: boolean; onClick: () => void }[] }) {
+function MoreMenu({ items }: { items: MenuItem[] }) {
+  return <PopMenu items={items} label={t("btn.more")} trigger={<Icon name="more" />} triggerClass="btn ghost small icon-only" />;
+}
+
+/** A button that opens a short menu of actions; "-" draws a line between groups. */
+function PopMenu({ items, label, trigger, triggerClass, left }: {
+  items: MenuItem[]; label: string; trigger: ComponentChildren; triggerClass: string; left?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -288,18 +295,109 @@ function MoreMenu({ items }: { items: { label: string; icon: string; danger?: bo
   if (items.length === 0) return null;
   return (
     <div class="more" ref={wrap}>
-      <button class="btn ghost small icon-only" aria-label={t("btn.more")} title={t("btn.more")} aria-expanded={open}
-        onClick={() => setOpen(!open)} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}><Icon name="more" /></button>
+      <button class={triggerClass} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
+        onClick={() => setOpen(!open)} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>{trigger}</button>
       {open && (
-        <ul class="select-menu more-menu" role="menu">
-          {items.map((it) => (
-            <li role="menuitem" class={it.danger ? "danger" : ""} onMouseDown={(e) => e.preventDefault()}
+        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu">
+          {items.map((it, i) => it === "-" ? <li key={i} class="menu-line" role="separator" /> : (
+            <li key={i} role="menuitem" class={it.danger ? "danger" : ""} onMouseDown={(e) => e.preventDefault()}
               onClick={() => { setOpen(false); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></li>
           ))}
         </ul>
       )}
     </div>
   );
+}
+
+const repoOf = (r: Row) => r.key.split("#")[0];
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const inList = (l: string[] | undefined, x: string) => (l ?? []).some((y) => same(y, x));
+const toggled = (l: string[] | undefined, x: string, on: boolean) =>
+  on ? [...(l ?? []).filter((y) => !same(y, x)), x] : (l ?? []).filter((y) => !same(y, x));
+
+/** Change one rule and save it at once, keeping whatever is still unsaved in Settings as it is. */
+function useRule() {
+  const { loaded, draft, reloadConfig, edit, toast } = useStore();
+  return async (change: (c: Config) => void, done: string) => {
+    const saved = JSON.parse(JSON.stringify(loaded.config)) as Config;
+    const pending = JSON.stringify(loaded.config) !== JSON.stringify(draft) ? JSON.parse(JSON.stringify(draft)) as Config : null;
+    change(saved);
+    try {
+      await api.save(saved);
+      await reloadConfig();
+      if (pending) { change(pending); edit((c) => Object.assign(c, pending)); }
+      toast(done);
+    } catch (e) { toast(errText(e), "bad"); }
+  };
+}
+
+/** The repository in a review's header: show only its reviews, open it, copy the PR, and the rules for it. */
+function RepoMenu({ r }: { r: Row }) {
+  const { loaded, go, toast } = useStore();
+  const rule = useRule();
+  const repo = repoOf(r);
+  const c = loaded.config;
+  const skipped = inList(c.scope.exclude_repos, repo);
+  const noApprove = inList(c.approve.exclude_repos, repo);
+  const web = r.url.replace(/\/(-\/)?(pull|merge_requests)\/\d+.*$/, "");
+  const items: MenuItem[] = [
+    { label: t("who.only_repo"), icon: "search", onClick: () => go("reviews", `__search:${repo}\n${r.account}/${r.key}`) },
+    ...(web && web !== r.url ? [{ label: t("who.open_repo"), icon: "external", onClick: () => api.url(web) }] : []),
+    { label: t("who.copy", { x: r.key }), icon: "copy", onClick: () => navigator.clipboard.writeText(r.key).then(() => toast(t("who.copied"))) },
+    "-",
+    { label: t(skipped ? "who.repo_review" : "who.repo_skip"), icon: skipped ? "eye" : "eye-off",
+      onClick: () => rule((x) => { x.scope.exclude_repos = toggled(x.scope.exclude_repos, repo, !skipped); },
+        t(skipped ? "who.repo_review_done" : "who.repo_skip_done", { x: repo })) },
+    { label: t(noApprove ? "who.repo_approve" : "who.repo_no_approve"), icon: noApprove ? "check" : "x",
+      onClick: () => rule((x) => { x.approve.exclude_repos = toggled(x.approve.exclude_repos, repo, !noApprove); },
+        t(noApprove ? "who.repo_approve_done" : "who.repo_no_approve_done", { x: repo })) },
+  ];
+  return <PopMenu items={items} label={repo} left triggerClass="who-chip" trigger={<>{r.key}<Icon name="chevron" size={12} /></>} />;
+}
+
+/** The PR's author in a review's header: show only their PRs, open their profile, and the rules for them. */
+function AuthorMenu({ r }: { r: Row }) {
+  const { loaded, go } = useStore();
+  const rule = useRule();
+  const [trusting, setTrusting] = useState(false);
+  const who = r.author;
+  const c = loaded.config;
+  if (!who) return null;
+  const skipped = inList(c.scope.exclude_authors, who);
+  const noApprove = inList(c.approve.exclude_authors, who);
+  const always = (c.approve.always ?? []).some((a) => !a.repo && same(a.author, who));
+  let host = "";
+  try { host = new URL(r.url).origin; } catch { /* no link */ }
+  const setAlways = (on: boolean) => rule((x) => {
+    const rest = (x.approve.always ?? []).filter((a) => !(!a.repo && same(a.author, who)));
+    x.approve.always = on ? [...rest, { repo: "", author: who }] : rest;
+  }, t(on ? "who.always_done" : "who.always_off_done", { x: who }));
+  const items: MenuItem[] = [
+    { label: t("who.only_author", { x: who }), icon: "search", onClick: () => go("reviews", `__search:${who}\n${r.account}/${r.key}`) },
+    ...(host ? [{ label: t("who.open_profile"), icon: "external", onClick: () => api.url(`${host}/${who.replace(/\[bot\]$/, "")}`) }] : []),
+    "-",
+    { label: t(skipped ? "who.author_review" : "who.author_skip", { x: who }), icon: skipped ? "eye" : "eye-off",
+      onClick: () => rule((x) => { x.scope.exclude_authors = toggled(x.scope.exclude_authors, who, !skipped); },
+        t(skipped ? "who.author_review_done" : "who.author_skip_done", { x: who })) },
+    { label: t(noApprove ? "who.author_approve" : "who.author_no_approve", { x: who }), icon: noApprove ? "check" : "x",
+      onClick: () => rule((x) => { x.approve.exclude_authors = toggled(x.approve.exclude_authors, who, !noApprove); },
+        t(noApprove ? "who.author_approve_done" : "who.author_no_approve_done", { x: who })) },
+    always
+      ? { label: t("who.always_off", { x: who }), icon: "shield", onClick: () => setAlways(false) }
+      : { label: t("who.always", { x: who }), icon: "shield", onClick: () => setTrusting(true) },
+  ];
+  return <>
+    <PopMenu items={items} label={who} left triggerClass="who-chip" trigger={<>{who}<Icon name="chevron" size={12} /></>} />
+    {trusting && (
+      <Dialog title={t("who.always_title", { x: who })} onClose={() => setTrusting(false)}
+        footer={<>
+          <Button kind="quiet" onClick={() => setTrusting(false)}>{t("btn.cancel")}</Button>
+          <Button kind="primary" onClick={() => { setTrusting(false); setAlways(true); }}>{t("who.always_confirm")}</Button>
+        </>}>
+        <p>{t("who.always_body", { x: who })}</p>
+      </Dialog>
+    )}
+  </>;
 }
 
 export function Detail({ r }: { r: Row }) {
@@ -309,6 +407,7 @@ export function Detail({ r }: { r: Row }) {
   const unreviewed = r.status === "failed" || waiting;
   const checkEngine = <Button small onClick={() => go("plugins", `__plugin:engine:${r.engine}`)}>{t("rv.check_engine")}</Button>;
   const [confirm, setConfirm] = useState<"" | "approve" | "withdraw">("");
+  const [picking, setPicking] = useState(false);
   const [sent, setSent] = useState(false);
   useEffect(() => { setConfirm(""); setSent(false); }, [r.key, r.head, r.status]);
   const later = () => [800, 2500, 6000].forEach((ms) => setTimeout(refresh, ms));
@@ -332,14 +431,17 @@ export function Detail({ r }: { r: Row }) {
   };
   const pname = (id: string) => catalog.find((p) => p.id === id)?.name ?? id;
   const engineIcon = catalog.find((p) => p.id === r.engine)?.icon ?? "plugin";
-  // the latest review is shown in full; the ones before it one line each, opened on demand
-  const latest = r.rounds[0];
-  const earlier = r.rounds.slice(1);
+  // which engine and model ran a round (an approval given without a review has neither)
+  const who = (x: Round) => [x.engine ? pname(x.engine) : x.summary ? pname(r.engine) : "", x.model].filter(Boolean).join(" · ");
+  // the latest review that gave a verdict is shown in full; every other one, failed ones included, one line each
+  const latest = r.rounds.find((x) => !x.error);
+  const earlier = r.rounds.filter((x) => x !== latest);
   // the main button: approve when that is possible, else review again; the rest go in "⋯"
   const againFirst = unreviewed && canAgain;
   const more = [
     ...(againFirst && canApprove ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
     ...(!againFirst && canAgain && canApprove ? [{ label: t("rv.again"), icon: "refresh", onClick: again }] : []),
+    ...(canAgain ? [{ label: t("rv.again_with"), icon: "refresh", onClick: () => setPicking(true) }] : []),
     ...(canWithdraw ? [{ label: t("rv.withdraw"), icon: "x", danger: true, onClick: () => setConfirm("withdraw") }] : []),
   ];
   return (
@@ -351,7 +453,7 @@ export function Detail({ r }: { r: Row }) {
         </div>
         <h2>{r.title || r.key}</h2>
         <div class="muted small detail-sub">
-          <span><span class="nowrap">{r.key}</span> · <span class="nowrap">{r.author}</span> · <span class="nowrap">{ago(r.at)}</span></span>
+          <span class="detail-who"><RepoMenu r={r} /> · <AuthorMenu r={r} /> · <span class="nowrap">{ago(r.at)}</span></span>
           {/* the two links wrap together: one left alone on the next line reads like a stray */}
           <span class="detail-links">
             {r.url && <button class="link small" onClick={() => api.url(r.url)}>{t("btn.open_pr")} <Icon name="external" size={12} /></button>}
@@ -373,6 +475,7 @@ export function Detail({ r }: { r: Row }) {
           </div>
         </div>
       </header>
+      {picking && <AgainWithDialog r={r} onClose={(sent) => { setPicking(false); if (sent) later(); }} />}
       {confirm && (
         <Dialog title={t(confirm === "approve" ? "rv.approve_title" : "rv.withdraw_title")} onClose={() => setConfirm("")}
           footer={<>
@@ -389,7 +492,8 @@ export function Detail({ r }: { r: Row }) {
       )}
       {r.action_msg && !r.direct_busy && r.status !== "direct_approved" && <Note tone="warn">{r.action_msg}</Note>}
       {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
-      {r.error && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
+      {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
+      {r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
         <Note tone="bad">
           <p>{t("rv.failed_note")}</p>
           <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
@@ -404,11 +508,15 @@ export function Detail({ r }: { r: Row }) {
           <h3>
             {t("rd.latest")}
             {latest && latest.sha === r.sha && <span class="muted small round-head">
-              <span class="mono">{latest.sha}</span> · {ago(latest.at)} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
+              <span class="mono">{latest.sha}</span> · {ago(latest.at)}{who(latest) && <> · {who(latest)}</>} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
             </span>}
           </h3>
-          {r.summary && <p class="summary">{r.summary}</p>}
-          {!r.summary && !r.error && tone(r) === "busy" && <p class="muted">{t("rv.waiting")}</p>}
+          {/* reviewing now: which engine and model are at it (the one before failed, when the next took over) */}
+          {r.status === "reviewing" && r.running_engine ? (
+            <p class="reviewing-with"><span class="spinner" />
+              <span>{t("rv.reviewing_with", { e: pname(r.running_engine), m: r.running_model || t("rv.engine_default_model") })}</span></p>
+          ) : !r.summary && !r.error && tone(r) === "busy" && <p class="muted">{t("rv.waiting")}</p>}
+          {r.summary && r.status !== "reviewing" && <p class="summary">{r.summary}</p>}
           {r.reasons.length > 0 && !(r.status === "closed" && !r.event && r.summary) && (
             <div class="sub"><h4>{t(r.direct ? "rv.direct_why" : r.status === "closed" ? "rv.closed_note" : "rv.blocked")}</h4><ul class="reasons">{r.reasons.map((x) => <li>{x}</li>)}</ul></div>
           )}
@@ -432,11 +540,13 @@ export function Detail({ r }: { r: Row }) {
                 <summary>
                   <span class="mono">{x.sha}</span>
                   <span class="muted">{ago(x.at)}</span>
+                  {who(x) && <span class="muted round-who">{who(x)}</span>}
                   <span class={`state-label ${o.tone}`}>{o.text}</span>
-                  <span class="muted grow">{n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}</span>
+                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}</span>
                   <Icon name="chevron" size={14} />
                 </summary>
                 <div class="round-body">
+                  {x.error && <p class="mono small round-error">{x.error}</p>}
                   {x.summary && <p class="summary">{x.summary}</p>}
                   {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} /> : <>
                     {fresh.length > 0 && <FindingList findings={fresh} />}
@@ -474,17 +584,39 @@ export function recognizePr(text: string): string | null {
   return /^[^/#\s]+(\/[^/#\s]+)+#\d+$/.test(k) ? k : null;
 }
 
+/** Review this PR's commit again with an engine and model picked for it. */
+function AgainWithDialog({ r, onClose }: { r: Row; onClose: (sent: boolean) => void }) {
+  const { toast } = useStore();
+  const [choice, setChoice] = useState<EngineChoice>({ engine: r.engine || "", model: "" });
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    setBusy(true);
+    try { await api.track(r.url || r.key, true, choice.engine, choice.model); toast(t("rv.again_started")); onClose(true); }
+    catch (e) { toast(errText(e), "bad"); setBusy(false); }
+  };
+  return (
+    <Dialog title={t("rv.again_with_title")} onClose={() => onClose(false)}
+      footer={<><Button onClick={() => onClose(false)}>{t("btn.cancel")}</Button>
+        <Button kind="primary" icon="refresh" busy={busy} onClick={go}>{t("rv.again")}</Button></>}>
+      <p class="muted">{t("rv.again_with_hint")}</p>
+      <EngineChoicePicker value={choice} onChange={setChoice} />
+    </Dialog>
+  );
+}
+
 /** `onClose(k)`: closed after starting a review of `k`, which the page then opens. */
 function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
   const [pr, setPr] = useState("");
   const [msg, setMsg] = useState<{ tone: "info" | "good" | "bad"; text: string } | null>(null);
   const [running, setRunning] = useState(false);
   const [started, setStarted] = useState<string | null>(null);
+  const [choice, setChoice] = useState<EngineChoice>({ engine: "", model: "" });
+  const [choosing, setChoosing] = useState(false);
   const key = recognizePr(pr);
   const review = async () => {
     if (!key || running || started) return;
     setRunning(true); setMsg(null);
-    try { const k = await api.track(pr); setMsg({ tone: "good", text: t("hand.started", { k }) }); setStarted(k); }
+    try { const k = await api.track(pr, false, choice.engine, choice.model); setMsg({ tone: "good", text: t("hand.started", { k }) }); setStarted(k); }
     catch (e) { setMsg({ tone: "bad", text: errText(e) }); }
     finally { setRunning(false); }
   };
@@ -496,6 +628,9 @@ function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
         <TextInput value={pr} onInput={(v) => { setPr(v); setStarted(null); setMsg(null); }} placeholder="https://github.com/owner/repo/pull/123" mono autoFocus />
       </div>
       <p class={`small ${key ? "hand-key" : "muted"}`}>{pr.trim() ? (key ? t("hand.recognized", { k: key }) : t("hand.unrecognized")) : t("hand.formats")}</p>
+      {/* optional: most reviews take an engine switched on at random */}
+      {choosing ? <EngineChoicePicker value={choice} onChange={(c) => { setChoice(c); setStarted(null); }} />
+        : <button class="link small hand-choose" onClick={() => setChoosing(true)}>{t("pick.choose_engine")}</button>}
       <div class="hand-main">
         {started ? <Button kind="primary" onClick={() => onClose(started)}>{t("hand.see_review")}</Button>
           : <Button kind="primary" icon="play" busy={running} disabled={!key} onClick={review}>{t("hand.review")}</Button>}

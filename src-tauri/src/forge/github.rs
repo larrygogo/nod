@@ -1,6 +1,8 @@
 //! GitHub (and GitHub Enterprise) over its REST and GraphQL APIs, signed in with Nod's OAuth App
 //! (see `github_auth`). Acts as the signed-in user; reaches the repositories where the App is installed.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -8,12 +10,96 @@ use serde_json::{json, Value};
 
 use super::github_auth::{Hosts, Session, SIGNIN_REQUIRED};
 use super::http::{basic, enc};
+use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Remote};
+use crate::plugins::form::{f, p, Plugin, L};
+use crate::util::now;
 
 pub struct Gh {
     pub session: std::sync::Arc<Session>,
     /// A personal access token set on the account: used instead of the OAuth sign-in when present.
     pub pat: Option<String>,
+}
+
+/// What a `rate limit` error says first, so the daemon and the window can tell it from a real failure.
+pub const RATE_LIMITED: &str = "GitHub rate limit";
+
+/// How often the full "review requested from me" search runs anyway; between those, a changed notification inbox
+/// (a review request among the changes) is what starts one. The search API is the most tightly limited part of
+/// GitHub, and every other program signed in as the same user counts against the same limit.
+const FULL_SEARCH_SECS: f64 = 600.0;
+
+/// How long GitHub is left alone after it says "slow down" without saying for how long: doubled each time in a row.
+const FIRST_PAUSE_SECS: f64 = 60.0;
+const LONGEST_PAUSE_SECS: f64 = 900.0;
+
+/// Responses kept for conditional requests. A 304 (unchanged) costs no rate limit.
+const CACHED_RESPONSES: usize = 300;
+const LARGEST_CACHED: usize = 2 << 20;
+
+/// A GET response kept with its `ETag`.
+#[derive(Clone)]
+struct Kept {
+    etag: String,
+    body: String,
+    link: Option<String>,
+}
+
+/// Who asked for my review, as of the last search, and what the notification inbox looked like then.
+#[derive(Default)]
+struct Requested {
+    list: Vec<(String, u64)>,
+    teams: bool,
+    searched_at: f64,
+    /// No look at the notifications before this (GitHub's `X-Poll-Interval`).
+    next_look: f64,
+    /// The token cannot read notifications (a fine-grained token, say): search every poll as before.
+    no_inbox: bool,
+}
+
+/// What every `Gh` of one account shares in this process.
+#[derive(Default)]
+struct Shared {
+    kept: Mutex<HashMap<String, Kept>>,
+    /// (no request before this time, pauses in a row)
+    paused: Mutex<(f64, u32)>,
+    requested: Mutex<Requested>,
+}
+
+/// One page of a GET.
+struct Page {
+    v: Value,
+    link: Option<String>,
+    /// False when GitHub answered 304 and the kept copy was used.
+    changed: bool,
+    poll: Option<f64>,
+}
+
+/// The time an ISO 8601 timestamp from GitHub stands for (seconds since the epoch), 0 if unreadable.
+fn epoch(s: &str) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.timestamp() as f64)
+        .unwrap_or(0.0)
+}
+
+/// How long to leave GitHub alone after a rate-limit answer: what it says (`Retry-After`, or the reset time when
+/// the hourly allowance is used up), else a pause that doubles with each one in a row.
+fn pause_for(
+    retry_after: Option<&str>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    in_a_row: u32,
+    at: f64,
+) -> f64 {
+    if let Some(s) = retry_after.and_then(|v| v.trim().parse::<f64>().ok()) {
+        return s.clamp(1.0, 3600.0);
+    }
+    if remaining.map(str::trim) == Some("0") {
+        if let Some(r) = reset.and_then(|v| v.trim().parse::<f64>().ok()) {
+            return (r - at + 1.0).clamp(1.0, 3600.0);
+        }
+    }
+    (FIRST_PAUSE_SECS * 2f64.powi(in_a_row.min(8) as i32)).min(LONGEST_PAUSE_SECS)
 }
 
 /// The App's client ID for an account: its own `client_id` setting (GitHub Enterprise), else Nod's App.
@@ -29,7 +115,7 @@ pub fn client_id(acc: &crate::config::ForgeAccount) -> String {
 
 impl Gh {
     pub fn new(acc: &crate::config::ForgeAccount) -> Gh {
-        let pat = crate::secrets::forge_token(acc);
+        let pat = acc.token();
         Gh {
             session: super::github_auth::shared(&acc.id, Hosts::new(&acc.url), &client_id(acc)),
             pat: Some(pat.trim().to_string()).filter(|t| !t.is_empty()),
@@ -56,22 +142,58 @@ impl Gh {
         }
     }
 
+    /// What this account's `Gh`s share in this process (kept responses, the pause, the review requests).
+    fn shared(&self) -> Arc<Shared> {
+        type ByAccount = HashMap<(String, String), Arc<Shared>>; // (account, API address)
+        static ALL: OnceLock<Mutex<ByAccount>> = OnceLock::new();
+        ALL.get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((self.session.account.clone(), self.hosts().api.clone()))
+            .or_default()
+            .clone()
+    }
+
     /// One request with the current token; a 401 re-reads the keychain once (the window may have signed in again).
-    fn call(&self, method: &str, url: &str, body: Option<&Value>) -> Result<ureq::Response> {
+    /// `etag` asks for the response only if it changed (a 304 then comes back as `Ok`).
+    ///
+    /// When GitHub says to slow down, nothing more is asked of it until the time it gave (or a pause that grows
+    /// with each one in a row): asking again meanwhile only makes the limit last longer.
+    fn call(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<ureq::Response> {
+        let shared = self.shared();
+        let until = shared.paused.lock().unwrap_or_else(|e| e.into_inner()).0;
+        if now() < until {
+            bail!(
+                "{RATE_LIMITED}: paused until {} (GitHub asked Nod to slow down)",
+                crate::util::clock(until)
+            );
+        }
         for attempt in 0..2 {
             let token = self.token()?;
-            let req = ureq::request(method, url)
+            let mut req = ureq::request(method, url)
                 .timeout(Duration::from_secs(120))
                 .set("Accept", "application/vnd.github+json")
                 .set("X-GitHub-Api-Version", "2022-11-28")
                 .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")))
                 .set("Authorization", &format!("Bearer {token}"));
+            if let Some(t) = etag {
+                req = req.set("If-None-Match", t);
+            }
             let r = match body {
                 Some(b) => req.send_json(b.clone()),
                 None => req.call(),
             };
             match r {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    shared.paused.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
+                    return Ok(resp);
+                }
                 Err(ureq::Error::Status(401, _)) if self.pat.is_some() => {
                     bail!("GitHub rejected the personal access token (HTTP 401); check it on the GitHub plugin page")
                 }
@@ -80,7 +202,35 @@ impl Gh {
                     bail!("{SIGNIN_REQUIRED}: GitHub no longer accepts the sign-in; sign in again in Nod")
                 }
                 Err(ureq::Error::Status(code, resp)) => {
+                    let header = |n: &str| resp.header(n).map(str::to_string);
+                    let (retry, remaining, reset) = (
+                        header("Retry-After"),
+                        header("X-RateLimit-Remaining"),
+                        header("X-RateLimit-Reset"),
+                    );
                     let text = resp.into_string().unwrap_or_default();
+                    if code == 429 || (code == 403 && text.to_lowercase().contains("rate limit")) {
+                        let at = now();
+                        let mut p = shared.paused.lock().unwrap_or_else(|e| e.into_inner());
+                        let secs = pause_for(
+                            retry.as_deref(),
+                            remaining.as_deref(),
+                            reset.as_deref(),
+                            p.1,
+                            at,
+                        );
+                        *p = (at + secs, p.1 + 1);
+                        let said = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v["message"].as_str().map(str::to_string))
+                            .unwrap_or(text);
+                        bail!(
+                            "{RATE_LIMITED}: paused until {} ({method} {}: HTTP {code}: {})",
+                            crate::util::clock(at + secs),
+                            path_of(url),
+                            crate::util::truncate(said.trim(), 160)
+                        )
+                    }
                     let hint = if text.contains("OAuth App access restrictions") {
                         " (this organization restricts third-party apps: request access for Nod under GitHub → Settings → Applications → Authorized OAuth Apps → Nod, and an owner approves it)"
                     } else if matches!(code, 403 | 404) && url.contains("/repos/") {
@@ -101,7 +251,12 @@ impl Gh {
     }
 
     fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let text = self.call(method, &self.url(path), body)?.into_string()?;
+        if method == "GET" {
+            return Ok(self.page(&self.url(path))?.v);
+        }
+        let text = self
+            .call(method, &self.url(path), body, None)?
+            .into_string()?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -110,6 +265,61 @@ impl Gh {
 
     fn get(&self, path: &str) -> Result<Value> {
         self.json("GET", path, None)
+    }
+
+    /// A GET that sends the `ETag` of the copy kept from last time: when nothing changed GitHub answers 304, which
+    /// does not count against the rate limit, and the kept copy is used.
+    fn page(&self, url: &str) -> Result<Page> {
+        let shared = self.shared();
+        let kept = shared
+            .kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(url)
+            .cloned();
+        let resp = self.call("GET", url, None, kept.as_ref().map(|k| k.etag.as_str()))?;
+        let poll = resp
+            .header("X-Poll-Interval")
+            .and_then(|v| v.trim().parse::<f64>().ok());
+        if resp.status() == 304 {
+            if let Some(k) = kept {
+                let v = serde_json::from_str(&k.body).context("GitHub returned invalid JSON")?;
+                return Ok(Page {
+                    v,
+                    link: k.link,
+                    changed: false,
+                    poll,
+                });
+            }
+        }
+        let etag = resp.header("ETag").map(str::to_string);
+        let link = resp.header("Link").and_then(next_link);
+        let body = resp.into_string()?;
+        let v = if body.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&body).context("GitHub returned invalid JSON")?
+        };
+        if let Some(etag) = etag.filter(|_| body.len() <= LARGEST_CACHED) {
+            let mut all = shared.kept.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() >= CACHED_RESPONSES && !all.contains_key(url) {
+                all.clear(); // simple and rare: the next round of requests fills it again
+            }
+            all.insert(
+                url.to_string(),
+                Kept {
+                    etag,
+                    body,
+                    link: link.clone(),
+                },
+            );
+        }
+        Ok(Page {
+            v,
+            link,
+            changed: true,
+            poll,
+        })
     }
 
     /// Every page of a list endpoint, following `Link: <…>; rel="next"`. `key` picks the list out of an object
@@ -123,16 +333,75 @@ impl Gh {
             if pages > 50 {
                 break; // 5000 items: far beyond anything a review needs; never loop forever on a bad Link
             }
-            let resp = self.call("GET", &url, None)?;
-            next = resp.header("Link").and_then(next_link);
-            let v: Value = resp.into_json().context("GitHub returned invalid JSON")?;
+            let p = self.page(&url)?;
+            next = p.link;
             let list = match key {
-                Some(k) => v[k].clone(),
-                None => v,
+                Some(k) => p.v[k].clone(),
+                None => p.v,
             };
             out.extend(list.as_array().cloned().unwrap_or_default());
         }
         Ok(out)
+    }
+
+    /// Whether someone asked for my review since `since`, going by the notification inbox: looked at no more often
+    /// than GitHub asks (`X-Poll-Interval`), and an unchanged inbox costs no rate limit. `None`: the token cannot
+    /// read notifications.
+    fn asked_since(&self, since: f64, r: &mut Requested) -> Result<Option<bool>> {
+        let at = now();
+        if at < r.next_look {
+            return Ok(Some(false));
+        }
+        let p = match self.page(&self.url("notifications?all=true&per_page=50")) {
+            Ok(p) => p,
+            Err(e) => {
+                let m = e.to_string();
+                if m.starts_with(RATE_LIMITED) || crate::forge::is_network(&m) {
+                    return Err(e);
+                }
+                crate::warn!(
+                    "{}: cannot read GitHub notifications, searching every poll instead: {m}",
+                    self.session.account
+                );
+                return Ok(None);
+            }
+        };
+        r.next_look = at + p.poll.unwrap_or(60.0).clamp(10.0, 600.0);
+        if !p.changed {
+            return Ok(Some(false));
+        }
+        // a minute of slack: the inbox and the search are not updated at the same instant
+        Ok(Some(p.v.as_array().into_iter().flatten().any(|n| {
+            n["reason"] == "review_requested"
+                && epoch(n["updated_at"].as_str().unwrap_or_default()) >= since - 60.0
+        })))
+    }
+
+    /// The open PRs whose review is requested from me (`teams`: or from a team I am in), every page.
+    fn search_requested(&self, teams: bool) -> Result<Vec<(String, u64)>> {
+        // `user-review-requested` = you personally; `review-requested` also matches teams you belong to.
+        let who = if teams {
+            "review-requested"
+        } else {
+            "user-review-requested"
+        };
+        let q = format!("is:pr is:open {who}:@me archived:false");
+        // all pages: someone asked to review 60 PRs must not see the last ten ignored
+        let items = self.get_all(
+            &format!("search/issues?q={}&per_page=100", enc(&q)),
+            Some("items"),
+        )?;
+        Ok(items
+            .iter()
+            .filter_map(|it| {
+                let url = it["repository_url"].as_str()?;
+                let parts: Vec<&str> = url.rsplitn(3, '/').collect();
+                Some((
+                    format!("{}/{}", parts.get(1)?, parts.first()?),
+                    it["number"].as_u64()?,
+                ))
+            })
+            .collect())
     }
 
     fn graphql(&self, query: &str, vars: Value) -> Result<Value> {
@@ -140,6 +409,7 @@ impl Gh {
             "POST",
             &self.hosts().graphql,
             Some(&json!({"query": query, "variables": vars})),
+            None,
         )?;
         let v: Value = resp.into_json().context("GitHub returned invalid JSON")?;
         if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
@@ -229,30 +499,29 @@ impl Forge for Gh {
         })
     }
 
+    /// The full search runs every `FULL_SEARCH_SECS`, or sooner when a review request shows up in the
+    /// notification inbox; in between the last list stands.
     fn requested_prs(&self, teams: bool) -> Result<Vec<(String, u64)>> {
-        // `user-review-requested` = you personally; `review-requested` also matches teams you belong to.
-        let who = if teams {
-            "review-requested"
-        } else {
-            "user-review-requested"
-        };
-        let q = format!("is:pr is:open {who}:@me archived:false");
-        // all pages: someone asked to review 60 PRs must not see the last ten ignored
-        let items = self.get_all(
-            &format!("search/issues?q={}&per_page=100", enc(&q)),
-            Some("items"),
-        )?;
-        Ok(items
-            .iter()
-            .filter_map(|it| {
-                let url = it["repository_url"].as_str()?;
-                let parts: Vec<&str> = url.rsplitn(3, '/').collect();
-                Some((
-                    format!("{}/{}", parts.get(1)?, parts.first()?),
-                    it["number"].as_u64()?,
-                ))
-            })
-            .collect())
+        let shared = self.shared();
+        let mut r = shared.requested.lock().unwrap_or_else(|e| e.into_inner());
+        let at = now();
+        let due = r.no_inbox
+            || r.teams != teams
+            || r.searched_at == 0.0
+            || at - r.searched_at >= FULL_SEARCH_SECS;
+        if !due {
+            let since = r.searched_at;
+            match self.asked_since(since, &mut r)? {
+                Some(false) => return Ok(r.list.clone()),
+                Some(true) => {}
+                None => r.no_inbox = true,
+            }
+        }
+        let list = self.search_requested(teams)?;
+        r.list = list.clone();
+        r.teams = teams;
+        r.searched_at = at;
+        Ok(list)
     }
 
     fn ci_state(&self, pr: &Pr) -> Result<String> {
@@ -463,6 +732,56 @@ impl Forge for Gh {
     }
 }
 
+// ------------------------------------------------------------ registry
+
+/// GitHub, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "github",
+    name: "GitHub",
+    default_host: "github.com",
+    make: |acc, _cfg| std::sync::Arc::new(Gh::new(acc)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "github",
+        "forge",
+        "GitHub",
+        l.t(
+            "一键登录，以你的身份审查。也可以填个人访问令牌。",
+            "Sign in with one click; Nod reviews as you. A personal access token works too.",
+        ),
+        "github",
+        vec![
+            f("url", l.t("Enterprise 地址", "Enterprise address"), "text")
+                .ph(&l.t("github.com 留空", "empty for github.com"))
+                .opt(),
+            f(
+                "settings.client_id",
+                l.t("Enterprise Client ID", "Enterprise client ID"),
+                "text",
+            )
+            .ph("Ov23li…")
+            .opt(),
+            f(
+                "token",
+                l.t("个人访问令牌", "Personal access token"),
+                "password",
+            )
+            .ph("ghp_…")
+            .help(l.t(
+                "填了就不用登录。需要 repo 权限。",
+                "Replaces the sign-in. Needs the repo scope.",
+            ))
+            .opt(),
+        ],
+        vec![],
+        "https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/authorizing-oauth-apps",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::github_auth::{save, Tokens};
@@ -561,6 +880,173 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_response_is_asked_for_with_its_etag() {
+        let pr = json!({"title": "Fix", "user": {"login": "alice"}, "html_url": "h", "head": {"sha": "f00d"}, "base": {"ref": "main"}, "state": "open"}).to_string();
+        let f = fake::serve_with(vec![
+            ("GET /repos/o/r/pulls/3", 200, pr, vec![("ETag", "W/\"a\"")]),
+            (
+                "GET /repos/o/r/pulls/3",
+                304,
+                String::new(),
+                vec![("ETag", "W/\"a\"")],
+            ),
+        ]);
+        let g = gh(&f, "etag");
+        assert_eq!(g.fetch_pr("o/r", 3).unwrap().head, "f00d");
+        // the 304 is answered from the kept copy
+        assert_eq!(g.fetch_pr("o/r", 3).unwrap().head, "f00d");
+        let seen = f.seen.lock().unwrap();
+        let tags: Vec<&str> = seen.iter().map(|r| r.etag.as_str()).collect();
+        assert_eq!(tags, vec!["", "W/\"a\""]);
+    }
+
+    #[test]
+    fn review_requests_are_searched_for_when_the_inbox_says_so() {
+        let q = enc("is:pr is:open user-review-requested:@me archived:false");
+        let search = format!("GET /search/issues?q={q}&per_page=100");
+        let item = |n: u64| {
+            json!({"items": [{"repository_url": "https://api.github.com/repos/o/r", "number": n}]})
+                .to_string()
+        };
+        let recent = chrono::Utc::now().to_rfc3339();
+        let f = fake::serve_with(vec![
+            (search.as_str(), 200, item(3), vec![]),
+            (search.as_str(), 200, item(4), vec![]),
+            // an old review request and other news: no new search
+            (
+                "GET /notifications",
+                200,
+                json!([{"reason": "review_requested", "updated_at": "2020-01-01T00:00:00Z"}, {"reason": "comment", "updated_at": recent}]).to_string(),
+                vec![("ETag", "\"n1\""), ("X-Poll-Interval", "60")],
+            ),
+            // a new review request
+            (
+                "GET /notifications",
+                200,
+                json!([{"reason": "review_requested", "updated_at": recent}]).to_string(),
+                vec![("ETag", "\"n2\"")],
+            ),
+        ]);
+        let g = gh(&f, "inbox");
+        let count = |p: &str| {
+            f.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path.starts_with(p))
+                .count()
+        };
+        assert_eq!(g.requested_prs(false).unwrap(), vec![("o/r".into(), 3)]);
+        assert_eq!(g.requested_prs(false).unwrap(), vec![("o/r".into(), 3)]);
+        assert_eq!((count("/search"), count("/notifications")), (1, 1));
+        // within GitHub's poll interval the inbox is not even looked at
+        assert_eq!(g.requested_prs(false).unwrap(), vec![("o/r".into(), 3)]);
+        assert_eq!(count("/notifications"), 1);
+        g.shared().requested.lock().unwrap().next_look = 0.0;
+        assert_eq!(g.requested_prs(false).unwrap(), vec![("o/r".into(), 4)]);
+        assert_eq!((count("/search"), count("/notifications")), (2, 2));
+        // the inbox is asked with the ETag of last time
+        let tags: Vec<String> = f
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.starts_with("/notifications"))
+            .map(|r| r.etag.clone())
+            .collect();
+        assert_eq!(tags, vec!["".to_string(), "\"n1\"".to_string()]);
+    }
+
+    #[test]
+    fn a_token_without_the_inbox_searches_every_time() {
+        let q = enc("is:pr is:open user-review-requested:@me archived:false");
+        let search = format!("GET /search/issues?q={q}&per_page=100");
+        let f = fake::serve_with(vec![
+            (
+                search.as_str(),
+                200,
+                json!({"items": []}).to_string(),
+                vec![],
+            ),
+            (
+                "GET /notifications",
+                403,
+                json!({"message": "Resource not accessible by personal access token"}).to_string(),
+                vec![],
+            ),
+        ]);
+        let g = gh(&f, "no-inbox");
+        for _ in 0..3 {
+            g.requested_prs(false).unwrap();
+        }
+        let seen = f.seen.lock().unwrap();
+        let n = |p: &str| seen.iter().filter(|r| r.path.starts_with(p)).count();
+        assert_eq!((n("/search"), n("/notifications")), (3, 1));
+    }
+
+    #[test]
+    fn a_rate_limit_pauses_every_request() {
+        let f = fake::serve_with(vec![(
+            "GET /repos/o/r/pulls/3",
+            403,
+            json!({"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}).to_string(),
+            vec![("Retry-After", "120")],
+        )]);
+        let g = gh(&f, "limited");
+        let e = g.fetch_pr("o/r", 3).unwrap_err().to_string();
+        assert!(
+            e.starts_with(RATE_LIMITED) && e.contains("secondary rate limit"),
+            "{e}"
+        );
+        assert!(crate::forge::is_rate_limited(&e));
+        // asked again during the pause: GitHub is not
+        let e = g.ci_state(&pr()).unwrap_err().to_string();
+        assert!(e.starts_with(RATE_LIMITED), "{e}");
+        assert_eq!(f.seen.lock().unwrap().len(), 1);
+        let (until, in_a_row) = *g.shared().paused.lock().unwrap();
+        assert!((until - now() - 120.0).abs() < 5.0);
+        assert_eq!(in_a_row, 1);
+    }
+
+    /// Against real GitHub with a token of yours (read-only):
+    /// `NOD_LIVE_GH_TOKEN=$(gh auth token) cargo test live_inbox -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_inbox() {
+        let token = std::env::var("NOD_LIVE_GH_TOKEN").expect("NOD_LIVE_GH_TOKEN");
+        let g = Gh {
+            session: std::sync::Arc::new(Session::new(
+                "live",
+                Hosts::new("https://github.com"),
+                "cid",
+            )),
+            pat: Some(token),
+        };
+        let first = g.requested_prs(false).unwrap();
+        let second = g.requested_prs(false).unwrap();
+        assert_eq!(first, second);
+        g.shared().requested.lock().unwrap().next_look = 0.0;
+        let url = g.url("notifications?all=true&per_page=50");
+        let p = g.page(&url).unwrap();
+        println!(
+            "{} requested; inbox again: changed={} poll={:?}",
+            first.len(),
+            p.changed,
+            p.poll
+        );
+        assert!(!p.changed, "an unchanged inbox comes back as 304");
+    }
+
+    #[test]
+    fn how_long_to_pause() {
+        assert_eq!(pause_for(Some("30"), None, None, 5, 0.0), 30.0);
+        assert_eq!(pause_for(None, Some("0"), Some("1300"), 0, 1000.0), 301.0);
+        assert_eq!(pause_for(None, Some("12"), Some("1300"), 0, 1000.0), 60.0);
+        assert_eq!(pause_for(None, None, None, 1, 0.0), 120.0);
+        assert_eq!(pause_for(None, None, None, 30, 0.0), 900.0);
+    }
+
+    #[test]
     fn pr_and_ci() {
         let f = fake::serve(vec![
             (
@@ -614,7 +1100,7 @@ mod tests {
         let f2 = fake::serve(vec![("POST /graphql", 200, json!({"data": {"repository": null}, "errors": [{"message": "Could not resolve to a Repository"}]}).to_string())]);
         let e = gh(&f2, "t3b").pr_status("o/r", 3).unwrap_err().to_string();
         assert!(
-            e.contains("not found") && !crate::supervisor::is_network(&e),
+            e.contains("not found") && !crate::forge::is_network(&e),
             "{e}"
         );
     }

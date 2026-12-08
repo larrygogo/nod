@@ -12,254 +12,47 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::forge::{split_key as parse_key, Forge, Pr, PrStatus};
 use crate::i18n::{t, tf, NON_QUALITY_REASONS};
 use crate::notify::Notifier;
+use crate::record::{Entry, Note, Round, StateData};
 use crate::review::{self, Verdict};
 use crate::reviewer::Reviewer;
 use crate::util::{self, now, truncate};
 use crate::{error, info, paths, warn};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Note {
-    pub kind: String,
-    pub text: String,
-}
-
-/// One review of one commit, as the window lists them: what was found and what went up to the code host.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Round {
-    pub sha: String,
-    /// When the verdict came (or the approval, for one given without a review).
-    pub at: f64,
-    pub engine: String,
-    pub summary: String,
-    pub findings: Vec<review::Finding>,
-    /// The comments posted ahead of an approval that waited for CI.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment_url: Option<String>,
-    /// What was posted as the outcome (APPROVE / COMMENT), and where; none = nothing went up for this round.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// The approval was "Approve now" (you), not Nod's rules.
-    pub direct: bool,
-    /// The approval was withdrawn later.
-    pub withdrawn: bool,
-}
-
-/// Rounds kept per PR (the oldest go first).
-const ROUNDS_KEPT: usize = 20;
-
-/// One PR's record. Unknown fields are kept so older/newer versions can share a state file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Entry {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub status: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub sha: String,
-    pub title: String,
-    pub url: String,
-    pub author: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verdict: Option<Verdict>,
-    /// The commit `verdict` was produced for. A verdict is only ever posted for exactly this commit.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub verdict_sha: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reasons: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<Note>,
-    pub attempts: u32,
-    pub post_attempts: u32,
-    /// Times the engine said it is out of quota (or rate limited) for this commit. These do not use up attempts.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub waits: u32,
-    /// The commit whose review comments are already on the code host, posted while the approval waits for CI.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub comment_sha: String,
-    /// While waiting for CI: when Nod stops waiting (unix seconds).
-    #[serde(skip_serializing_if = "is_zero_f")]
-    pub ci_deadline: f64,
-    /// A retry waits until this time (unix seconds); 0 = may run now.
-    #[serde(skip_serializing_if = "is_zero_f")]
-    pub retry_at: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub queued_at: f64,
-    pub started_at: f64,
-    pub reviewed_at: f64,
-    pub posted_at: f64,
-    pub direct_at: f64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub approve_ids: Vec<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub direct_approve_id: Option<u64>,
-    pub aborted: bool,
-    pub aborted_review: bool,
-    pub direct_busy: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub action_msg: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub draft_sha: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_pr_status: Option<PrStatus>,
-    // notification bookkeeping
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub message_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub chat_id: String,
-    pub card_sent_at: f64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub card_sig: String,
-    pub card_final: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub webhook_sig: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dry_run_file: Option<String>,
-    /// Every review of this PR, oldest first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rounds: Vec<Round>,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-fn is_zero_f(n: &f64) -> bool {
-    *n == 0.0
-}
-
-impl Entry {
-    /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the
-    /// code host, so the PR can be merged on it. The window, the tray and the notification all call this "Approved".
-    pub fn earlier_approval_counts(&self) -> bool {
-        self.event.as_deref() != Some("APPROVE")
-            && self.status != "direct_approved"
-            && (!self.approve_ids.is_empty() || self.direct_approve_id.is_some())
-            // what the code host says now: your own approval where it tells (GitHub; someone else's approval does not
-            // make yours count), else the PR's decision, else (Gitea) Nod's own record
-            && self.last_pr_status.as_ref().is_none_or(|s| match s.mine_approved {
-                Some(m) => m,
-                None => s.decision.is_empty() || s.decision == "APPROVED",
-            })
-    }
-
-    /// The latest round for `sha`, if there is one.
-    pub fn round_mut(&mut self, sha: &str) -> Option<&mut Round> {
-        self.rounds.iter_mut().rev().find(|r| r.sha == sha)
-    }
-
-    /// Start a round (a new verdict, or an approval without one).
-    pub fn push_round(&mut self, r: Round) {
-        self.rounds.push(r);
-        if self.rounds.len() > ROUNDS_KEPT {
-            let extra = self.rounds.len() - ROUNDS_KEPT;
-            self.rounds.drain(..extra);
-        }
-    }
-
-    /// The outcome posted for `sha`: into its round, or a round of its own when there was no verdict.
-    pub fn record_outcome(&mut self, sha: &str, event: &str, url: &str, direct: bool) {
-        if self.round_mut(sha).is_none() {
-            self.push_round(Round {
-                sha: sha.into(),
-                at: now(),
-                ..Default::default()
-            });
-        }
-        let r = self.round_mut(sha).expect("just made");
-        r.event = Some(event.into());
-        r.url = Some(url.into());
-        r.direct = direct;
-    }
-
-    /// A retry that is still waiting (out of quota, or a pause after an error).
-    pub fn waiting(&self) -> bool {
-        self.status == "retry" && self.retry_at > now()
-    }
-
-    /// Start over on the same commit: the user asked for another review of a failed or waiting one.
-    pub fn reset_for_retry(&mut self) {
-        self.attempts = 0;
-        self.post_attempts = 0;
-        self.waits = 0;
-        self.retry_at = 0.0;
-        self.error = None;
-        self.note = None;
-        self.status = "retry".into();
-    }
-
-    /// "Review again" in the window: forget this commit's verdict and outcome and review it from scratch, whatever
-    /// happened before. Approvals already given stay on record (they can still be withdrawn).
-    pub fn reset_for_rereview(&mut self) {
-        self.reset_for_retry();
-        self.verdict = None;
-        self.verdict_sha.clear();
-        self.event = None;
-        self.reasons.clear();
-        self.comment_sha.clear();
-        self.ci_deadline = 0.0;
-        self.aborted = false;
-        self.aborted_review = false;
-        self.action_msg.clear();
-        self.card_final = false;
-    }
-
-    /// The PR was merged or closed. Reasons computed for a review that was never posted (e.g. while waiting for
-    /// CI) no longer explain anything, and would read as if Nod blocked an approval; replace or drop them.
-    pub fn mark_closed(&mut self) {
-        if self.event.is_none() {
-            self.reasons = if self.status == "awaiting_ci" {
-                vec!["closed_while_waiting".into()]
-            } else if self.verdict.is_some() && self.verdict_sha == self.sha {
-                // reviewed, but merged or closed before the verdict could go up
-                vec!["closed_before_posting".into()]
-            } else {
-                vec![]
-            };
-        }
-        self.status = "closed".into();
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct StateData {
-    #[serde(default)]
-    pub prs: HashMap<String, Entry>,
-}
-
-/// state.json behind a mutex. Long operations (GitHub, Claude) never hold the lock.
+/// An account's PRs, kept in memory and written to the database. Long operations (GitHub, Claude) never hold the
+/// lock.
 pub struct Store {
-    pub path: PathBuf,
+    account: String,
+    conn: Mutex<rusqlite::Connection>,
+    /// Each PR as last written, so a save writes only what changed.
+    saved: Mutex<HashMap<String, String>>,
     data: Mutex<StateData>,
     pr_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Store {
-    pub fn open(path: Option<PathBuf>) -> Result<Store> {
-        let path = path.unwrap_or_else(|| paths::data_dir().join("state.json"));
-        let data = if path.exists() {
-            parse_state(&fs::read_to_string(&path)?)?
-        } else {
-            StateData::default()
-        };
+    /// The PRs of `account` in the database at `db` (the app's when `None`).
+    pub fn open(db: Option<PathBuf>, account: &str) -> Result<Store> {
+        let conn = crate::db::connect(&db.unwrap_or_else(crate::db::path))?;
+        let raw = crate::db::load_raw(&conn, account)?;
+        let mut prs = HashMap::new();
+        let mut saved = HashMap::new();
+        for (k, text) in raw {
+            if let Ok(e) = crate::record::parse_entry(&text) {
+                prs.insert(k.clone(), e);
+                saved.insert(k, text);
+            }
+        }
         Ok(Store {
-            path,
-            data: Mutex::new(data),
+            account: account.to_string(),
+            conn: Mutex::new(conn),
+            saved: Mutex::new(saved),
+            data: Mutex::new(StateData { prs }),
             pr_locks: Mutex::new(HashMap::new()),
         })
     }
@@ -292,31 +85,51 @@ impl Store {
             .clone()
     }
 
+    /// A value kept next to the records (same database).
+    pub fn value(&self, key: &str) -> Option<String> {
+        crate::db::get(&self.conn.lock().unwrap_or_else(|e| e.into_inner()), key)
+    }
+
+    pub fn set_value(&self, key: &str, value: &str) {
+        if let Err(e) = crate::db::set(
+            &self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            value,
+        ) {
+            warn!("saving {key} failed: {e:#}");
+        }
+    }
+
     pub fn save(&self) {
         // Hold the lock while writing so a slower save can never overwrite a newer snapshot.
         let guard = self.lock();
-        let text = serde_json::to_string_pretty(&*guard).unwrap_or_default();
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let now: HashMap<&str, String> = guard
+            .prs
+            .iter()
+            .map(|(k, e)| (k.as_str(), serde_json::to_string(e).unwrap_or_default()))
+            .collect();
+        let changed: Vec<(&str, &str)> = now
+            .iter()
+            .filter(|(k, t)| saved.get(**k) != Some(*t))
+            .map(|(k, t)| (*k, t.as_str()))
+            .collect();
+        let removed: Vec<&str> = saved
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !now.contains_key(k))
+            .collect();
+        if changed.is_empty() && removed.is_empty() {
+            return;
         }
-        let tmp = self.path.with_extension("tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &self.path);
-        }
-    }
-}
-
-/// Parse state.json, ignoring null fields (written by other versions) instead of failing on them.
-pub fn parse_state(text: &str) -> Result<StateData> {
-    let mut v: Value = serde_json::from_str(text)?;
-    if let Some(prs) = v.get_mut("prs").and_then(Value::as_object_mut) {
-        for e in prs.values_mut() {
-            if let Some(o) = e.as_object_mut() {
-                o.retain(|_, x| !x.is_null());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::db::write_prs(&mut conn, &self.account, &changed, &removed) {
+            Ok(()) => {
+                *saved = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
             }
+            Err(e) => warn!("saving the records failed: {e:#}"),
         }
     }
-    Ok(serde_json::from_value(v)?)
 }
 
 fn short(s: &str) -> &str {
@@ -347,20 +160,6 @@ pub fn quota_backoff(n: u32) -> f64 {
 
 /// An engine that is signed out is tried again at least this often, so fixing the sign-in is noticed soon.
 pub const SIGNIN_RETRY_MAX_S: f64 = 1800.0;
-
-/// How to get an engine that cannot run working again, in a few words.
-fn signin_fix(lang: &str, engine: &str) -> String {
-    let zh = lang != "en";
-    match engine {
-        "" | "claude" if zh => "在终端运行 claude，输入 /login 重新登录（想长期不过期可改用 claude setup-token）",
-        "" | "claude" => "run claude in a terminal and type /login (claude setup-token gives a sign-in that lasts a year)",
-        "codex" if zh => "在终端运行 codex login 重新登录",
-        "codex" => "run codex login in a terminal",
-        _ if zh => "到「插件」页检查审查引擎",
-        _ => "check the review engine on the Plugins page",
-    }
-    .to_string()
-}
 
 const RECALL: [&str; 6] = [
     "posted",
@@ -417,7 +216,8 @@ impl Engine {
             e.last_pr_status = st.clone();
         }
         let shown = st.or_else(|| e.last_pr_status.clone());
-        let ok = match self.notifier.update(key, &mut e, shown.as_ref()) {
+        let mut channels = e.channels.clone();
+        let ok = match self.notifier.update(key, &e, shown.as_ref(), &mut channels) {
             Ok(ok) => ok,
             Err(err) => {
                 warn!("{key}: notification failed: {err}");
@@ -427,16 +227,7 @@ impl Engine {
         // Write back only the fields the notifier and refresh own, so concurrent status changes are not lost.
         self.store.with(key, |cur| {
             cur.last_pr_status = e.last_pr_status.clone();
-            cur.message_id = e.message_id.clone();
-            cur.chat_id = e.chat_id.clone();
-            cur.card_sent_at = e.card_sent_at;
-            cur.card_sig = e.card_sig.clone();
-            cur.webhook_sig = e.webhook_sig.clone();
-            // channels without a dedicated field (desktop, robots, external plugins) keep their "already sent"
-            // marks in `extra` under `*_sig`
-            for (k, v) in e.extra.iter().filter(|(k, _)| k.ends_with("_sig")) {
-                cur.extra.insert(k.clone(), v.clone());
-            }
+            cur.channels = channels;
         });
         self.store.save();
         ok
@@ -473,11 +264,20 @@ impl Engine {
         ));
     }
 
+    /// GitHub has been rate limiting this account for `min` minutes in a row.
+    pub fn alert_rate_limited(&self, min: u64, last: &str) {
+        self.send_alert(&tf(
+            self.lang(),
+            "note.rate_limited",
+            &[("min", &min.to_string()), ("err", &truncate(last, 300))],
+        ));
+    }
+
     /// At most one alert every six hours, whatever it says.
     fn send_alert(&self, text: &str) {
-        let p = paths::data_dir().join("alert.json");
-        let last = fs::read_to_string(&p)
-            .ok()
+        let last = self
+            .store
+            .value("alert")
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v["at"].as_f64())
             .unwrap_or(0.0);
@@ -488,7 +288,8 @@ impl Engine {
             info!("[dry-run] alert: {}", truncate(text, 200));
             return;
         }
-        let _ = fs::write(&p, serde_json::json!({"at": now()}).to_string());
+        self.store
+            .set_value("alert", &serde_json::json!({"at": now()}).to_string());
         if let Err(e) = self.notifier.alert(text) {
             warn!("alert failed: {e}");
         }
@@ -579,13 +380,9 @@ impl Engine {
             }
             let same = e.sha == pr.head;
             if same && e.status == "reviewing" {
-                // A previous process died mid-review; retry once it has clearly timed out (twice the limit when a
-                // backup engine may run after the first one timed out)
-                let runs = if self.cfg.review.fallback.is_empty() {
-                    1.0
-                } else {
-                    2.0
-                };
+                // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
+                // switched on: each may run after the one before timed out)
+                let runs = self.cfg.enabled_engines().len().max(1) as f64;
                 if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
                     continue;
                 }
@@ -628,6 +425,8 @@ impl Engine {
         );
         let aborted = || self.store.get(&key).is_some_and(|e| e.aborted);
         let mut wt = None;
+        // Engine runs that gave no verdict (the first engine, when the fallback took over): each leaves a round.
+        let mut failed: Vec<crate::reviewer::Failed> = Vec::new();
         let result: Result<Verdict> = (|| {
             let (w, ctx) = self.reviewer.checkout(pr)?;
             wt = Some(w.clone());
@@ -635,7 +434,31 @@ impl Engine {
                 anyhow::bail!("aborted");
             }
             let disc = self.forge.discussion(pr).unwrap_or_default();
-            let mut v = self.reviewer.ask(&self.cfg, pr, &w, &ctx, &disc)?;
+            // an engine picked by hand for this commit goes first
+            let cfg = match self
+                .store
+                .get(&key)
+                .and_then(|e| e.pick)
+                .filter(|p| p.sha == pr.head)
+            {
+                Some(p) => {
+                    info!("{key}: {} picked for this review", p.engine);
+                    crate::reviewer::registry::with_pick(&self.cfg, &p.engine, &p.model)
+                }
+                None => self.cfg.clone(),
+            };
+            // the window shows which engine and model are at it
+            let started = |name: &str| {
+                let model = crate::reviewer::configured_model(&cfg, name);
+                self.store
+                    .with(&key, |e| e.running = Some((name.to_string(), model)));
+                self.store.save();
+            };
+            let asked = self
+                .reviewer
+                .ask(&cfg, pr, &w, &ctx, &disc, &mut failed, &started);
+            self.store.with(&key, |e| e.running = None);
+            let mut v = asked?;
             // What the engine called this PR's own but sits outside the diff is pre-existing: corrected before it is
             // stored, so the approval rules, the review, the app and the notifications all see the same thing.
             if let Ok(d) = self.forge.diff_lines(pr) {
@@ -661,10 +484,14 @@ impl Engine {
                     if e.sha != pr.head {
                         return false; // a newer commit was queued while we reviewed this one
                     }
+                    for f in &failed {
+                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                    }
                     e.push_round(Round {
                         sha: pr.head.clone(),
                         at: now(),
                         engine: v.meta.engine.clone(),
+                        model: v.meta.model.clone(),
                         summary: v.summary.clone(),
                         findings: v.findings.clone(),
                         ..Default::default()
@@ -711,7 +538,19 @@ impl Engine {
                 error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
                 let trouble = crate::reviewer::classify(&text, now());
+                // Every failed review leaves a round: per engine that ran, or, when none got to run (the checkout
+                // failed), one for the engine that would have.
+                let primary = self.reviewer.primary(&self.cfg, pr);
+                // the engines that ran and failed, for the "waiting for …" note
+                let ran: Vec<String> = failed.iter().map(|f| f.engine.clone()).collect();
                 let (failed, first_wait, note) = self.store.with(&key, |e| {
+                    if failed.is_empty() {
+                        let model = crate::reviewer::configured_model(&self.cfg, &primary);
+                        e.record_failure(&pr.head, &primary, &model, &text);
+                    }
+                    for f in &failed {
+                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                    }
                     e.error = Some(truncate(&text, 800));
                     if let crate::reviewer::Trouble::Quota { until } = trouble {
                         // The engine will work again by itself: wait for it, without using up an attempt.
@@ -740,14 +579,31 @@ impl Engine {
                 });
                 self.store.save();
                 if first_wait {
-                    let id = self.cfg.engine_for(&pr.repo, &self.me);
-                    let engine = review::engine_name(&id);
+                    let ids = if ran.is_empty() {
+                        vec![primary.clone()]
+                    } else {
+                        ran.clone()
+                    };
+                    let id = ids[0].clone();
+                    let sep = if self.lang() == "en" { ", " } else { "、" };
+                    let mut names: Vec<String> = ids
+                        .iter()
+                        .map(|i| crate::reviewer::registry::display_name(i))
+                        .collect();
+                    names.dedup();
+                    let engine = names.join(sep);
                     let until = self.store.get(&key).map(|e| e.retry_at).unwrap_or_default();
                     let msg = if trouble == crate::reviewer::Trouble::Unavailable {
                         tf(
                             self.lang(),
                             "note.signin_wait",
-                            &[("engine", &engine), ("fix", &signin_fix(self.lang(), &id))],
+                            &[
+                                ("engine", &engine),
+                                (
+                                    "fix",
+                                    &crate::reviewer::registry::signin_fix(self.lang(), &id),
+                                ),
+                            ],
                         )
                     } else {
                         tf(
@@ -884,7 +740,11 @@ impl Engine {
         self.store.with(key, |e| e.reasons = reasons.clone());
         let only_ci = reasons == ["ci_pending"] || reasons == ["ci_none_wait"];
         let commented = e.comment_sha == pr.head;
-        let footer = review::footer_text(self.lang(), &self.cfg.review, &verdict.meta.engine);
+        let footer = review::footer_text(
+            self.lang(),
+            &self.cfg.review,
+            &crate::reviewer::registry::display_name(&verdict.meta.engine),
+        );
         if (ci == "pending" || ci == "none_wait")
             && only_ci
             && waited < self.cfg.review.ci_wait_max_min
@@ -1251,7 +1111,11 @@ impl Engine {
                     .filter(|_| e0.verdict_sha == sha && e0.comment_sha != sha)
                     .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
                     .map(|(v, d)| {
-                        let footer = review::footer_text(&lang, &self.cfg.review, &v.meta.engine);
+                        let footer = review::footer_text(
+                            &lang,
+                            &self.cfg.review,
+                            &crate::reviewer::registry::display_name(&v.meta.engine),
+                        );
                         let mut b = review::build_review(
                             &lang,
                             &pr,

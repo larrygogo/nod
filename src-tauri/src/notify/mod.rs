@@ -1,9 +1,11 @@
 //! Notification channels: `system` (desktop notifications), `feishu` (interactive cards), `webhook` (JSON events),
 //! `dingtalk` / `wecom` / `slack` (chat robots) and external plugins. Several can be on at once.
 
+pub mod external;
 pub mod feishu;
 pub mod feishu_auth;
 pub mod feishu_ws;
+pub mod registry;
 pub mod robot;
 pub mod system;
 pub mod webhook;
@@ -14,8 +16,8 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
+use crate::record::{Channels, Entry};
 
 /// Who clicked, and on which message (from the Feishu callback).
 #[derive(Debug, Clone, Default)]
@@ -31,8 +33,15 @@ pub struct ClickIds {
 pub type OnAction<'a> = &'a (dyn Fn(Value, ClickIds) -> Result<Option<Value>> + Sync);
 
 pub trait Notifier: Send + Sync {
-    /// Show the entry's current state. Implementations deduplicate unchanged content themselves.
-    fn update(&self, _key: &str, _e: &mut Entry, _st: Option<&PrStatus>) -> Result<bool> {
+    /// Show the entry's current state. Each channel keeps what it needs to remember about the PR (the message it
+    /// sent, what it last showed, to skip unchanged content) in its own slot of `channels`, and nowhere else.
+    fn update(
+        &self,
+        _key: &str,
+        _e: &Entry,
+        _st: Option<&PrStatus>,
+        _channels: &mut Channels,
+    ) -> Result<bool> {
         Ok(true)
     }
     fn alert(&self, _text: &str) -> Result<()> {
@@ -41,12 +50,20 @@ pub trait Notifier: Send + Sync {
     fn test(&self) -> Result<String> {
         Ok("no notification channel configured".into())
     }
+    /// When a message that is kept up to date was first sent for this PR (unix seconds; 0 = none).
+    fn sent_at(&self, _channels: &Channels) -> f64 {
+        0.0
+    }
     fn supports_actions(&self) -> bool {
         false
     }
     /// Blocking: deliver button clicks until the connection ends.
     fn listen(&self, _on_action: OnAction) -> Result<()> {
         bail!("this channel has no buttons")
+    }
+    /// Whether `message_id` (from a click) is the message this channel sent for the PR.
+    fn sent_message(&self, _channels: &Channels, _message_id: &str) -> bool {
+        false
     }
     /// Whether a click may approve on the user's behalf.
     fn may_act(&self, _ids: &ClickIds, _e: &Entry) -> bool {
@@ -62,17 +79,11 @@ impl Notifier for NoNotify {}
 
 /// One channel by name.
 pub fn make_one(cfg: &Config, me: &str, channel: &str) -> Result<Arc<dyn Notifier>> {
+    if let Some(b) = registry::builtin(channel) {
+        return Ok((b.make)(cfg, me));
+    }
     Ok(match channel {
-        "feishu" => Arc::new(feishu::FeishuNotifier::new(cfg, me)),
-        "webhook" => Arc::new(webhook::WebhookNotifier::new(cfg)),
-        "system" => Arc::new(system::SystemNotifier::new(cfg)),
-        "feishu_bot" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::FeishuBot)),
-        "dingtalk" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::DingTalk)),
-        "wecom" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::WeCom)),
-        "slack" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::Slack)),
-        c if c.starts_with("ext:") => {
-            Arc::new(crate::plugins::ExternalNotifier::new(cfg, &c[4..])?)
-        }
+        c if c.starts_with("ext:") => Arc::new(external::ExternalNotifier::new(cfg, &c[4..])?),
         "none" => Arc::new(NoNotify),
         c => bail!("unknown notification channel {c:?}"),
     })
@@ -104,12 +115,18 @@ impl Multi {
 }
 
 impl Notifier for Multi {
-    fn update(&self, key: &str, e: &mut Entry, st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         // every channel gets its turn even if an earlier one fails; each remembers what it already sent
         let mut first_err = None;
         let mut delivered = true;
         for n in &self.0 {
-            match n.update(key, e, st) {
+            match n.update(key, e, st, channels) {
                 Ok(d) => delivered &= d,
                 Err(err) => {
                     first_err.get_or_insert(err);
@@ -140,8 +157,18 @@ impl Notifier for Multi {
         }
         Ok(out.join("; "))
     }
+    fn sent_at(&self, channels: &Channels) -> f64 {
+        self.0
+            .iter()
+            .map(|n| n.sent_at(channels))
+            .fold(0.0, f64::max)
+    }
     fn supports_actions(&self) -> bool {
         self.with_actions().is_some()
+    }
+    fn sent_message(&self, channels: &Channels, message_id: &str) -> bool {
+        self.with_actions()
+            .is_some_and(|n| n.sent_message(channels, message_id))
     }
     fn listen(&self, on_action: OnAction) -> Result<()> {
         match self.with_actions() {

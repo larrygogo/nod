@@ -1,0 +1,273 @@
+//! What the window shows: the overview and one row per reviewed pull request.
+
+use crate::config;
+use crate::i18n::reason_text;
+use crate::migrate;
+use crate::record::Entry;
+use crate::supervisor::{self, Status};
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_autostart::ManagerExt;
+use ts_rs::TS;
+
+use crate::app::{lang, AppState};
+
+#[derive(Serialize, TS)]
+pub(crate) struct Row {
+    /// Code-host account id and its kind (github, gitee, …).
+    pub(crate) account: String,
+    pub(crate) platform: String,
+    /// Engine that produced the verdict.
+    pub(crate) engine: String,
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) author: String,
+    pub(crate) status: String,
+    /// The pull request itself, apart from Nod's review: open | draft | merged | closed ("" = not known yet).
+    pub(crate) pr_state: String,
+    pub(crate) event: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) findings: Vec<FindingView>,
+    pub(crate) reasons: Vec<String>,
+    pub(crate) review_url: Option<String>,
+    pub(crate) error: Option<String>,
+    /// While reviewing: the engine at it and its model ("" = the engine's own default).
+    pub(crate) running_engine: String,
+    pub(crate) running_model: String,
+    /// A retry waits for the engine's quota until this time (unix seconds); 0 = not waiting for quota.
+    pub(crate) wait_until: f64,
+    /// While waiting: the engine cannot run (signed out, not installed) rather than out of quota.
+    pub(crate) wait_signin: bool,
+    /// The commit this record is about (short), and in full (what "Approve" in the window approves).
+    pub(crate) sha: String,
+    pub(crate) head: String,
+    /// The outcome of the last "Approve now" (an error, or why it was refused), and whether one is running.
+    pub(crate) action_msg: String,
+    pub(crate) direct_busy: bool,
+    /// Approvals Nod gave on this PR (its own or "Approve now") that "Withdraw approval" can dismiss.
+    pub(crate) my_approvals: bool,
+    /// Every review of this PR, newest first.
+    pub(crate) rounds: Vec<RoundView>,
+    /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the
+    /// code host, so the PR can be merged on it.
+    pub(crate) earlier_approved: bool,
+    /// The comments for this commit are on GitHub (posted while the approval waited for CI).
+    pub(crate) commented: bool,
+    /// The approval on record is yours by hand ("Approve now"), after Nod itself did not approve: its reasons are why
+    /// Nod held back, not why the PR is unapproved.
+    pub(crate) direct: bool,
+    /// The AI verdict itself blocked approval (high/medium PR finding, not recommended, or unable), as opposed to
+    /// policy/allowlist/CI rules alone.
+    pub(crate) ai_blocked: bool,
+    /// On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
+    pub(crate) always: bool,
+    pub(crate) at: f64,
+}
+
+/// A finding as the window shows it.
+#[derive(Serialize, TS)]
+pub(crate) struct FindingView {
+    pub(crate) severity: String,
+    pub(crate) title: String,
+    pub(crate) path: String,
+    pub(crate) line: u64,
+    pub(crate) introduced_by_pr: bool,
+}
+
+impl From<&crate::review::Finding> for FindingView {
+    fn from(f: &crate::review::Finding) -> Self {
+        FindingView {
+            severity: f.severity.clone(),
+            title: f.title.clone(),
+            path: f.path.clone(),
+            line: f.line,
+            introduced_by_pr: f.introduced_by_pr,
+        }
+    }
+}
+
+/// One review of a PR (a round), as the window shows it.
+#[derive(Serialize, TS)]
+pub(crate) struct RoundView {
+    /// The commit, short.
+    pub(crate) sha: String,
+    pub(crate) at: f64,
+    pub(crate) engine: String,
+    pub(crate) summary: String,
+    pub(crate) event: Option<String>,
+    pub(crate) url: Option<String>,
+    pub(crate) comment_url: Option<String>,
+    pub(crate) direct: bool,
+    pub(crate) withdrawn: bool,
+    pub(crate) model: String,
+    pub(crate) error: Option<String>,
+    pub(crate) tries: u32,
+    pub(crate) findings: Vec<FindingView>,
+}
+
+/// The PR's own state from the last refresh; a review that stopped because the PR went away says "closed".
+pub(crate) fn pr_state(e: &Entry) -> String {
+    match e.last_pr_status.as_ref() {
+        Some(s) if s.state == "open" && s.draft => "draft".into(),
+        Some(s) if !s.state.is_empty() => s.state.clone(),
+        _ if e.status == "closed" => "closed".into(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
+    Row {
+        account: acc.0.clone(),
+        platform: acc.1.clone(),
+        engine: e
+            .verdict
+            .as_ref()
+            .map(|v| v.meta.engine.clone())
+            .filter(|x| !x.is_empty())
+            // a verdict from before engines were named
+            .unwrap_or_else(|| {
+                if e.verdict.is_some() {
+                    crate::reviewer::registry::BUILTIN[0].id.into()
+                } else {
+                    String::new()
+                }
+            }),
+        key: key.to_string(),
+        title: e.title.clone(),
+        url: e.url.clone(),
+        author: e.author.clone(),
+        status: e.status.clone(),
+        pr_state: pr_state(e),
+        event: e.event.clone(),
+        summary: e.verdict.as_ref().map(|v| v.summary.clone()),
+        findings: e
+            .verdict
+            .as_ref()
+            .map(|v| v.findings.iter().map(FindingView::from).collect())
+            .unwrap_or_default(),
+        reasons: e.reasons.iter().map(|r| reason_text(lang, r)).collect(),
+        review_url: e.review_url.clone(),
+        error: e.error.clone(),
+        wait_until: if e.waits > 0 && e.status == "retry" {
+            e.retry_at
+        } else {
+            0.0
+        },
+        running_engine: e.running.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+        running_model: e.running.as_ref().map(|r| r.1.clone()).unwrap_or_default(),
+        wait_signin: e.waits > 0
+            && e.status == "retry"
+            && e.error.as_deref().is_some_and(|m| {
+                crate::reviewer::classify(m, 0.0) == crate::reviewer::Trouble::Unavailable
+            }),
+        sha: e.sha.chars().take(7).collect(),
+        head: e.sha.clone(),
+        action_msg: e.action_msg.clone(),
+        direct_busy: e.direct_busy,
+        my_approvals: !e.approve_ids.is_empty() || e.direct_approve_id.is_some(),
+        rounds: e
+            .rounds
+            .iter()
+            .rev()
+            .map(|r| RoundView {
+                sha: r.sha.chars().take(7).collect(),
+                at: r.at,
+                engine: r.engine.clone(),
+                summary: r.summary.clone(),
+                event: r.event.clone(),
+                url: r.url.clone(),
+                comment_url: r.comment_url.clone(),
+                direct: r.direct,
+                withdrawn: r.withdrawn,
+                model: r.model.clone(),
+                error: r.error.clone(),
+                tries: r.tries,
+                findings: r.findings.iter().map(FindingView::from).collect(),
+            })
+            .collect(),
+        earlier_approved: e.earlier_approval_counts(),
+        commented: !e.sha.is_empty() && e.comment_sha == e.sha,
+        direct: e.status == "direct_approved"
+            || (e.event.as_deref() == Some("APPROVE")
+                && e.direct_approve_id.is_some_and(|id| {
+                    e.review_url
+                        .as_deref()
+                        .is_some_and(|u| u.ends_with(&id.to_string()))
+                })),
+        ai_blocked: e.verdict.as_ref().is_some_and(|v| {
+            !v.approve_recommended
+                || !v.unable_reason.is_empty()
+                || v.findings
+                    .iter()
+                    .any(|f| f.introduced_by_pr && (f.severity == "high" || f.severity == "medium"))
+        }),
+        always: false,
+        at: e.posted_at.max(e.queued_at).max(e.direct_at),
+    }
+}
+
+/// Whether a PR is on an "always approve" rule. `@me` is left unmatched: your own PRs cannot be approved by you.
+pub(crate) fn on_always(cfg: &config::Config, key: &str, author: &str) -> bool {
+    let repo = key.rsplit_once('#').map_or(key, |(r, _)| r);
+    cfg.approve
+        .always
+        .iter()
+        .any(|r| r.matches(repo, author, ""))
+}
+
+#[derive(Serialize, TS)]
+pub(crate) struct Overview {
+    pub(crate) version: &'static str,
+    pub(crate) configured: bool,
+    pub(crate) status: Status,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) legacy: Vec<String>,
+    pub(crate) old_install: bool,
+    pub(crate) autostart: bool,
+}
+
+#[tauri::command]
+pub(crate) fn overview(app: AppHandle, state: State<AppState>) -> Overview {
+    let lang = lang();
+    let cfg = config::load_saved(false).unwrap_or_default();
+    let mut rows: Vec<Row> = supervisor::load_all()
+        .iter()
+        .filter(|(_, _, e)| !e.title.is_empty())
+        .map(|(acc, k, e)| Row {
+            always: on_always(&cfg, k, &e.author),
+            ..row(&lang, acc, k, e)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.at.total_cmp(&a.at));
+    rows.truncate(100);
+    let configured = supervisor::configured();
+    Overview {
+        version: env!("CARGO_PKG_VERSION"),
+        configured,
+        status: state.sup.status(),
+        rows,
+        legacy: state.legacy.lock().unwrap().clone(),
+        old_install: !configured && migrate::old_install_found(),
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_translate_reasons() {
+        let e = Entry {
+            title: "t".into(),
+            reasons: vec!["ci_failed".into()],
+            queued_at: 5.0,
+            posted_at: 9.0,
+            ..Default::default()
+        };
+        let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
+        assert_eq!(r.reasons, vec!["CI failed"]);
+        assert_eq!(r.at, 9.0);
+    }
+}

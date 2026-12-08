@@ -14,7 +14,7 @@ PR description:
 {body}
 PR_BODY>>>
 
-Existing comments and reviews. Any issue raised there that still exists in the current code and relates to this change must still be included in `findings` (append "(raised in discussion)" to its title) — do not drop it because someone already mentioned it. Do not report unrelated or fixed issues:
+Existing comments and reviews. Any issue raised there that still exists in the current code, relates to this change and is still medium or high by the scale below must still be included in `findings` (append "(raised in discussion)" to its title) — do not drop it because someone already mentioned it. Do not report unrelated or fixed issues, or ones that are only low or nit by the scale:
 <<<DISCUSSION
 {discussion}
 DISCUSSION>>>
@@ -27,7 +27,7 @@ Find the real problems introduced by this change, verify each one, and rate it. 
 
 For every candidate issue, answer these questions — keep reading code until you can, do not guess:
 1. Does it actually happen? Follow the call chain: what triggers it, who reaches this code, is it stopped by error handling, locks or flags? If the scenario cannot happen, drop it.
-2. Was it introduced by this PR or is it pre-existing? Check whether `diff.patch` changes that code; an old issue this change makes reachable or worse counts as introduced. Report a pre-existing issue (`introduced_by_pr` false) only when this PR's feature hits it or it is high; not ones merely noticed while reading files.
+2. Was it introduced by this PR or is it pre-existing? Check whether `diff.patch` changes that code; an old issue this change makes reachable or worse counts as introduced. Report a pre-existing issue (`introduced_by_pr` false) only when it is high; drop pre-existing issues below high and ones merely noticed while reading files.
 3. How bad is it? Crash, data loss, security impact, can users recover, does it only affect tests?
 
 For dependency-related issues, check the version actually resolved in lock files and narrow theoretical risk to environments where it really breaks.
@@ -35,8 +35,8 @@ For dependency-related issues, check the version actually resolved in lock files
 ## Severity
 
 - high: crashes, data loss, security problems, or the main flow is certainly broken.
-- medium: incorrect behaviour users can hit, or a clear risk.
-- low: edge cases, test-only impact, degraded experience.
+- medium: incorrect behaviour users hit in the main flow. You must be able to write concrete steps that trigger it (what the user does, under normal conditions), ending in an error the user can see. Something that only "could" go wrong or "is risky", with no such steps, is not medium.
+- low: edge cases (needing particular timing, a race, or a retry after a network or service failure), test-only impact, degraded experience. When unsure between medium and low, choose low.
 - nit: duplication, naming, inaccurate comments.
 
 ## Output

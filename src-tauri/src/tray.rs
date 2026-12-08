@@ -159,7 +159,13 @@ pub fn status_line(lang: &str, s: &Status) -> String {
     }
 }
 
-pub fn build(app: &AppHandle, lang: &str) -> tauri::Result<Tray> {
+/// `on_menu` gets the id of the menu item picked; `on_open` runs on a left click on the icon.
+pub fn build(
+    app: &AppHandle,
+    lang: &str,
+    on_menu: fn(&AppHandle, &str),
+    on_open: fn(&AppHandle),
+) -> tauri::Result<Tray> {
     let status = MenuItem::with_id(app, "status", "Nod", false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", text(lang, "open"), true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", text(lang, "pause"), true, None::<&str>)?;
@@ -176,15 +182,15 @@ pub fn build(app: &AppHandle, lang: &str) -> tauri::Result<Tray> {
         .tooltip("Nod")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, ev| crate::app::on_menu(app, ev.id().as_ref()))
-        .on_tray_icon_event(|t, ev| {
+        .on_menu_event(move |app, ev| on_menu(app, ev.id().as_ref()))
+        .on_tray_icon_event(move |t, ev| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = ev
             {
-                crate::app::show_main(t.app_handle());
+                on_open(t.app_handle());
             }
         })
         .build(app)?;

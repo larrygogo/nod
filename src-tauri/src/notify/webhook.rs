@@ -7,12 +7,17 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::registry::Builtin;
 use super::Notifier;
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::reason_text;
+use crate::plugins::form::{f, p, Plugin, DOCS, L};
+use crate::record::{Channels, Entry};
 use crate::util::now;
+
+/// Where the webhook keeps what it last posted for a PR (in `Entry::channels`).
+const SIG: &str = "webhook_sig";
 
 pub struct WebhookNotifier {
     lang: String,
@@ -83,13 +88,19 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Notifier for WebhookNotifier {
-    fn update(&self, key: &str, e: &mut Entry, st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         if let Some(app) = &self.app {
-            return app.update(key, e, st);
+            return app.update(key, e, st, channels);
         }
         let mut payload = self.payload(key, e, st);
         let sig = hex(&Sha256::digest(payload.to_string().as_bytes()));
-        if sig == e.webhook_sig {
+        if channels.get(SIG).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         if self.dry_run {
@@ -98,7 +109,7 @@ impl Notifier for WebhookNotifier {
             payload["sent_at"] = json!(now() as u64);
             self.post(&payload)?;
         }
-        e.webhook_sig = sig;
+        channels.insert(SIG.into(), Value::String(sig));
         Ok(true)
     }
 
@@ -120,6 +131,27 @@ impl Notifier for WebhookNotifier {
         self.post(&json!({"type": "test", "text": "Nod webhook test", "sent_at": now() as u64}))?;
         Ok(format!("POSTed a test event to {}", self.url))
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// The webhook channel, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "webhook",
+    make: |cfg, _me| std::sync::Arc::new(WebhookNotifier::new(cfg)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("webhook", "notify", "Webhook",
+      l.t("飞书、钉钉、企业微信、Slack、Discord、Teams、Telegram 等常用应用的地址自动用它们的消息格式，其他地址收到 JSON。", "Feishu, DingTalk, WeCom, Slack, Discord, Teams, Telegram and other common apps get their own message format; any other address gets JSON."),
+      "webhook",
+      vec![
+          f("notify.webhook.url", l.t("地址", "URL"), "text").ph("https://"),
+          f("notify.webhook.secret", l.t("签名密钥（可选）", "Signing secret (optional)"), "password"),
+      ],
+      vec![], &format!("{DOCS}/webhook.md"))
 }
 
 #[cfg(test)]
@@ -184,10 +216,11 @@ mod tests {
             verdict: Some(v),
             ..Default::default()
         };
-        n.update("o/r#1", &mut e, None).unwrap();
-        n.update("o/r#1", &mut e, None).unwrap(); // unchanged: not sent again
+        let mut ch = crate::record::Channels::new();
+        n.update("o/r#1", &e, None, &mut ch).unwrap();
+        n.update("o/r#1", &e, None, &mut ch).unwrap(); // unchanged: not sent again
         e.status = "direct_approved".into();
-        n.update("o/r#1", &mut e, None).unwrap();
+        n.update("o/r#1", &e, None, &mut ch).unwrap();
         let (body, sig) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(sig.unwrap(), WebhookNotifier::sign("k3y", body.as_bytes()));
         let p: Value = serde_json::from_str(&body).unwrap();

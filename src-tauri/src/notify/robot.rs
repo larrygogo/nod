@@ -12,12 +12,14 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+use super::registry::Builtin;
 use super::system::SystemNotifier;
 use super::Notifier;
 use crate::config::{Config, Robot};
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::t;
+use crate::plugins::form::{b, f, p, Plugin, L};
+use crate::record::{Channels, Entry};
 use crate::util::now;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -372,15 +374,21 @@ pub fn redact_url(text: &str, url: &str) -> String {
 }
 
 impl Notifier for RobotNotifier {
-    fn update(&self, key: &str, e: &mut Entry, _st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        _st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         let Some((sig, title, text, url)) = self.outcome.message(key, e) else {
             return Ok(true);
         };
-        if e.extra.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
+        if channels.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         self.send(&title, &text, &url)?;
-        e.extra.insert(self.slot.clone(), Value::String(sig));
+        channels.insert(self.slot.clone(), Value::String(sig));
         Ok(true)
     }
 
@@ -396,6 +404,119 @@ impl Notifier for RobotNotifier {
         )?;
         Ok("sent".into())
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// The feishu_bot channel, for the registry.
+pub static FEISHU_BOT: Builtin = Builtin {
+    id: "feishu_bot",
+    make: |cfg, _me| std::sync::Arc::new(RobotNotifier::new(cfg, Kind::FeishuBot)),
+    plugin: feishu_bot_plugin,
+};
+
+/// Its entry on the Plugins page.
+fn feishu_bot_plugin(l: &L) -> Plugin {
+    p(
+        "feishu_bot",
+        "notify",
+        l.t("飞书群机器人", "Feishu / Lark group bot").as_str(),
+        l.t(
+            "群里的自定义机器人，粘贴它的 Webhook 地址即可，不用建应用。",
+            "Paste a group custom bot's webhook address; no app needed.",
+        ),
+        "feishu",
+        vec![
+            f("notify.feishu_bot.url", "Webhook".into(), "password")
+                .ph("https://open.feishu.cn/open-apis/bot/v2/hook/…"),
+            f(
+                "notify.feishu_bot.secret",
+                l.t("签名校验密钥（可选）", "Signature secret (optional)"),
+                "password",
+            ),
+        ],
+        vec![b("info", l.t("仅通知", "Notifications only"))],
+        "",
+    )
+}
+
+/// The dingtalk channel, for the registry.
+pub static DINGTALK: Builtin = Builtin {
+    id: "dingtalk",
+    make: |cfg, _me| std::sync::Arc::new(RobotNotifier::new(cfg, Kind::DingTalk)),
+    plugin: dingtalk_plugin,
+};
+
+/// Its entry on the Plugins page.
+fn dingtalk_plugin(l: &L) -> Plugin {
+    p(
+        "dingtalk",
+        "notify",
+        l.t("钉钉", "DingTalk").as_str(),
+        l.t(
+            "群自定义机器人，建议开启加签。",
+            "A custom group robot. Choose the signing (加签) security setting.",
+        ),
+        "dingtalk",
+        vec![
+            f("notify.dingtalk.url", "Webhook".into(), "password")
+                .ph("https://oapi.dingtalk.com/robot/send?access_token=…"),
+            f(
+                "notify.dingtalk.secret",
+                l.t("加签密钥（SEC 开头）", "Signing secret (starts with SEC)"),
+                "password",
+            ),
+        ],
+        vec![b("info", l.t("仅通知", "Notifications only"))],
+        "",
+    )
+}
+
+/// The wecom channel, for the registry.
+pub static WECOM: Builtin = Builtin {
+    id: "wecom",
+    make: |cfg, _me| std::sync::Arc::new(RobotNotifier::new(cfg, Kind::WeCom)),
+    plugin: wecom_plugin,
+};
+
+/// Its entry on the Plugins page.
+fn wecom_plugin(l: &L) -> Plugin {
+    p(
+        "wecom",
+        "notify",
+        l.t("企业微信", "WeCom").as_str(),
+        l.t(
+            "群机器人的 Webhook 地址。",
+            "A group robot: group settings → robots → add, then copy its webhook address.",
+        ),
+        "wecom",
+        vec![f("notify.wecom.url", "Webhook".into(), "password")
+            .ph("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…")],
+        vec![b("info", l.t("仅通知", "Notifications only"))],
+        "",
+    )
+}
+
+/// The slack channel, for the registry.
+pub static SLACK: Builtin = Builtin {
+    id: "slack",
+    make: |cfg, _me| std::sync::Arc::new(RobotNotifier::new(cfg, Kind::Slack)),
+    plugin: slack_plugin,
+};
+
+/// Its entry on the Plugins page.
+fn slack_plugin(l: &L) -> Plugin {
+    p(
+        "slack",
+        "notify",
+        "Slack",
+        l.t("Slack 的 Incoming Webhook。", "A Slack incoming webhook."),
+        "slack",
+        vec![f("notify.slack.url", "Webhook".into(), "password")
+            .ph("https://hooks.slack.com/services/…")],
+        vec![b("info", l.t("仅通知", "Notifications only"))],
+        "https://api.slack.com/messaging/webhooks",
+    )
 }
 
 #[cfg(test)]
@@ -427,7 +548,7 @@ mod tests {
             ("POST /services/T/B/X", 200, "ok".into()),
         ]);
         let c = cfg(&f.url);
-        let mut e = Entry {
+        let e = Entry {
             status: "posted".into(),
             event: Some("COMMENT".into()),
             sha: "abc".into(),
@@ -435,10 +556,11 @@ mod tests {
             url: "https://github.com/a/b/pull/1".into(),
             ..Default::default()
         };
+        let mut ch = crate::record::Channels::new();
         for k in [Kind::DingTalk, Kind::WeCom, Kind::Slack] {
             let n = RobotNotifier::new(&c, k);
-            n.update("a/b#1", &mut e, None).unwrap();
-            n.update("a/b#1", &mut e, None).unwrap(); // unchanged: not sent again
+            n.update("a/b#1", &e, None, &mut ch).unwrap();
+            n.update("a/b#1", &e, None, &mut ch).unwrap(); // unchanged: not sent again
         }
         let seen = f.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);

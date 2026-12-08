@@ -11,13 +11,63 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
+use super::registry::Builtin;
 use super::{json_only, prompt_in_file, safe_env, verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
+use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::review::{build_prompt, Verdict};
 use crate::util::{run_raw, which, RunOpts};
 
 pub struct Kimi;
+
+/// Kimi Code in the engine registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "kimi",
+    name: "Kimi Code",
+    make: || Box::new(Kimi),
+    model: |r| &r.kimi.model,
+    model_mut: |r| &mut r.kimi.model,
+    signin_fix: super::registry::GENERIC_FIX,
+    models: |cfg| {
+        super::models::kimi_list(&super::models::run(
+            &cfg.review.kimi.exe,
+            &["provider", "list", "--json"],
+        )?)
+    },
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "kimi",
+        "engine",
+        "Kimi Code",
+        l.t(
+            "用你自己的 Kimi Code 账号。",
+            "Moonshot's Kimi Code CLI on your own account.",
+        ),
+        "kimi",
+        vec![
+            f("review.kimi.exe", l.t("程序路径", "Program"), "text")
+                .ph("kimi")
+                .opt(),
+            f("review.kimi.model", l.t("模型", "Model"), "text")
+                .ph(&l.t("默认", "Default"))
+                .help(l.t(
+                    "填 Kimi Code 配置里的模型别名。",
+                    "An alias from Kimi Code's config.",
+                ))
+                .opt(),
+        ],
+        vec![
+            b("good", l.t("读整个仓库", "Reads the whole repository")),
+            b("good", l.t("只读，不能执行命令", "Read-only, no commands")),
+        ],
+        "https://moonshotai.github.io/kimi-code/",
+    )
+}
 
 /// The agent definition: Kimi Code's own system prompt, and only the three read-only tools.
 pub const AGENT: &str = "---
