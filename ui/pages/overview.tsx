@@ -2,13 +2,13 @@
 // week, with the week drawn next to it; then the latest reviews by day, newest first, flagged in place.
 import type { Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
-import { useStore, stateLabel } from "../app";
+import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
 import { ago, lang, t, type Key } from "../i18n";
 import { useState } from "preact/hooks";
 import { Button, Dialog, Note, Switch } from "../ui";
 import { SEV, daily, dayStart, engineMetrics, needsYou, week, type EngineMetric } from "../derive";
-import { ReviewRow } from "./reviews";
+import { ReviewRow } from "../components/review-row";
 import { healthOf, usePluginHealth } from "../health";
 
 /** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first

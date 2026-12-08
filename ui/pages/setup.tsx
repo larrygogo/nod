@@ -1,8 +1,8 @@
 // First launch: code host → review engine → notifications → done.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { activeChannels, api, enabledEngines, getPath, setPath, type Check, type Config, type Plugin } from "../api";
-import { useStore } from "../app";
-import { GithubSignIn } from "./plugins";
+import { useStore } from "../store";
+import { GithubSignIn } from "../components/github-signin";
 import { Icon, Tile } from "../icons";
 import { lang, setLang, t } from "../i18n";
 import { Badge, Button, Note, SecretInput, Select, Switch, TextInput, errText, isAddress } from "../ui";

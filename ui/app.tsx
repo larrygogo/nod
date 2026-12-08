@@ -1,9 +1,10 @@
 // The window: unified top bar + pages, shared state (overview, settings draft, plugin catalog) and the save bar.
-import { createContext } from "preact";
-import { useCallback, useContext, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, withApis, type Config, type LoadedConfig, type Overview, type Plugin, type Status, type UpdateState } from "./api";
+import { api, withApis, type Config, type LoadedConfig, type Overview, type Plugin, type Status } from "./api";
+import { StoreCtx, stateLabel, useStore, useUpdate, type Page, type Store } from "./store";
+import "./theme";
 import { Icon } from "./icons";
 import { ago, setLang, t, type Key } from "./i18n";
 import { Button, errText } from "./ui";
@@ -13,48 +14,7 @@ import { PluginsPage } from "./pages/plugins";
 import { SettingsPage } from "./pages/settings";
 import { Setup } from "./pages/setup";
 
-export type Page = "overview" | "reviews" | "plugins" | "settings";
-
-export interface Store {
-  ov: Overview;
-  loaded: LoadedConfig;
-  draft: Config;
-  /** Change the settings draft (shown in the save bar until saved). */
-  edit: (f: (c: Config) => void) => void;
-  /** Stored secrets (keychain names) the user asked to delete; sent with the next save. */
-  cleared: string[];
-  setCleared: (name: string, on: boolean) => void;
-  catalog: Plugin[];
-  page: Page;
-  go: (p: Page, review?: string) => void;
-  review: string | null;
-  refresh: () => Promise<void>;
-  reloadConfig: () => Promise<void>;
-  toast: (text: string, tone?: "good" | "bad") => void;
-}
-
-export const StoreCtx = createContext<Store>(null as unknown as Store);
-export const useStore = () => useContext(StoreCtx);
-
 const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
-
-// ------------------------------------------------------------------ theme (a per-window preference)
-
-export type Theme = "system" | "light" | "dark";
-export function getTheme(): Theme {
-  try { return (localStorage.getItem("theme") as Theme) || "system"; } catch { return "system"; }
-}
-export function setTheme(v: Theme) {
-  try { localStorage.setItem("theme", v); } catch { /* private storage: just apply */ }
-  applyTheme(v);
-}
-function applyTheme(v: Theme) {
-  if (v === "system") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.setAttribute("data-theme", v);
-  // the title bar is drawn by the system: give the window the same theme so it does not stay light over a dark page
-  try { getCurrentWindow().setTheme(v === "system" ? null : v).catch(() => {}); } catch { /* not in the app (tests, browser) */ }
-}
-applyTheme(getTheme());
 
 // ------------------------------------------------------------------ app
 
@@ -251,21 +211,6 @@ function TopBar() {
   );
 }
 
-export function stateLabel(s: Status) {
-  return s.state === "error" && s.title ? s.title : t(`state.${s.state}` as Key);
-}
-
-/** "Nod x.y.z is out": compact pill in the top bar while a newer release is available. */
-export function useUpdate() {
-  const [u, setU] = useState<UpdateState | null>(null);
-  useEffect(() => {
-    const load = () => api.updateStatus().then(setU).catch(() => {});
-    load();
-    const id = setInterval(load, 60_000);
-    return () => clearInterval(id);
-  }, []);
-  return [u, setU] as const;
-}
 
 function UpdatePill() {
   const { toast } = useStore();

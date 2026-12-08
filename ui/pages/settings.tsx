@@ -2,7 +2,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
 import { Icon } from "../icons";
-import { getTheme, setTheme, useStore, useUpdate, type Theme } from "../app";
+import { useStore, useUpdate } from "../store";
+import { getTheme, setTheme, type Theme } from "../theme";
 import { ago, setLang, t } from "../i18n";
 import { Badge, Card, TagInput, cleanLogin, cleanRepo, Note, Row, Section, Segmented, Select, Switch, Tabs, TextInput, Button, InfoTip } from "../ui";
 
