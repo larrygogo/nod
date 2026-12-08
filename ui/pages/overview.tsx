@@ -313,20 +313,20 @@ function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; ico
         <span class="ellipsis">{p?.name ?? m.engine}</span>
         {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
       </span>
-      <span class="engine-cell muted">{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
-      <span class="engine-cell" title={t("ov.eng.tip_approve")}>
+      <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
+      <span class="engine-cell" data-label={t("ov.eng.col_approve")} title={t("ov.eng.tip_approve")}>
         <b>{pct(m.approved, decided)}</b>
         {decided > 0 && <span class="engine-sub">{m.approved}/{decided}</span>}
       </span>
-      <span class={`engine-cell${fixTone}`} title={t("ov.eng.tip_fix")}>
+      <span class={`engine-cell${fixTone}`} data-label={t("ov.eng.col_fix")} title={t("ov.eng.tip_fix")}>
         <b>{pct(m.fixed, m.followUps)}</b>
         {m.followUps > 0 && <span class="engine-sub">{m.fixed}/{m.followUps}</span>}
       </span>
-      <span class={`engine-cell${ovTone}`} title={t("ov.eng.tip_override")}>
+      <span class={`engine-cell${ovTone}`} data-label={t("ov.eng.col_override")} title={t("ov.eng.tip_override")}>
         <b>{pct(overridden, m.heldSettled)}</b>
         {m.heldSettled > 0 && <span class="engine-sub">{t("ov.eng.by_direct", { n: overridden, of: m.heldSettled })}</span>}
       </span>
-      <span class="engine-cell engine-find" title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? ` · ${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
+      <span class="engine-cell engine-find" data-label={t("ov.eng.col_findings")} title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? ` · ${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
         <span class="engine-find-top">
           <b>{avg}</b>
           {m.oldFindings > 0 && <span class="engine-sub">{t("ov.eng.old_noise", { n: m.oldFindings })}</span>}

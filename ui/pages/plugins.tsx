@@ -317,7 +317,8 @@ export function PluginsPage() {
         status={<SetupState missing={missingOf(p)} health={healthOf(health[`engine:${p.id}`])} />}
         control={<>
           {/* switched on apart from its settings: every engine that is on takes reviews, in random order */}
-          <span title={isLast ? t("pl.last_engine") : t("pl.random_help")}>
+          <InfoTip text={t("pl.random_help")} />
+          <span title={isLast ? t("pl.last_engine") : undefined}>
             <Switch on={enabled} label={t("pl.enabled")} disabled={isLast} onChange={(v) => edit((c) => setEngineOn(c, p.id, v))} />
           </span>
         </>}

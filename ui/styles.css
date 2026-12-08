@@ -1348,18 +1348,18 @@ details.more-opts > .fields { margin-top: 10px; }
 }
 .more-menu .menu-item:hover, .more-menu .menu-item:focus-visible { background: var(--surface-2); outline: none; }
 .more-menu li.danger .menu-item { color: var(--bad); }
-/* the engine table fits the pane instead of scrolling: narrower panes drop the volume and bypass columns first,
-   then the fix rate, keeping the name, the approval rate and the issues per round (each column's meaning is in its
-   header's tooltip) */
+/* the engine table fits the pane without hiding anything: when six columns no longer fit, each engine becomes a small
+   card (its name on top, then every figure under its own column name) instead of a table row */
 .home { container-type: inline-size; }
 .home .engine-row { grid-template-columns: minmax(140px, 1.4fr) minmax(90px, 1fr) repeat(3, minmax(64px, 0.8fr)) minmax(110px, 1.1fr); gap: 8px; }
 @container (max-width: 640px) {
-  .home .engine-row { grid-template-columns: minmax(140px, 1.5fr) repeat(2, minmax(64px, 0.8fr)) minmax(110px, 1.1fr); }
-  .home .engine-row > :nth-child(2), .home .engine-row > :nth-child(5) { display: none; }
+  .home .engine-head { display: none; }
+  .home .engine-row { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 10px; padding: 12px; }
+  .home .engine-row > .engine-name { grid-column: 1 / -1; }
+  .home .engine-cell::before { content: attr(data-label); display: block; margin-bottom: 2px; font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); white-space: nowrap; }
 }
-@container (max-width: 460px) {
-  .home .engine-row { grid-template-columns: minmax(120px, 1.5fr) minmax(64px, 0.8fr) minmax(100px, 1.1fr); }
-  .home .engine-row > :nth-child(4) { display: none; }
+@container (max-width: 420px) {
+  .home .engine-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 /* review header: the title gets its own line once the pane is too narrow for title and actions side by side */
 .split-detail { container-type: inline-size; }
@@ -1381,3 +1381,11 @@ details.more-opts > .fields { margin-top: 10px; }
 .home .engine-name .ellipsis { overflow: visible; text-overflow: clip; }
 .meta-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .meta-item .sep { color: var(--text-3); }
+/* the old narrow-window rule dropped the volume column; on home every figure stays */
+.home .engine-row > :nth-child(2) { display: flex; }
+.home .engine-head > :nth-child(2) { display: block; }
+@container (max-width: 640px) { .home .engine-head { display: none; } }
+@container (max-width: 640px) {
+  .home .engine-head + .engine-row::before { display: none; }
+  .home .engine-row { align-items: start; }
+}
