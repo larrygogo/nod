@@ -65,8 +65,16 @@ fn code_only(text: &str) -> String {
                 j += 1;
             }
             if b.get(j) != Some(&b'"') {
-                out.push(c as char);
-                i += 1;
+                // r#name, a raw identifier: the name itself
+                if hashes == 1
+                    && b.get(j)
+                        .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_')
+                {
+                    i = j;
+                } else {
+                    out.push(c as char);
+                    i += 1;
+                }
                 continue;
             }
             j += 1;
@@ -124,18 +132,27 @@ fn without_tests(code: &str) -> String {
     while let Some(at) = rest.find("#[cfg(test)]") {
         out.push_str(&rest[..at]);
         let item = &rest[at..];
-        // the item ends at its first `;` outside braces, or at the brace closing its first `{`
+        // the item ends at its first `;` or `,` outside brackets, at the brace closing its first `{`, or (a variant,
+        // a field, a match arm) just before the bracket closing what it sits in
         let mut depth = 0;
         let mut end = item.len();
         for (k, ch) in item.char_indices() {
             match ch {
-                '{' => depth += 1,
-                '}' => {
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => {
                     depth -= 1;
-                    if depth == 0 {
+                    if depth < 0 {
+                        end = k;
+                        break;
+                    }
+                    if depth == 0 && ch == '}' {
                         end = k + 1;
                         break;
                     }
+                }
+                ',' if depth == 0 && !is_item(&item["#[cfg(test)]".len()..]) => {
+                    end = k + 1;
+                    break;
                 }
                 ';' if depth == 0 => {
                     end = k + 1;
@@ -148,6 +165,44 @@ fn without_tests(code: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Whether what follows an attribute is an item or a statement (whose `,` in `Result<A, B>` does not end it),
+/// rather than an enum variant, a field or a match arm (which a `,` does end).
+fn is_item(s: &str) -> bool {
+    const ITEMS: [&str; 17] = [
+        "fn",
+        "mod",
+        "impl",
+        "use",
+        "struct",
+        "enum",
+        "const",
+        "static",
+        "type",
+        "trait",
+        "macro_rules",
+        "thread_local",
+        "let",
+        "extern",
+        "async",
+        "unsafe",
+        "union",
+    ];
+    let mut s = s.trim_start();
+    // further attributes
+    while let Some(r) = s.strip_prefix("#[") {
+        s = r.split_once(']').map_or("", |(_, r)| r).trim_start();
+    }
+    if let Some(r) = s.strip_prefix("pub") {
+        let r = r.trim_start();
+        s = match r.strip_prefix('(') {
+            Some(r) => r.split_once(')').map_or("", |(_, r)| r),
+            None => r,
+        }
+        .trim_start();
+    }
+    ITEMS.contains(&ident_at(s))
 }
 
 /// `a::b::c` at the start of `s` (stops at `{`, `(`, `<`, a space…).
@@ -179,10 +234,8 @@ fn ident_at(s: &str) -> &str {
 fn uses(code: &str, path: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     // crate::x and crate::{x, y::z, …}
+    // (`$crate::x` in a macro is the crate's x too: the module defining the macro depends on it)
     for (at, _) in code.match_indices("crate::") {
-        if at > 0 && code[..at].ends_with('$') {
-            continue; // `$crate::` in a macro: the macro's own module
-        }
         let after = &code[at + "crate::".len()..];
         if let Some(group) = after.strip_prefix('{') {
             let mut depth = 0;
@@ -265,7 +318,21 @@ fn tauri_uses(code: &str) -> BTreeSet<String> {
 
 /// Whether `code` gives `crate` another name.
 fn renames_crate(code: &str) -> bool {
-    words(code, "crate").any(|rest| rest["crate".len()..].trim_start().starts_with("as "))
+    let self_as = |s: &str| {
+        s.strip_prefix("self")
+            .is_some_and(|r| r.trim_start().starts_with("as "))
+    };
+    words(code, "crate").any(|rest| {
+        let after = rest["crate".len()..].trim_start();
+        // `use crate as c`, `extern crate self as c`, `use crate::{self as c}`
+        after.starts_with("as ")
+            || self_as(after)
+            || after.strip_prefix("::").is_some_and(|r| {
+                r.trim_start()
+                    .strip_prefix('{')
+                    .is_some_and(|g| words(g.split('}').next().unwrap_or(""), "self").any(self_as))
+            })
+    })
 }
 
 fn read_crate() -> Crate {
@@ -439,7 +506,7 @@ use crate::worker;
     );
     let code = without_tests(&code);
     let got = uses(&code, &["notify".into(), "feishu".into()]);
-    let want: BTreeSet<String> = ["config", "db", "record"].map(String::from).into();
+    let want: BTreeSet<String> = ["config", "db", "record", "util"].map(String::from).into();
     assert_eq!(got, want);
     // from forge/mod.rs one `super::` is already the crate root
     assert!(uses("super::paths::x()", &["forge".into()]).contains("paths"));
@@ -459,4 +526,34 @@ use crate::worker;
     assert!(!renames_crate(&code_only(
         "use crate::config as c; macro_rules! m { () => { $crate as x } }"
     )));
+    assert!(renames_crate(&code_only("extern crate self as root;")));
+    assert!(renames_crate(&code_only(
+        "use crate::{config, self as root};"
+    )));
+    assert!(!renames_crate(&code_only(
+        "use crate::config::{self as c};"
+    )));
+
+    // what follows `#[cfg(test)]` on a variant, a field or a match arm is ordinary code again
+    let real = |code: &str| uses(&without_tests(&code_only(code)), &["db".into()]);
+    assert!(real(
+        "enum E { A, #[cfg(test)] B }
+fn f() { crate::engine::x(); }"
+    )
+    .contains("engine"));
+    assert!(real("struct S { #[cfg(test)] t: u8, u: crate::engine::X }").contains("engine"));
+    assert!(
+        real("fn f(x: u8) { match x { #[cfg(test)] 1 => {}, _ => crate::engine::x() } }")
+            .contains("engine")
+    );
+    // and a test function whose signature has a comma is still all test code
+    assert!(!real(
+        "#[cfg(test)]
+fn t() -> Result<u8, u8> { crate::engine::x(); Ok(1) }
+fn g() {}"
+    )
+    .contains("engine"));
+    // a macro's `$crate::x` and a raw identifier name the module like any path
+    assert!(real("macro_rules! m { () => { $crate::engine::x() } }").contains("engine"));
+    assert!(real("use crate::r#engine as e;").contains("engine"));
 }
