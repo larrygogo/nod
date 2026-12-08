@@ -170,7 +170,7 @@ impl Gitee {
             return Ok("none".into());
         }
         let mut pending = false;
-        for r in &runs {
+        for r in super::latest_runs(&runs) {
             if r["status"].as_str() != Some("completed") {
                 pending = true;
                 continue;

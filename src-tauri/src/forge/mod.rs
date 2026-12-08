@@ -250,6 +250,31 @@ pub fn commentable_lines(patch: &str) -> HashSet<u64> {
     lines
 }
 
+/// Only the newest run of each check. A re-run, or a run cancelled because a newer one started on the same commit,
+/// leaves the older run behind; GitHub's own checks list shows just the newest one per check, and so does this.
+/// Runs are told apart by name and the app that made them, newest by the larger id. Runs without a name are kept.
+pub fn latest_runs(runs: &[Value]) -> Vec<&Value> {
+    let mut newest: HashMap<(String, i64), usize> = HashMap::new();
+    let mut out: Vec<&Value> = vec![];
+    for r in runs {
+        let Some(name) = r["name"].as_str() else {
+            out.push(r);
+            continue;
+        };
+        let key = (name.to_string(), r["app"]["id"].as_i64().unwrap_or(0));
+        let id = r["id"].as_i64().unwrap_or(0);
+        match newest.get(&key) {
+            Some(&i) if out[i]["id"].as_i64().unwrap_or(0) >= id => {}
+            Some(&i) => out[i] = r,
+            None => {
+                newest.insert(key, out.len());
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
 /// Which account a PR typed by hand belongs to: a link picks the account on that host; `repo#123` means the first
 /// enabled account. Returns (account, repo, number).
 pub fn resolve(
@@ -359,6 +384,32 @@ mod tests {
         assert_eq!(clean_ref("`o/r#7`"), "o/r#7");
         assert_eq!(split_key("a/b/c#1").unwrap(), ("a/b/c".into(), 1));
         assert!(split_key("a#1").is_err());
+    }
+
+    #[test]
+    fn only_the_newest_run_of_each_check_counts() {
+        let runs = vec![
+            serde_json::json!({"id": 1, "name": "insights", "app": {"id": 15368}, "conclusion": "cancelled"}),
+            serde_json::json!({"id": 2, "name": "rust", "app": {"id": 15368}, "conclusion": "success"}),
+            serde_json::json!({"id": 3, "name": "insights", "app": {"id": 15368}, "conclusion": "success"}),
+            serde_json::json!({"id": 4, "name": "insights", "app": {"id": 99}, "conclusion": "failure"}),
+            serde_json::json!({"conclusion": "failure"}),
+            serde_json::json!({"conclusion": "success"}),
+        ];
+        let ids: Vec<_> = latest_runs(&runs)
+            .iter()
+            .map(|r| (r["id"].as_i64(), r["conclusion"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                (Some(3), "success"),
+                (Some(2), "success"),
+                (Some(4), "failure"),
+                (None, "failure"),
+                (None, "success"),
+            ]
+        );
     }
 
     #[test]

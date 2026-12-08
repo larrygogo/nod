@@ -534,7 +534,7 @@ impl Forge for Gh {
         )?;
         let status = self.get(&format!("repos/{}/commits/{}/status", pr.repo, pr.head))?;
         let mut states = vec![];
-        for r in &runs {
+        for r in super::latest_runs(&runs) {
             let concl = r["conclusion"].as_str().unwrap_or("");
             states.push(if r["status"].as_str() != Some("completed") {
                 "pending"
