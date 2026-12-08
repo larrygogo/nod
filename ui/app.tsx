@@ -218,7 +218,8 @@ function UpdatePill() {
   const label = `${t("up.available", { v: u.available })} · ${t("up.restart_hint")}`;
   return (
     <button class="update-pill" disabled={u.installing} title={label} aria-label={label} onClick={install}>
-      {u.installing ? <span class="spinner" /> : <Icon name="download" size={15} />}
+      {u.installing ? <span class="spinner" /> : <Icon name="download" size={14} />}
+      <span>{u.installing ? t("up.installing") : `v${u.available}`}</span>
     </button>
   );
 }

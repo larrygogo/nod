@@ -1230,7 +1230,7 @@ details.more-opts > .fields { margin-top: 10px; }
 .topnav { gap: 2px; }
 .nav { width: 34px; height: 32px; padding: 0; justify-content: center; }
 .nav .icon { color: var(--text-2); }
-.update-pill { width: 32px; height: 32px; padding: 0; justify-content: center; border-radius: var(--r-sm); border: 0; }
+.update-pill { height: 28px; }
 .status-pill {
   height: 32px; gap: 8px; padding: 0 10px; margin-left: 4px; border: 0; box-shadow: none; background: transparent;
   border-radius: var(--r-sm); color: var(--text-2); cursor: pointer; font: inherit;
@@ -1335,7 +1335,49 @@ details.more-opts > .fields { margin-top: 10px; }
 .state-dot.busy { width: 10px; height: 10px; border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); }
 .state-dot.busy { margin: -1px; }
 .home { min-width: 0; }
-/* the engine table keeps its columns and scrolls sideways when the pane is narrow (I30) */
-.home .engine-card { overflow-x: auto; }
-.home .engine-card .engine-row { min-width: 660px; }
-@media (max-width: 760px) { .detail-top .detail-actions { margin-left: 0; } }
+
+/* ---- fixes after review 1 */
+/* the filter button sits in the search field without a transform: a transform makes its own stacking context and the
+   rows below were drawn over the open menu */
+.search .more { position: absolute; right: 3px; top: 3px; bottom: 3px; transform: none; display: flex; align-items: center; }
+.toolbar { position: relative; z-index: 3; }
+.more-menu li { padding: 0; }
+.more-menu .menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 0 9px; border: 0; border-radius: 6px;
+  background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap;
+}
+.more-menu .menu-item:hover, .more-menu .menu-item:focus-visible { background: var(--surface-2); outline: none; }
+.more-menu li.danger .menu-item { color: var(--bad); }
+/* the engine table fits the pane instead of scrolling: narrower panes drop the volume and bypass columns first,
+   then the fix rate, keeping the name, the approval rate and the issues per round (each column's meaning is in its
+   header's tooltip) */
+.home { container-type: inline-size; }
+.home .engine-row { grid-template-columns: minmax(140px, 1.4fr) minmax(90px, 1fr) repeat(3, minmax(64px, 0.8fr)) minmax(110px, 1.1fr); gap: 8px; }
+@container (max-width: 640px) {
+  .home .engine-row { grid-template-columns: minmax(140px, 1.5fr) repeat(2, minmax(64px, 0.8fr)) minmax(110px, 1.1fr); }
+  .home .engine-row > :nth-child(2), .home .engine-row > :nth-child(5) { display: none; }
+}
+@container (max-width: 460px) {
+  .home .engine-row { grid-template-columns: minmax(120px, 1.5fr) minmax(64px, 0.8fr) minmax(100px, 1.1fr); }
+  .home .engine-row > :nth-child(4) { display: none; }
+}
+/* review header: the title gets its own line once the pane is too narrow for title and actions side by side */
+.split-detail { container-type: inline-size; }
+@container (max-width: 600px) {
+  .detail-top { flex-direction: column; gap: 10px; }
+  .detail-top .detail-actions { margin-left: 0; }
+}
+.paused-bar { padding-right: 4px; }
+.paused-bar .btn { color: var(--warn); }
+.reviews-split .back { display: none; }
+@media (max-width: 760px) {
+  .split .back { display: inline-flex; }
+  .reviews-split .back { display: inline-grid; }
+  .home { padding: 4px 4px 48px; }
+  .split-detail:has(> .home) { padding: 22px 28px 0; }
+}
+/* the engine's name is never cut: its "n failed" tag goes under it when the column is short */
+.home .engine-name { flex-wrap: wrap; row-gap: 2px; }
+.home .engine-name .ellipsis { overflow: visible; text-overflow: clip; }
+.meta-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.meta-item .sep { color: var(--text-3); }

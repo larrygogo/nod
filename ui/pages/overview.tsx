@@ -9,17 +9,7 @@ import { useState } from "preact/hooks";
 import { Button, Dialog, Note, Switch } from "../ui";
 import { SEV, daily, dayStart, engineMetrics, needsYou, type EngineMetric } from "../derive";
 import { healthOf, usePluginHealth } from "../health";
-
-/** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
- *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
-export function needWhy(r: Row): { text: string; hint: string } {
-  if (r.status === "failed") return { text: t("ov.need_failed"), hint: t("ov.need_failed_hint") };
-  if (r.earlier_approved) return { text: t("ov.need_stale"), hint: t("ov.need_stale_hint") + " " + r.reasons.join("；") };
-  return {
-    text: r.reasons[0] ?? t("ov.need_comment"),
-    hint: r.reasons.length ? t("ov.need_comment_hint") + " " + r.reasons.join("；") : t("ov.need_comment_hint"),
-  };
-}
+import { needWhy } from "../components/review-row";
 
 const id = (r: Row) => `${r.account}/${r.key}`;
 /** "owner/repo#12" → "repo#12": enough to recognise a PR in a short line. */

@@ -5,7 +5,7 @@ import { api, type Config, type Row } from "../api";
 import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
 import { ago, t, type Key } from "../i18n";
-import { Button, Dialog, Empty, Note, TextInput, errText } from "../ui";
+import { Button, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
@@ -47,7 +47,7 @@ const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved",
   failed: "rv.f.failed", needs: "rv.f.needs" } as const)[f]);
 
 export function ReviewsPage() {
-  const { ov, review, go, catalog } = useStore();
+  const { ov, review, go, catalog, refresh } = useStore();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [engineFilter, setEngineFilter] = useState<string | null>(null);
@@ -87,16 +87,22 @@ export function ReviewsPage() {
   const selected = picked;
   // narrow windows have no room beside the list: the overview opens like a review, with the same way back
   const home = review === "__home";
-  // Esc goes back home, unless a field, menu or dialog has it
+  // Esc goes back home, unless a field, menu or dialog has it. Whether one was open is read before any handler runs
+  // (capture): the menu's own Esc handler re-renders it away before this listener would look.
   useEffect(() => {
     if (!picked && !home) return;
+    let taken = false;
+    const before = (e: KeyboardEvent) => {
+      taken = e.key === "Escape" && !!document.querySelector(".dialog, .more-menu, .select-menu, .model-menu, .tags-menu, .info-tip.open");
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector(".dialog, .more-menu")) return;
+      if (e.key !== "Escape" || e.defaultPrevented || taken) return;
       if (e.target instanceof Element && e.target.closest("input, textarea, select")) return;
       go("reviews", null as unknown as string);
     };
+    window.addEventListener("keydown", before, true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => { window.removeEventListener("keydown", before, true); window.removeEventListener("keydown", onKey); };
   }, [picked, home]);
 
   const listW = useListWidth();
@@ -127,6 +133,11 @@ export function ReviewsPage() {
             <button class="icon-btn new-review home-btn" aria-label={t("rv.home")} title={t("rv.home")} onClick={() => go("reviews", "__home")}><Icon name="home" size={17} /></button>
             <button class="icon-btn new-review" aria-label={t("btn.by_hand")} title={t("btn.by_hand")} onClick={() => setHand(true)}><Icon name="pr-add" size={17} /></button>
           </div>
+          {/* paused is something to know before trusting the list: said in words, with the way back (I14) */}
+          {ov.status.state === "paused" && (
+            <div class="filter-bar paused-bar"><Icon name="pause" size={14} /><span class="grow">{t("state.paused")}</span>
+              <Button small kind="quiet" icon="play" onClick={async () => { await api.pause(false); setTimeout(refresh, 500); }}>{t("btn.resume")}</Button></div>
+          )}
           {want && (
             <div class="filter-bar"><Icon name="refresh" size={14} /><span class="grow">{t(ov.status.state === "paused" ? "rv.want_paused" : "rv.want", { k: want })}</span>
               <button class="icon-btn" aria-label={t("btn.cancel")} title={t("btn.cancel")} onClick={() => setWant(null)}><Icon name="x" size={14} /></button></div>
@@ -150,7 +161,7 @@ export function ReviewsPage() {
         </div>
       </div>
       <div class="split-detail detail-surface">
-        {selected ? <><button class="icon-btn back" aria-label={t("rv.home")} title={t("rv.home")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button><Detail r={selected} /></> : <>{home && <button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button>}<OverviewPane /></>}
+        {selected ? <><button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button><Detail r={selected} /></> : <>{home && <button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button>}<OverviewPane /></>}
       </div>
       {hand && <HandDialog onClose={(k) => { setHand(false); if (typeof k === "string" && k) setWant(k); }} />}
     </div>
@@ -177,7 +188,7 @@ function FindingList({ findings }: { findings: Row["findings"] }) {
           tagged, so none reads as the author's */}
       {old.length > 0 && (
         <div class="old-group">
-          <h4 class="old-head" title={t("rv.old_note")}>{t("rv.old")} <span class="muted">{old.length}</span></h4>
+          <h4 class="old-head title-line">{t("rv.old")}&nbsp;<span class="muted">{old.length}</span><InfoTip text={t("rv.old_note")} /></h4>
           <FindingItems findings={old} />
         </div>
       )}
@@ -235,6 +246,8 @@ function RoundTrend({ rounds }: { rounds: Round[] }) {
           );
         })}
       </div>
+      <div class="trend-legend">{(["high", "medium", "low", "nit"] as const).map((s) => <span><i class={s} />{t(`sev.${s}` as Key)}</span>)}
+        <span><Icon name="check" size={11} />{t("rd.approved")}</span></div>
     </figure>
   );
 }
@@ -302,7 +315,8 @@ function MoreMenu({ items }: { items: MenuItem[] }) {
   return <PopMenu items={items} label={t("btn.more")} trigger={<Icon name="more" />} triggerClass="btn ghost small icon-only" />;
 }
 
-/** A button that opens a short menu of actions; "-" draws a line between groups. */
+/** A button that opens a short menu of actions; "-" draws a line between groups. Keyboard: opening puts focus on the
+ *  first item, arrows move, Enter or Space picks, Esc closes and returns to the button. */
 function PopMenu({ items, label, trigger, triggerClass, left }: {
   items: MenuItem[]; label: string; trigger: ComponentChildren; triggerClass: string; left?: boolean;
 }) {
@@ -312,18 +326,35 @@ function PopMenu({ items, label, trigger, triggerClass, left }: {
     if (!open) return;
     const away = (e: Event) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("mousedown", away, true);
+    wrap.current?.querySelector<HTMLElement>(".more-menu button")?.focus();
     return () => document.removeEventListener("mousedown", away, true);
   }, [open]);
   if (items.length === 0) return null;
+  const close = () => { setOpen(false); wrap.current?.querySelector<HTMLElement>(":scope > button")?.focus(); };
+  const onMenuKey = (e: KeyboardEvent) => {
+    const all = [...(wrap.current?.querySelectorAll<HTMLElement>(".more-menu button") ?? [])];
+    const i = all.indexOf(document.activeElement as HTMLElement);
+    if (e.key === "Escape") { e.preventDefault(); close(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); all[(i + 1) % all.length]?.focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); all[(i - 1 + all.length) % all.length]?.focus(); }
+    else if (e.key === "Home") { e.preventDefault(); all[0]?.focus(); }
+    else if (e.key === "End") { e.preventDefault(); all[all.length - 1]?.focus(); }
+    else if (e.key === "Tab") setOpen(false);
+  };
   return (
     <div class="more" ref={wrap}>
       <button class={triggerClass} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
-        onClick={() => setOpen(!open)} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>{trigger}</button>
+        onClick={() => setOpen(!open)} onKeyDown={(e) => {
+          if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); }
+          if (e.key === "ArrowDown" && !open) { e.preventDefault(); setOpen(true); }
+        }}>{trigger}</button>
       {open && (
-        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu">
+        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu" onKeyDown={onMenuKey}>
           {items.map((it, i) => it === "-" ? <li key={i} class="menu-line" role="separator" /> : (
-            <li key={i} role="menuitem" class={it.danger ? "danger" : ""} onMouseDown={(e) => e.preventDefault()}
-              onClick={() => { setOpen(false); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></li>
+            <li key={i} role="none" class={it.danger ? "danger" : ""}>
+              <button role="menuitem" class="menu-item" onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { close(); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></button>
+            </li>
           ))}
         </ul>
       )}
@@ -485,10 +516,13 @@ export function Detail({ r }: { r: Row }) {
           {/* where it comes from first (I13): the code host's mark, then the PR, its author, when, and the engine */}
           <span class="detail-src" title={`${pname(r.platform)}${r.account.toLowerCase() !== r.platform.toLowerCase() && pname(r.platform).toLowerCase() !== r.account.toLowerCase() ? ` · ${r.account}` : ""}`}>
             <Tile icon={catalog.find((p) => p.id === r.platform)?.icon ?? "plugin"} size={16} /></span>
-          <RepoMenu r={r} /><span>·</span><AuthorMenu r={r} /><span>·</span><span class="nowrap">{ago(r.at)}</span>
-          {r.engine && <><span>·</span><span class="detail-src" title={pname(r.engine)}><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span></>}
-          <span>·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span>
-          {prState(r) && r.pr_state !== "open" && <><span>·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></>}
+          <RepoMenu r={r} />
+          {/* each later item carries its own "·", so a wrapped line never ends on a lone dot */}
+          <span class="meta-item"><span class="sep">·</span><AuthorMenu r={r} /></span>
+          <span class="meta-item"><span class="sep">·</span>{ago(r.at)}</span>
+          {r.engine && <span class="meta-item detail-src" title={pname(r.engine)}><span class="sep">·</span><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span>}
+          <span class="meta-item"><span class="sep">·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span></span>
+          {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
         </div>
       </header>
       {picking && <AgainWithDialog r={r} onClose={(sent) => { setPicking(false); if (sent) later(); }} />}
