@@ -23,7 +23,7 @@ pub const FIX_INSTALL_KIMI: &str = "install_kimi";
 pub const FIX_KIMI_LOGIN: &str = "kimi_login";
 pub const FIX_FEISHU_DOCS: &str = "feishu_docs";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub struct Check {
     pub id: &'static str,
     pub name: String,

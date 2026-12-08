@@ -1,39 +1,17 @@
 // Types and calls shared with the Rust side (src-tauri/src/app.rs).
 import { invoke } from "@tauri-apps/api/core";
 
-export interface Status {
-  state: "setup" | "paused" | "starting" | "idle" | "reviewing" | "error";
-  title: string | null;
-  error: string | null;
-  action: string | null;
-  last_poll: number;
-  active: number;
-}
-export interface Finding { severity: string; title: string; path: string; line: number | null; introduced_by_pr: boolean }
-export interface Row {
-  account: string; platform: string; engine: string;
-  key: string; title: string; url: string; author: string; status: string; pr_state: string; event: string | null;
-  summary: string | null; findings: Finding[]; reasons: string[]; review_url: string | null; error: string | null; wait_until: number; wait_signin: boolean; running_engine?: string; running_model?: string; sha: string; head: string; action_msg: string; direct_busy: boolean; my_approvals: boolean;
-  rounds: { sha: string; at: number; engine: string; summary: string; findings: Finding[]; event: string | null; url: string | null; comment_url: string | null; direct: boolean; withdrawn: boolean; model?: string; error?: string | null; tries?: number }[]; earlier_approved: boolean; commented: boolean; direct: boolean; ai_blocked?: boolean; always?: boolean; at: number;
-}
-export interface Overview {
-  version: string; configured: boolean; status: Status; rows: Row[]; legacy: string[]; old_install: boolean; autostart: boolean;
-}
-export interface Check {
-  id: string; name: string; ok: boolean; warn: boolean; detail: string; fix: string; action: string | null; account: string | null;
-  /** an engine failure the backup engine takes over at review time (not installed, signed out) */
-  fallback?: boolean;
-}
-export interface Field {
-  key: string; label: string; kind: "text" | "password" | "number" | "bool" | "select";
-  options: [string, string][]; placeholder: string; help: string; secret: boolean;
-  /** works when left as it is; first-run setup folds it away */
-  optional?: boolean;
-}
-export interface Plugin {
-  id: string; kind: "forge" | "engine" | "notify" | "invalid"; name: string; description: string; icon: string;
-  builtin: boolean; fields: Field[]; badges: { tone: "good" | "warn" | "info"; text: string }[]; help_url: string; error: string | null;
-}
+// What the commands return: generated from the Rust types (src-tauri/src/bindings.rs), never written by hand.
+export type {
+  Overview, Status, Row, RoundView, Check, Plugin, Field, Badge, GithubSession, DeviceCode, GithubPoll, FeishuDeviceCode,
+  FeishuConnect, FeishuPoll, FeishuWho, UpdateState, ModelList, ApiModel, ApiEndpoint,
+} from "./bindings";
+export type { FindingView as Finding } from "./bindings";
+import type {
+  ApiEndpoint, Check, DeviceCode, FeishuConnect, FeishuDeviceCode, FeishuPoll, FeishuWho, GithubPoll, GithubSession,
+  ModelList, Overview, Plugin, UpdateState,
+} from "./bindings";
+
 export interface Account { id: string; kind: string; url: string; enabled: boolean; token: string; settings?: Record<string, unknown> }
 // The configuration is edited as JSON; the Rust side validates it. Only the parts the window touches are typed.
 export interface Config {
@@ -47,12 +25,6 @@ export interface Config {
   notify: Record<string, any> & { channels: string[]; channel: string };
   [k: string]: unknown;
 }
-export interface GithubSession { signed_in: boolean; login: string; has_client_id: boolean }
-export interface FeishuConnect { state: string; app_id: string; app_secret: string; domain: string; open_id: string; name: string; app_name: string; message: string }
-export interface FeishuWho { app_name: string; recipient_name: string; problem: string }
-export interface FeishuPoll { state: string; open_id: string; name: string; message: string }
-export interface DeviceCode { device_code: string; user_code: string; verification_uri: string; interval: number; expires_in: number }
-export interface GithubPoll { state: "pending" | "slow_down" | "done" | "expired" | "denied" | "failed"; interval: number; login: string; message: string }
 export interface LoadedConfig { config: Config; secrets: Record<string, boolean>; error: string | null }
 
 export const api = {
@@ -80,10 +52,10 @@ export const api = {
   githubSession: (account: Account) => invoke<GithubSession>("github_session", { account }),
   githubLoginStart: (account: Account) => invoke<DeviceCode>("github_login_start", { account }),
   githubLoginPoll: (account: Account, deviceCode: string) => invoke<GithubPoll>("github_login_poll", { account, deviceCode }),
-  feishuConnectStart: () => invoke<DeviceCode>("feishu_connect_start"),
+  feishuConnectStart: () => invoke<FeishuDeviceCode>("feishu_connect_start"),
   feishuConnectPoll: (deviceCode: string) => invoke<FeishuConnect>("feishu_connect_poll", { deviceCode }),
   feishuWho: (cfg: Config, clear: string[]) => invoke<FeishuWho>("feishu_who", { cfg, clear }),
-  feishuLoginStart: (cfg: Config, clear: string[]) => invoke<DeviceCode>("feishu_login_start", { cfg, clear }),
+  feishuLoginStart: (cfg: Config, clear: string[]) => invoke<FeishuDeviceCode>("feishu_login_start", { cfg, clear }),
   feishuLoginPoll: (cfg: Config, clear: string[], deviceCode: string) => invoke<FeishuPoll>("feishu_login_poll", { cfg, clear, deviceCode }),
   githubLogout: (account: Account) => invoke<void>("github_logout", { account }),
   approve: (account: string, key: string, sha: string) => invoke<void>("approve_pr", { account, key, sha }),
@@ -93,22 +65,11 @@ export const api = {
   installUpdate: () => invoke<void>("install_update"),
 };
 
-export type UpdateState = {
-  current: string; available: string | null; notes: string | null; checked_at: number; error: string | null; installing: boolean;
-};
-
 /** The channels in effect (new list or the legacy single channel), like Notify::active in Rust. */
 export function activeChannels(c: Config): string[] {
   if (c.notify.channels?.length) return c.notify.channels.filter((x) => x !== "none");
   return c.notify.channel && c.notify.channel !== "none" ? [c.notify.channel] : [];
 }
-
-/** An extra OpenAI-compatible endpoint ([[review.apis]]): the engine `api:<id>`. */
-/** An engine's models as last fetched; `error` when the last refresh failed (the list is the one before). */
-export interface ModelList { models: ApiModel[]; at: number; error?: string | null }
-
-export interface ApiModel { id: string; context?: number; name?: string }
-export interface ApiEndpoint { id: string; name: string; protocol: string; base_url: string; model: string; key: string; params: string; models?: ApiModel[] }
 
 /** The engines switched on (src-tauri/src/config.rs enabled_engines). Each review takes one at random and, when it
  *  fails, the next. Settings never read from text have no list yet: Claude Code, as there. */

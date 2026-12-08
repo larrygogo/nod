@@ -13,7 +13,8 @@ use crate::util::now;
 
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, ts_rs::TS)]
+#[ts(rename = "UpdateState")]
 pub struct State {
     /// This build's version.
     pub current: String,

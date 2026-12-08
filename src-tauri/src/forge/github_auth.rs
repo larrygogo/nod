@@ -229,7 +229,7 @@ fn client_id_or_err(client_id: &str) -> Result<&str> {
 }
 
 /// A started device-flow sign-in: show `user_code` and send the user to `verification_uri`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,

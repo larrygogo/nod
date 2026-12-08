@@ -45,9 +45,10 @@ pub struct Supervisor {
     on_notify: OnNotify,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 pub struct Status {
     /// setup | paused | starting | idle | reviewing | error
+    #[ts(type = "\"setup\" | \"paused\" | \"starting\" | \"idle\" | \"reviewing\" | \"error\"")]
     pub state: &'static str,
     /// For "error": a plain explanation, the technical detail, and what the fix button does (see doctor::FIX_*).
     pub title: Option<String>,

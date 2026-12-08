@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use ts_rs::TS;
 
 use crate::config::{self, Config};
 use crate::i18n::reason_text;
@@ -104,8 +105,8 @@ pub fn on_menu(app: &AppHandle, id: &str) {
 
 // ---------------------------------------------------------------- data for the window
 
-#[derive(Serialize)]
-struct Row {
+#[derive(Serialize, TS)]
+pub(crate) struct Row {
     /// Code-host account id and its kind (github, gitee, …).
     account: String,
     platform: String,
@@ -120,7 +121,7 @@ struct Row {
     pr_state: String,
     event: Option<String>,
     summary: Option<String>,
-    findings: Vec<Value>,
+    findings: Vec<FindingView>,
     reasons: Vec<String>,
     review_url: Option<String>,
     error: Option<String>,
@@ -140,7 +141,7 @@ struct Row {
     /// Approvals Nod gave on this PR (its own or "Approve now") that "Withdraw approval" can dismiss.
     my_approvals: bool,
     /// Every review of this PR, newest first.
-    rounds: Vec<Value>,
+    rounds: Vec<RoundView>,
     /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the
     /// code host, so the PR can be merged on it.
     earlier_approved: bool,
@@ -155,6 +156,47 @@ struct Row {
     /// On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
     always: bool,
     at: f64,
+}
+
+/// A finding as the window shows it.
+#[derive(Serialize, TS)]
+pub(crate) struct FindingView {
+    severity: String,
+    title: String,
+    path: String,
+    line: u64,
+    introduced_by_pr: bool,
+}
+
+impl From<&crate::review::Finding> for FindingView {
+    fn from(f: &crate::review::Finding) -> Self {
+        FindingView {
+            severity: f.severity.clone(),
+            title: f.title.clone(),
+            path: f.path.clone(),
+            line: f.line,
+            introduced_by_pr: f.introduced_by_pr,
+        }
+    }
+}
+
+/// One review of a PR (a round), as the window shows it.
+#[derive(Serialize, TS)]
+pub(crate) struct RoundView {
+    /// The commit, short.
+    sha: String,
+    at: f64,
+    engine: String,
+    summary: String,
+    event: Option<String>,
+    url: Option<String>,
+    comment_url: Option<String>,
+    direct: bool,
+    withdrawn: bool,
+    model: String,
+    error: Option<String>,
+    tries: u32,
+    findings: Vec<FindingView>,
 }
 
 /// The PR's own state from the last refresh; a review that stopped because the PR went away says "closed".
@@ -177,7 +219,13 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
             .map(|v| v.meta.engine.clone())
             .filter(|x| !x.is_empty())
             // a verdict from before engines were named
-            .unwrap_or_else(|| if e.verdict.is_some() { crate::reviewer::registry::BUILTIN[0].id.into() } else { String::new() }),
+            .unwrap_or_else(|| {
+                if e.verdict.is_some() {
+                    crate::reviewer::registry::BUILTIN[0].id.into()
+                } else {
+                    String::new()
+                }
+            }),
         key: key.to_string(),
         title: e.title.clone(),
         url: e.url.clone(),
@@ -189,20 +237,16 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
         findings: e
             .verdict
             .as_ref()
-            .map(|v| {
-                v.findings
-                    .iter()
-                    .map(|f| {
-                        json!({"severity": f.severity, "title": f.title, "path": f.path, "line": f.line,
-                               "introduced_by_pr": f.introduced_by_pr})
-                    })
-                    .collect()
-            })
+            .map(|v| v.findings.iter().map(FindingView::from).collect())
             .unwrap_or_default(),
         reasons: e.reasons.iter().map(|r| reason_text(lang, r)).collect(),
         review_url: e.review_url.clone(),
         error: e.error.clone(),
-        wait_until: if e.waits > 0 && e.status == "retry" { e.retry_at } else { 0.0 },
+        wait_until: if e.waits > 0 && e.status == "retry" {
+            e.retry_at
+        } else {
+            0.0
+        },
         running_engine: e.running.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
         running_model: e.running.as_ref().map(|r| r.1.clone()).unwrap_or_default(),
         wait_signin: e.waits > 0
@@ -219,15 +263,20 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
             .rounds
             .iter()
             .rev()
-            .map(|r| {
-                json!({
-                    "sha": r.sha.chars().take(7).collect::<String>(), "at": r.at, "engine": r.engine,
-                    "summary": r.summary, "event": r.event, "url": r.url, "comment_url": r.comment_url,
-                    "direct": r.direct, "withdrawn": r.withdrawn,
-                    "model": r.model, "error": r.error, "tries": r.tries,
-                    "findings": r.findings.iter().map(|f| json!({"severity": f.severity, "title": f.title,
-                        "path": f.path, "line": f.line, "introduced_by_pr": f.introduced_by_pr})).collect::<Vec<_>>(),
-                })
+            .map(|r| RoundView {
+                sha: r.sha.chars().take(7).collect(),
+                at: r.at,
+                engine: r.engine.clone(),
+                summary: r.summary.clone(),
+                event: r.event.clone(),
+                url: r.url.clone(),
+                comment_url: r.comment_url.clone(),
+                direct: r.direct,
+                withdrawn: r.withdrawn,
+                model: r.model.clone(),
+                error: r.error.clone(),
+                tries: r.tries,
+                findings: r.findings.iter().map(FindingView::from).collect(),
             })
             .collect(),
         earlier_approved: e.earlier_approval_counts(),
@@ -235,7 +284,9 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
         direct: e.status == "direct_approved"
             || (e.event.as_deref() == Some("APPROVE")
                 && e.direct_approve_id.is_some_and(|id| {
-                    e.review_url.as_deref().is_some_and(|u| u.ends_with(&id.to_string()))
+                    e.review_url
+                        .as_deref()
+                        .is_some_and(|u| u.ends_with(&id.to_string()))
                 })),
         ai_blocked: e.verdict.as_ref().is_some_and(|v| {
             !v.approve_recommended
@@ -258,8 +309,8 @@ fn on_always(cfg: &config::Config, key: &str, author: &str) -> bool {
         .any(|r| r.matches(repo, author, ""))
 }
 
-#[derive(Serialize)]
-struct Overview {
+#[derive(Serialize, TS)]
+pub(crate) struct Overview {
     version: &'static str,
     configured: bool,
     status: Status,
@@ -346,8 +397,8 @@ async fn feishu_login_start(
 }
 
 /// One poll. `state`: pending | slow_down | done (`open_id`, `name`) | expired | denied | failed (`message`).
-#[derive(Serialize)]
-struct FeishuPoll {
+#[derive(Serialize, TS)]
+pub(crate) struct FeishuPoll {
     state: String,
     open_id: String,
     name: String,
@@ -426,8 +477,8 @@ async fn feishu_connect_start() -> Result<crate::notify::feishu_auth::DeviceCode
 /// One poll. `state`: pending | slow_down | done | expired | denied | failed (`message`). When done: the app and its
 /// secret (the window puts them into the settings, saved to the keychain like a typed one), who connected it, and
 /// their name when the app may read it.
-#[derive(Serialize)]
-struct FeishuConnect {
+#[derive(Serialize, TS)]
+pub(crate) struct FeishuConnect {
     state: String,
     app_id: String,
     app_secret: String,
@@ -599,8 +650,8 @@ fn github_account(account: Value) -> Result<crate::config::ForgeAccount, String>
 }
 
 /// Who is signed in on a GitHub account, if anyone.
-#[derive(Serialize)]
-struct GithubSession {
+#[derive(Serialize, TS)]
+pub(crate) struct GithubSession {
     signed_in: bool,
     login: String,
     /// The account has an OAuth App client ID (its own, or Nod's).
@@ -641,8 +692,9 @@ async fn github_login_start(
 
 /// One poll of the device flow. `state`: pending | slow_down (wait `interval` from now on) | done | expired | denied
 /// | failed (`message` says why).
-#[derive(Serialize)]
-struct GithubPoll {
+#[derive(Serialize, TS)]
+pub(crate) struct GithubPoll {
+    #[ts(type = "\"pending\" | \"slow_down\" | \"done\" | \"expired\" | \"denied\" | \"failed\"")]
     state: String,
     interval: u64,
     login: String,

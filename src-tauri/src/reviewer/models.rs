@@ -20,7 +20,8 @@ use crate::util::{run_raw, which, RunOpts};
 /// The public catalog Claude Code and Antigravity models come from.
 const CATALOG: &str = "https://models.dev/api.json";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
+#[ts(rename = "ModelList")]
 pub struct Listed {
     pub models: Vec<ApiModel>,
     /// When the list was fetched (seconds since the epoch).

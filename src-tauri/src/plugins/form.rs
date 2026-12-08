@@ -2,13 +2,15 @@
 //! them. Built-in plugins describe themselves with these (see `catalog`).
 
 use serde::Serialize;
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 pub struct Field {
     /// Config path for engines and channels (`review.codex.model`); a field of the account for code hosts (`url`).
     pub key: String,
     pub label: String,
     /// text | password | number | bool | select
+    #[ts(type = "\"text\" | \"password\" | \"number\" | \"bool\" | \"select\"")]
     pub kind: String,
     pub options: Vec<(String, String)>,
     pub placeholder: String,
@@ -19,18 +21,20 @@ pub struct Field {
     pub optional: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 pub struct Badge {
     /// good | warn | info
+    #[ts(type = "\"good\" | \"warn\" | \"info\"")]
     pub tone: &'static str,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 pub struct Plugin {
     /// `github`, `codex`, `feishu`, `ext:<name>` …
     pub id: String,
-    /// forge | engine | notify
+    /// forge | engine | notify (`invalid`: a third-party plugin whose plugin.toml cannot be read)
+    #[ts(type = "\"forge\" | \"engine\" | \"notify\" | \"invalid\"")]
     pub kind: String,
     pub name: String,
     pub description: String,

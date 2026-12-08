@@ -179,14 +179,15 @@ impl Default for Gemini {
 }
 
 /// Any OpenAI-compatible chat completions endpoint (OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, …).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default, deny_unknown_fields)]
+#[ts(rename = "ApiEndpoint")]
 pub struct ApiEngine {
     /// For an endpoint in `review.apis`: its engine is `api:<id>`. Empty for `review.api` itself.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// What the window calls it; empty = "OpenAI-compatible API".
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// The wire protocol, one of API_PROTOCOLS: "openai" (chat completions), "openai-responses", "anthropic"
     /// (Messages) or "google" (Gemini generateContent).
@@ -201,22 +202,23 @@ pub struct ApiEngine {
     /// No longer used: the engine finds the model's context by itself. Still read so that settings files of 0.1.x
     /// load; never written.
     #[serde(skip_serializing)]
+    #[ts(skip)]
     pub max_diff_kb: u64,
     /// The endpoint's models as listed in the window; `model` is the one that reviews.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ApiModel>,
 }
 
 /// One model of an API endpoint.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApiModel {
     pub id: String,
     /// Context length in tokens; 0 = not known (the engine finds out by itself).
-    #[serde(skip_serializing_if = "is_zero_u64")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub context: u64,
     /// What the window shows; empty = the id.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
 }
 
