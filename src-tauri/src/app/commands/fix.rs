@@ -57,7 +57,7 @@ pub(crate) fn open_terminal(cmdline: &str, env: &[(String, String)]) -> std::io:
             &["xterm", "-e", "sh", "-c"],
         ];
         for t in tries {
-            if util::which(t[0]).is_some() {
+            if crate::util::which(t[0]).is_some() {
                 return std::process::Command::new(t[0])
                     .args(&t[1..])
                     .arg(&script)
