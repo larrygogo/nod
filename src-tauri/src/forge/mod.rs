@@ -7,6 +7,7 @@ pub mod gitee;
 pub mod github;
 pub mod github_auth;
 pub mod http;
+pub mod registry;
 
 use std::collections::{HashMap, HashSet};
 
@@ -259,11 +260,9 @@ pub fn resolve(
     let host_of = |a: &crate::config::ForgeAccount| {
         let u = a.url.trim();
         if u.is_empty() {
-            match a.kind.as_str() {
-                "github" => "github.com".to_string(),
-                "gitee" => "gitee.com".to_string(),
-                _ => String::new(),
-            }
+            registry::builtin(&a.kind)
+                .map(|b| b.default_host.to_string())
+                .unwrap_or_default()
         } else {
             u.trim_start_matches("https://")
                 .trim_start_matches("http://")
@@ -300,13 +299,10 @@ pub fn make(
     cfg: &crate::config::Config,
 ) -> anyhow::Result<std::sync::Arc<dyn Forge>> {
     use std::sync::Arc;
+    if let Some(b) = registry::builtin(&acc.kind) {
+        return Ok((b.make)(acc, cfg));
+    }
     Ok(match acc.kind.as_str() {
-        "github" => Arc::new(github::Gh::new(acc)),
-        "gitee" => Arc::new(
-            gitee::Gitee::new(&acc.url, &acc.token())
-                .with_scope(&cfg.scope.repos, &cfg.scope.exclude_repos),
-        ),
-        "gitea" => Arc::new(gitea::Gitea::new(&acc.url, &acc.token())),
         k if k.starts_with("ext:") => Arc::new(external::ExternalForge::new(acc)?),
         k => return Err(anyhow!("unknown code host kind {k:?}")),
     })

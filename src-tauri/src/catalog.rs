@@ -7,37 +7,11 @@ use crate::plugins::form::{b, f, p, Field, Plugin, L};
 pub fn catalog(lang: &str) -> Vec<Plugin> {
     let l = L(lang);
     let zh = lang != "en";
-    let mut v = vec![
-        // ------------------------------------------------------------ code hosts
-        p("github", "forge", "GitHub",
-          l.t("一键登录，以你的身份审查。也可以填个人访问令牌。", "Sign in with one click; Nod reviews as you. A personal access token works too."),
-          "github",
-          vec![
-              f("url", l.t("Enterprise 地址", "Enterprise address"), "text").ph(&l.t("github.com 留空", "empty for github.com")).opt(),
-              f("settings.client_id", l.t("Enterprise Client ID", "Enterprise client ID"), "text").ph("Ov23li…").opt(),
-              f("token", l.t("个人访问令牌", "Personal access token"), "password").ph("ghp_…")
-                  .help(l.t("填了就不用登录。需要 repo 权限。", "Replaces the sign-in. Needs the repo scope.")).opt(),
-          ],
-          vec![], "https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/authorizing-oauth-apps"),
-        p("gitee", "forge", "Gitee",
-          l.t("用私人令牌连接 Gitee。", "Connects to Gitee with a personal access token."),
-          "gitee",
-          vec![
-              f("token", l.t("私人令牌", "Personal access token"), "password")
-                  .help(l.t("在「设置 → 私人令牌」生成，勾选 user_info、projects、pull_requests。", "Generate it under Settings → Personal access tokens with user_info, projects and pull_requests.")),
-              f("url", l.t("地址", "Address"), "text").ph("https://gitee.com"),
-          ],
-          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain")), b("warn", l.t("approve 后无法撤回", "Approvals cannot be withdrawn"))], &l.doc("forges")),
-        p("gitea", "forge", "Gitea / Forgejo",
-          l.t("自建 Gitea / Forgejo（含 Codeberg），需要访问令牌。", "Connects to self-hosted Gitea or Forgejo, or Codeberg, with an access token."),
-          "gitea",
-          vec![
-              f("url", l.t("地址", "Address"), "text").ph("https://gitea.example.com"),
-              f("token", l.t("访问令牌", "Access token"), "password")
-                  .help(l.t("在「设置 → 应用」创建，权限勾选 read:user、write:repository、write:issue。", "Create it under Settings → Applications with read:user, write:repository and write:issue.")),
-          ],
-          vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &l.doc("forges")),
-    ];
+    // ------------------------------------------------------------ code hosts
+    let mut v: Vec<Plugin> = crate::forge::registry::BUILTIN
+        .iter()
+        .map(|c| (c.plugin)(&l))
+        .collect();
     // ------------------------------------------------------------ review engines
     v.extend(
         crate::reviewer::registry::BUILTIN

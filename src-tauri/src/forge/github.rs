@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 
 use super::github_auth::{Hosts, Session, SIGNIN_REQUIRED};
 use super::http::{basic, enc};
+use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Remote};
+use crate::plugins::form::{f, p, Plugin, L};
 use crate::util::now;
 
 pub struct Gh {
@@ -728,6 +730,56 @@ impl Forge for Gh {
             header: Some(basic("x-access-token", &self.token()?)),
         })
     }
+}
+
+// ------------------------------------------------------------ registry
+
+/// GitHub, for the registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "github",
+    name: "GitHub",
+    default_host: "github.com",
+    make: |acc, _cfg| std::sync::Arc::new(Gh::new(acc)),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p(
+        "github",
+        "forge",
+        "GitHub",
+        l.t(
+            "一键登录，以你的身份审查。也可以填个人访问令牌。",
+            "Sign in with one click; Nod reviews as you. A personal access token works too.",
+        ),
+        "github",
+        vec![
+            f("url", l.t("Enterprise 地址", "Enterprise address"), "text")
+                .ph(&l.t("github.com 留空", "empty for github.com"))
+                .opt(),
+            f(
+                "settings.client_id",
+                l.t("Enterprise Client ID", "Enterprise client ID"),
+                "text",
+            )
+            .ph("Ov23li…")
+            .opt(),
+            f(
+                "token",
+                l.t("个人访问令牌", "Personal access token"),
+                "password",
+            )
+            .ph("ghp_…")
+            .help(l.t(
+                "填了就不用登录。需要 repo 权限。",
+                "Replaces the sign-in. Needs the repo scope.",
+            ))
+            .opt(),
+        ],
+        vec![],
+        "https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/authorizing-oauth-apps",
+    )
 }
 
 #[cfg(test)]

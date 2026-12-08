@@ -304,12 +304,7 @@ pub use registry::{configured_model, engine_named};
 
 /// Display name of the code host, for the prompt.
 pub fn platform(kind: &str) -> &'static str {
-    match kind {
-        "gitee" => "Gitee",
-        "gitea" => "Gitea",
-        "github" => "GitHub",
-        _ => "Git",
-    }
+    crate::forge::registry::builtin(kind).map_or("Git", |b| b.name)
 }
 
 /// Picks the engine for each pull request (per-repository rules, then the default) and runs it on the shared
