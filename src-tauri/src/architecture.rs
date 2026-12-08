@@ -1,0 +1,405 @@
+//! The direction of dependencies between Nod's modules, checked on every `cargo test`: the window shell (app, tray,
+//! update) sits on top and is the only part that knows Tauri; storage, keychain and settings sit at the bottom and do
+//! not reach up. A dependency is a `crate::x` (or `super::…` up to the crate root) in code that is not test code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The window shell: only these may use Tauri.
+const SHELL: [&str; 3] = ["app", "tray", "update"];
+
+/// Functions of Tauri plugin crates that need no running app (no window, no app handle), allowed outside the shell:
+/// (module, path). Desktop notifications open the PR when clicked, in the reviewing process.
+const TAURI_HELPERS: [(&str, &str); 1] = [("osnotify", "tauri_plugin_opener::open_url")];
+
+/// Dependencies that must not exist: (from, to). Lower layers must not reach up.
+const FORBIDDEN: [(&str, &str); 8] = [
+    // storage keeps raw JSON; it does not know what a review record is
+    ("db", "engine"),
+    // the keychain is the bottom layer: settings use it, not the other way round
+    ("secrets", "config"),
+    ("secrets", "plugins"),
+    ("config", "plugins"),
+    ("config", "vault"),
+    // code hosts are told what to do; they do not drive the reviewing process
+    ("forge", "supervisor"),
+    // only the shell itself reaches the shell (below, as a rule for every module)
+    ("update", "app"),
+    ("rename", "app"),
+];
+
+/// Source with comments, string and char literals emptied, so braces and paths in them do not count.
+fn code_only(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'r' && matches!(b.get(i + 1), Some(b'"') | Some(b'#')) && !ident_byte(b, i)
+        {
+            // raw string r"…" / r#"…"#
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while b.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                out.push(c as char);
+                i += 1;
+                continue;
+            }
+            j += 1;
+            loop {
+                if j >= b.len() {
+                    break;
+                }
+                if b[j] == b'"' && (0..hashes).all(|k| b.get(j + 1 + k) == Some(&b'#')) {
+                    j += 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            out.push_str("\"\"");
+            i = j;
+        } else if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push_str("\"\"");
+        } else if c == b'\'' && b.get(i + 2) == Some(&b'\'') {
+            out.push_str("' '");
+            i += 3;
+        } else if c == b'\'' && b.get(i + 1) == Some(&b'\\') {
+            // '\n', '\'', '\u{…}': the escaped character, then up to the closing quote
+            let mut j = i + 3;
+            while j < b.len() && b[j] != b'\'' {
+                j += 1;
+            }
+            out.push_str("' '");
+            i = j + 1;
+        } else {
+            // copy one UTF-8 character
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn ident_byte(b: &[u8], i: usize) -> bool {
+    i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')
+}
+
+/// `code` without the items marked `#[cfg(test)]` (a test module, function or import).
+fn without_tests(code: &str) -> String {
+    let mut out = String::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        out.push_str(&rest[..at]);
+        let item = &rest[at..];
+        // the item ends at its first `;` outside braces, or at the brace closing its first `{`
+        let mut depth = 0;
+        let mut end = item.len();
+        for (k, ch) in item.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k + 1;
+                        break;
+                    }
+                }
+                ';' if depth == 0 => {
+                    end = k + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &item[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `a::b::c` at the start of `s` (stops at `{`, `(`, `<`, a space…).
+fn path_at(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let id = ident_at(rest);
+        out.push_str(id);
+        rest = &rest[id.len()..];
+        match rest.strip_prefix("::") {
+            Some(r) if !ident_at(r).is_empty() => {
+                out.push_str("::");
+                rest = r;
+            }
+            _ => return out,
+        }
+    }
+}
+
+fn ident_at(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// The top-level modules `code` names. `path` is the file's module path (`["forge", "github"]`).
+fn uses(code: &str, path: &[String]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    // crate::x and crate::{x, y::z, …}
+    for (at, _) in code.match_indices("crate::") {
+        if at > 0 && code[..at].ends_with('$') {
+            continue; // `$crate::` in a macro: the macro's own module
+        }
+        let after = &code[at + "crate::".len()..];
+        if let Some(group) = after.strip_prefix('{') {
+            let mut depth = 0;
+            let mut start = true;
+            for (k, ch) in group.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => break,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => start = true,
+                    c if c.is_whitespace() => {}
+                    _ if start && depth == 0 => {
+                        found.insert(ident_at(&group[k..]).to_string());
+                        start = false;
+                    }
+                    _ => start = false,
+                }
+            }
+        } else {
+            found.insert(ident_at(after).to_string());
+        }
+    }
+    // super::super::x reaching the crate root from a nested module
+    for (at, _) in code.match_indices("super::") {
+        if at >= "super::".len() && code[..at].ends_with("super::") {
+            continue; // counted from the first `super::` of the chain
+        }
+        let mut n = 0;
+        let mut s = &code[at..];
+        while let Some(r) = s.strip_prefix("super::") {
+            n += 1;
+            s = r;
+        }
+        if n >= path.len() {
+            found.insert(ident_at(s).to_string());
+        }
+    }
+    found
+}
+
+struct Crate {
+    /// module -> the modules it uses (top-level, outside tests)
+    edges: BTreeMap<String, BTreeSet<String>>,
+    /// module -> the Tauri paths it uses
+    tauri: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn read_crate() -> Crate {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+    let mut modules = BTreeSet::new();
+    let mut test_only = BTreeSet::new();
+    let mut prev_test = false;
+    for line in main.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("mod ").and_then(|s| s.strip_suffix(';')) {
+            if prev_test {
+                test_only.insert(name.to_string());
+            } else {
+                modules.insert(name.to_string());
+            }
+        }
+        prev_test = line == "#[cfg(test)]";
+    }
+    let mut c = Crate {
+        edges: BTreeMap::new(),
+        tauri: BTreeMap::new(),
+    };
+    let mut files = vec![];
+    let mut dirs = vec![src.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                files.push(p);
+            }
+        }
+    }
+    for p in files {
+        let rel = p.strip_prefix(&src).unwrap().with_extension("");
+        let mut path: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if path.last().is_some_and(|l| l == "mod") {
+            path.pop();
+        }
+        let top = path[0].clone();
+        if !modules.contains(&top) {
+            continue; // main.rs, test-only modules
+        }
+        let code = without_tests(&code_only(&std::fs::read_to_string(&p).unwrap()));
+        let deps = c.edges.entry(top.clone()).or_default();
+        for d in uses(&code, &path) {
+            if d != top && modules.contains(&d) {
+                deps.insert(d);
+            }
+        }
+        for (at, _) in code.match_indices("tauri") {
+            let before = code[..at].chars().last();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let path = path_at(&code[at..]);
+            if path.starts_with("tauri::") || path.starts_with("tauri_plugin") {
+                c.tauri.entry(top.clone()).or_default().insert(path);
+            }
+        }
+    }
+    assert!(c.edges.len() > 20, "found only {:?}", c.edges.keys());
+    c
+}
+
+/// The groups of modules that depend on each other in a circle.
+fn cycles(edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<BTreeSet<String>> {
+    let reach = |from: &str| {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![from.to_string()];
+        while let Some(m) = todo.pop() {
+            for d in edges.get(&m).into_iter().flatten() {
+                if seen.insert(d.clone()) {
+                    todo.push(d.clone());
+                }
+            }
+        }
+        seen
+    };
+    let mut groups: Vec<BTreeSet<String>> = vec![];
+    for m in edges.keys() {
+        if groups.iter().any(|g| g.contains(m)) {
+            continue;
+        }
+        let from_m = reach(m);
+        if !from_m.contains(m) {
+            continue;
+        }
+        let g: BTreeSet<String> = from_m
+            .into_iter()
+            .filter(|o| reach(o).contains(m))
+            .collect();
+        groups.push(g);
+    }
+    groups
+}
+
+#[test]
+fn lower_layers_do_not_reach_up() {
+    let c = read_crate();
+    let mut bad = vec![];
+    for (from, to) in FORBIDDEN {
+        if c.edges.get(from).is_some_and(|d| d.contains(to)) {
+            bad.push(format!("{from} -> {to}"));
+        }
+    }
+    // nothing but the shell reaches the shell; nothing at all reaches `app`
+    for (from, deps) in &c.edges {
+        for to in deps {
+            let into_shell = SHELL.contains(&to.as_str()) && from != "app";
+            if into_shell && !bad.contains(&format!("{from} -> {to}")) {
+                bad.push(format!("{from} -> {to}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "dependencies against the layering: {bad:?}");
+}
+
+#[test]
+fn no_modules_depend_on_each_other_in_a_circle() {
+    let c = read_crate();
+    let groups = cycles(&c.edges);
+    assert!(
+        groups.is_empty(),
+        "modules in a dependency circle: {groups:?}"
+    );
+}
+
+#[test]
+fn only_the_window_shell_knows_tauri() {
+    let c = read_crate();
+    let outside: Vec<_> = c
+        .tauri
+        .iter()
+        .filter(|(m, _)| !SHELL.contains(&m.as_str()))
+        .flat_map(|(m, paths)| paths.iter().map(move |p| (m.as_str(), p.as_str())))
+        .filter(|used| !TAURI_HELPERS.contains(used))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "Tauri used outside the window shell: {outside:?}"
+    );
+    assert!(
+        c.tauri.contains_key("app"),
+        "the scan no longer sees Tauri in app: {:?}",
+        c.tauri
+    );
+}
+
+#[test]
+fn the_scanner_reads_paths_the_way_rust_does() {
+    let code = code_only(
+        r##"use crate::{config::{self, Config}, db};
+// crate::engine in a comment
+let s = "crate::vault in a string"; let r = r#"crate::secrets"#;
+use super::super::record::Entry;
+macro_rules! m { () => { $crate::util::log() } }
+#[cfg(test)]
+mod tests { use crate::forge; }
+#[cfg(test)]
+use crate::worker;
+"##,
+    );
+    let code = without_tests(&code);
+    let got = uses(&code, &["notify".into(), "feishu".into()]);
+    let want: BTreeSet<String> = ["config", "db", "record"].map(String::from).into();
+    assert_eq!(got, want);
+    // from forge/mod.rs one `super::` is already the crate root
+    assert!(uses("super::paths::x()", &["forge".into()]).contains("paths"));
+    assert!(!uses("super::http::get()", &["forge".into(), "github".into()]).contains("http"));
+}

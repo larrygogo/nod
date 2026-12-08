@@ -6,6 +6,8 @@
 
 mod app;
 #[cfg(test)]
+mod architecture;
+#[cfg(test)]
 mod bindings;
 mod catalog;
 mod config;
