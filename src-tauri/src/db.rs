@@ -15,8 +15,9 @@ use std::time::Duration;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::engine::Entry;
 use crate::paths;
+#[cfg(test)]
+use crate::record::{parse_entry, Entry};
 
 /// The app's database. Tests get one of their own, never the installation's.
 pub fn path() -> PathBuf {
@@ -132,13 +133,24 @@ pub fn save_config_text(text: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- PRs
 
-/// One stored PR, ignoring null fields (written by other versions) instead of failing on them.
-pub fn parse_entry(text: &str) -> Result<Entry> {
-    let mut v: serde_json::Value = serde_json::from_str(text)?;
-    if let Some(o) = v.as_object_mut() {
-        o.retain(|_, x| !x.is_null());
-    }
-    Ok(serde_json::from_value(v)?)
+/// The PRs of a state.json from before the database, each as the JSON stored per PR. Null fields (written by other
+/// versions) are dropped, so reading the record later does not fail on them.
+fn state_entries(text: &str) -> Result<Vec<(String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(text)?;
+    let Some(prs) = v.get("prs").and_then(|p| p.as_object()) else {
+        return Ok(vec![]);
+    };
+    Ok(prs
+        .iter()
+        .filter(|(_, e)| e.is_object())
+        .map(|(k, e)| {
+            let mut e = e.clone();
+            if let Some(o) = e.as_object_mut() {
+                o.retain(|_, x| !x.is_null());
+            }
+            (k.clone(), e.to_string())
+        })
+        .collect())
 }
 
 /// An account's PRs as stored (JSON per PR); unreadable ones are skipped.
@@ -159,8 +171,8 @@ pub fn load_prs(c: &Connection, account: &str) -> Result<HashMap<String, Entry>>
         .collect())
 }
 
-/// Every account's PRs in the app's database.
-pub fn all_prs() -> Vec<(String, String, Entry)> {
+/// Every account's PRs in the app's database: (account, key, the record as stored).
+pub fn all_prs() -> Vec<(String, String, String)> {
     let Ok(c) = open() else { return vec![] };
     let Ok(mut st) = c.prepare("SELECT account, key, entry FROM prs") else {
         return vec![];
@@ -173,10 +185,7 @@ pub fn all_prs() -> Vec<(String, String, Entry)> {
         ))
     });
     match rows {
-        Ok(rows) => rows
-            .flatten()
-            .filter_map(|(a, k, e)| parse_entry(&e).ok().map(|e| (a, k, e)))
-            .collect(),
+        Ok(rows) => rows.flatten().collect(),
         Err(_) => vec![],
     }
 }
@@ -310,12 +319,7 @@ pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec
                     .clone()
                     .or_else(|| account_of(stem, "state"))
                     .unwrap();
-                let data = crate::engine::parse_state(&read())?;
-                let entries: Vec<(String, String)> = data
-                    .prs
-                    .iter()
-                    .map(|(k, e)| (k.clone(), serde_json::to_string(e).unwrap_or_default()))
-                    .collect();
+                let entries = state_entries(&read())?;
                 let changed: Vec<(&str, &str)> = entries
                     .iter()
                     .map(|(k, e)| (k.as_str(), e.as_str()))
@@ -461,5 +465,16 @@ mod tests {
         let a = load_prs(&c, "a").unwrap();
         assert_eq!((a.len(), a["o/r#1"].title.as_str()), (1, "y"));
         assert_eq!(load_prs(&c, "b").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn state_with_nulls_and_unknown_fields_loads() {
+        let s = state_entries(r#"{"prs":{"a/b#1":{"status":"posted","reasons":null,"event":null,"future_field":1,
+            "verdict":{"summary":"s","findings":[],"approve_recommended":true,"unable_reason":"","_meta":{"duration_s":3,"cost_usd":null}}}}}"#)
+            .unwrap();
+        assert_eq!(s.len(), 1);
+        let e = parse_entry(&s[0].1).unwrap();
+        assert_eq!(e.status, "posted");
+        assert!(e.reasons.is_empty() && e.extra.contains_key("future_field"));
     }
 }

@@ -38,7 +38,7 @@ pub fn old_dir(dir: &Path) -> Option<PathBuf> {
 
 /// What happened, for the log. `true` in the second value when the old app started at sign-in.
 pub fn run() -> (Vec<String>, bool) {
-    if crate::app::isolated() {
+    if paths::isolated() {
         return (vec![], false);
     }
     let (Some(old_cfg), Some(old_data)) =
@@ -103,7 +103,7 @@ pub fn carry_over(
     ));
     match crate::config::load_from(&new_cfg.join("config.toml"), false) {
         Ok(c) => {
-            let n = crate::secrets::copy_from(OLD, &c);
+            let n = crate::vault::copy_from(OLD, &c);
             msgs.push(format!(
                 "copied {n} stored secrets from the old keychain entry"
             ));

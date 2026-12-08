@@ -481,3 +481,30 @@ pub fn which(name: &str) -> Option<std::path::PathBuf> {
     }
     None
 }
+
+/// The environment a child process (a review engine, a plugin) runs with: everything except variables that look like credentials, minus `keep`
+/// (the engine's own login, e.g. OPENAI_API_KEY for Codex).
+pub fn safe_env(keep: &[&str]) -> std::collections::HashMap<String, String> {
+    let secret = |k: &str| {
+        let u = k.to_uppercase();
+        if keep.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+            return false;
+        }
+        [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "API_KEY",
+            "APIKEY",
+            "CREDENTIAL",
+        ]
+        .iter()
+        .any(|w| u.contains(w))
+            || [
+                "GH_", "GITHUB_", "GITLAB_", "GITEA_", "LARK", "FEISHU", "NOD_",
+            ]
+            .iter()
+            .any(|p| u.starts_with(p))
+    };
+    std::env::vars().filter(|(k, _)| !secret(k)).collect()
+}

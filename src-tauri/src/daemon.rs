@@ -145,7 +145,7 @@ impl Daemon {
     }
 
     /// Queue `pr` unless `ok` says no, checked under the store's lock so that nothing changes in between.
-    fn enqueue_if(&self, pr: Pr, ok: impl Fn(&crate::engine::Entry) -> bool) -> bool {
+    fn enqueue_if(&self, pr: Pr, ok: impl Fn(&crate::record::Entry) -> bool) -> bool {
         let key = pr.key();
         let (queued, superseded) = self.store().with(&key, |e| {
             if !ok(e) {
@@ -354,7 +354,7 @@ impl Daemon {
                 if let Some((engine, model)) = pick.clone() {
                     // asked for by name: reviewed again with it even when this commit was reviewed already
                     force = true;
-                    let p = crate::engine::Pick {
+                    let p = crate::record::Pick {
                         engine,
                         model,
                         sha: pr.head.clone(),
@@ -602,8 +602,8 @@ enum Outage {
 
 /// Whether a failed poll is worth a notification now, keeping track of how long the network has been failing.
 fn alert_for(raw: &str, offline_since: &mut Option<f64>, at: f64) -> Option<Outage> {
-    let limited = crate::supervisor::is_rate_limited(raw);
-    if !limited && !crate::supervisor::is_network(raw) {
+    let limited = crate::forge::is_rate_limited(raw);
+    if !limited && !crate::forge::is_network(raw) {
         *offline_since = None;
         return Some(Outage::Other);
     }

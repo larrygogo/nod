@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::engine::Store;
 use crate::forge::resolve;
 use crate::{daemon, notify, util};
@@ -59,7 +59,7 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn run_worker() -> Result<()> {
-    let mut cfg = config::load()?;
+    let mut cfg = crate::vault::load()?;
     // Development aid (see CONTRIBUTING.md): review but never write to GitHub or send notifications.
     cfg.dry_run = std::env::var("NOD_DRY_RUN").is_ok_and(|v| v == "1");
     daemon::run(cfg)
@@ -67,7 +67,7 @@ fn run_worker() -> Result<()> {
 
 /// Review one PR as the worker would, but write nothing to GitHub and keep the result apart from the real state.
 fn dry_run(pr: &str) -> Result<()> {
-    let mut cfg: Config = config::load()?;
+    let mut cfg: Config = crate::vault::load()?;
     cfg.dry_run = true;
     let (acc, repo, n) = resolve(&cfg, pr)?;
     let mut engine = daemon::build_engine(cfg, &acc, Store::open(None, "dry-run")?)?;

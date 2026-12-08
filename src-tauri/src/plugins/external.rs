@@ -199,7 +199,7 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear()
-            .envs(crate::reviewer::safe_env(&[]));
+            .envs(crate::util::safe_env(&[]));
         crate::util::hide(&mut cmd);
         let mut child = cmd
             .spawn()

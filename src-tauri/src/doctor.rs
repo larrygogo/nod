@@ -160,7 +160,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
             ),
             Err(e) => {
                 let msg = format!("{e:#}");
-                let fix = if crate::supervisor::is_network(&msg) {
+                let fix = if crate::forge::is_network(&msg) {
                     (
                         "连不上 GitHub，检查网络后重试",
                         "Cannot reach GitHub; check the network, then check again",
@@ -222,7 +222,7 @@ fn github_check(c: &mut Ctx, acc: &ForgeAccount) {
         Ok(me) => me,
         Err(e) => {
             let msg = format!("{e:#}");
-            let (detail, fix) = if crate::supervisor::is_network(&msg) {
+            let (detail, fix) = if crate::forge::is_network(&msg) {
                 (
                     crate::util::truncate(&msg, 200),
                     (
@@ -415,7 +415,7 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let network = crate::supervisor::is_network(&msg);
+            let network = crate::forge::is_network(&msg);
             let ch = c.push(
                 id,
                 (name, name),

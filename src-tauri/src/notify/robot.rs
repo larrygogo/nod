@@ -15,9 +15,9 @@ use sha2::Sha256;
 use super::system::SystemNotifier;
 use super::Notifier;
 use crate::config::{Config, Robot};
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::t;
+use crate::record::Entry;
 use crate::util::now;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

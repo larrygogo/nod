@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 
 use crate::config::{AlwaysRule, Config};
 use crate::daemon::Daemon;
-use crate::engine::{Engine, Entry, Round, Store};
+use crate::engine::{Engine, Store};
 use crate::forge::{DiffLines, Forge, Pr, PrStatus};
 use crate::notify::{ClickIds, Notifier};
+use crate::record::{Entry, Round};
 use crate::review::tests::{clean, finding};
 use crate::review::Verdict;
 use crate::reviewer::Reviewer;
@@ -1183,16 +1184,6 @@ fn a_restart_mid_review_does_not_use_up_an_attempt() {
         ("retry", 1),
         "retries instead of giving up"
     );
-}
-
-#[test]
-fn state_with_nulls_and_unknown_fields_loads() {
-    let s = crate::engine::parse_state(r#"{"prs":{"a/b#1":{"status":"posted","reasons":null,"event":null,"future_field":1,
-        "verdict":{"summary":"s","findings":[],"approve_recommended":true,"unable_reason":"","_meta":{"duration_s":3,"cost_usd":null}}}}}"#)
-        .unwrap();
-    let e = &s.prs["a/b#1"];
-    assert_eq!(e.status, "posted");
-    assert!(e.reasons.is_empty() && e.extra.contains_key("future_field"));
 }
 
 /// Regression (found in review): a commit pushed while an older one is being reviewed must not receive the old

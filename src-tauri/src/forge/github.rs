@@ -113,7 +113,7 @@ pub fn client_id(acc: &crate::config::ForgeAccount) -> String {
 
 impl Gh {
     pub fn new(acc: &crate::config::ForgeAccount) -> Gh {
-        let pat = crate::secrets::forge_token(acc);
+        let pat = acc.token();
         Gh {
             session: super::github_auth::shared(&acc.id, Hosts::new(&acc.url), &client_id(acc)),
             pat: Some(pat.trim().to_string()).filter(|t| !t.is_empty()),
@@ -354,7 +354,7 @@ impl Gh {
             Ok(p) => p,
             Err(e) => {
                 let m = e.to_string();
-                if m.starts_with(RATE_LIMITED) || crate::supervisor::is_network(&m) {
+                if m.starts_with(RATE_LIMITED) || crate::forge::is_network(&m) {
                     return Err(e);
                 }
                 crate::warn!(
@@ -946,7 +946,7 @@ mod tests {
             e.starts_with(RATE_LIMITED) && e.contains("secondary rate limit"),
             "{e}"
         );
-        assert!(crate::supervisor::is_rate_limited(&e));
+        assert!(crate::forge::is_rate_limited(&e));
         // asked again during the pause: GitHub is not
         let e = g.ci_state(&pr()).unwrap_err().to_string();
         assert!(e.starts_with(RATE_LIMITED), "{e}");
@@ -1048,7 +1048,7 @@ mod tests {
         let f2 = fake::serve(vec![("POST /graphql", 200, json!({"data": {"repository": null}, "errors": [{"message": "Could not resolve to a Repository"}]}).to_string())]);
         let e = gh(&f2, "t3b").pr_status("o/r", 3).unwrap_err().to_string();
         assert!(
-            e.contains("not found") && !crate::supervisor::is_network(&e),
+            e.contains("not found") && !crate::forge::is_network(&e),
             "{e}"
         );
     }

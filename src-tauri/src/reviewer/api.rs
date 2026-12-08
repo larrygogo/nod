@@ -2142,7 +2142,7 @@ Connection: close
             ),
         )
         .unwrap();
-        let cfg = crate::config::load().unwrap();
+        let cfg = crate::vault::load().unwrap();
         if let Ok(kb) = std::env::var("NOD_LIVE_KB") {
             START_WINDOW.with(|w| w.set(kb.parse::<usize>().unwrap() * 1024));
         }

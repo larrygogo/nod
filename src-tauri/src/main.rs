@@ -20,6 +20,7 @@ mod notify;
 mod osnotify;
 mod paths;
 mod plugins;
+mod record;
 mod rename;
 mod review;
 mod reviewer;
@@ -28,6 +29,7 @@ mod supervisor;
 mod tray;
 mod update;
 mod util;
+mod vault;
 mod worker;
 
 fn main() {

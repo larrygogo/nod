@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 
 use super::{ClickIds, Notifier, OnAction};
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::{reason_text, t, tf};
+use crate::record::Entry;
 use crate::util::{hhmm, now, truncate};
 
 pub struct FeishuClient {
@@ -633,7 +633,7 @@ impl Notifier for FeishuNotifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Note;
+    use crate::record::Note;
     use crate::review::tests::{clean, finding};
 
     fn st() -> PrStatus {

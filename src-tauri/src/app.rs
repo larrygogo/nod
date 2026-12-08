@@ -10,10 +10,10 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 use crate::config::{self, Config};
-use crate::engine::Entry;
 use crate::i18n::reason_text;
+use crate::record::Entry;
 use crate::supervisor::{self, Status, Supervisor};
-use crate::{doctor, legacy, migrate, osnotify, paths, secrets, tray, util, worker};
+use crate::{doctor, legacy, migrate, osnotify, paths, tray, util, worker};
 
 /// Started at login: stay in the tray.
 pub const ARG_HIDDEN: &str = "--hidden";
@@ -74,22 +74,14 @@ fn quit(app: &AppHandle) {
     app.exit(0);
 }
 
-/// Stop the background worker (its running reviews are re-queued when it starts again).
-pub fn stop_worker(app: &AppHandle) {
-    app.state::<AppState>().sup.stop();
-}
-
-pub fn start_worker(app: &AppHandle) {
-    app.state::<AppState>().sup.start();
-}
-
 pub fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "open" => show_main(app),
         "update" => {
             let a = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = crate::update::install(&a).await {
+                let sup = a.state::<AppState>().sup.clone();
+                if let Err(e) = crate::update::install(&a, &sup).await {
                     crate::osnotify::show("Nod", &e, "");
                 }
             });
@@ -308,7 +300,7 @@ fn overview(app: AppHandle, state: State<AppState>) -> Overview {
 fn get_config() -> Value {
     match config::load_saved(false) {
         Ok(c) => {
-            json!({"config": secrets::redacted(&c), "secrets": secrets::present(&c), "error": null})
+            json!({"config": crate::vault::redacted(&c), "secrets": crate::vault::present(&c), "error": null})
         }
         Err(e) => json!({"config": Config::default(), "secrets": {}, "error": format!("{e:#}")}),
     }
@@ -320,7 +312,7 @@ fn from_window(v: Value, clear: &[String]) -> Result<Config, String> {
     let mut c: Config = serde_json::from_value(v).map_err(|e| e.to_string())?;
     c.upgrade();
     let current = config::load_saved(false).unwrap_or_default();
-    secrets::keep_unchanged(&mut c, &current, clear);
+    crate::vault::keep_unchanged(&mut c, &current, clear);
     Ok(c)
 }
 
@@ -328,7 +320,7 @@ fn from_window(v: Value, clear: &[String]) -> Result<Config, String> {
 /// does not hold it.
 fn feishu_app(cfg: Value, clear: &[String]) -> Result<(String, String, String), String> {
     let mut c = from_window(cfg, clear)?;
-    secrets::hydrate(&mut c);
+    crate::vault::hydrate(&mut c);
     let f = &c.notify.feishu;
     let domain = if f.domain.trim().is_empty() {
         "https://open.feishu.cn".to_string()
@@ -527,7 +519,7 @@ async fn save_config(
     let c = parse_config(cfg, &clear.unwrap_or_default())?;
     let previous = config::load_saved(false).unwrap_or_default();
     back_up_broken_config();
-    let (disk, kept) = secrets::stash(&c, &previous);
+    let (disk, kept) = crate::vault::stash(&c, &previous);
     config::save(&disk).map_err(|e| format!("{e:#}"))?;
     // a removed GitHub account takes its sign-in with it (re-adding the same id must not revive it)
     let ids: Vec<String> = c.accounts().into_iter().map(|a| a.id).collect();
@@ -570,10 +562,10 @@ fn export_config() -> Result<String, String> {
 async fn import_config(state: State<'_, AppState>, text: String) -> Result<Vec<String>, String> {
     let mut c = config::parse(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{e:#}"))?;
     let previous = config::load_saved(false).unwrap_or_default();
-    secrets::keep_unchanged(&mut c, &previous, &[]);
+    crate::vault::keep_unchanged(&mut c, &previous, &[]);
     let c = c.validate().map_err(|e| format!("{e:#}"))?;
     back_up_broken_config();
-    let (disk, kept) = secrets::stash(&c, &previous);
+    let (disk, kept) = crate::vault::stash(&c, &previous);
     config::save(&disk).map_err(|e| format!("{e:#}"))?;
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
@@ -740,7 +732,7 @@ async fn engine_models(
     clear: Option<Vec<String>>,
 ) -> Result<crate::reviewer::models::Listed, String> {
     let mut c = from_window(cfg, &clear.unwrap_or_default())?;
-    secrets::hydrate(&mut c);
+    crate::vault::hydrate(&mut c);
     tauri::async_runtime::spawn_blocking(move || crate::reviewer::models::refresh(&c, &engine))
         .await
         .map_err(|e| e.to_string())
@@ -949,16 +941,9 @@ async fn restart_worker(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Whether this copy runs against scratch directories (development); it must not touch the real installation.
-pub fn isolated() -> bool {
-    ["NOD_HOME", "NOD_CONFIG_DIR"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
-}
-
 #[tauri::command]
 fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
-    if isolated() {
+    if paths::isolated() {
         // the login entry is shared with the installed copy: turning it on would start this copy against the real
         // installation, turning it off would remove the installed copy's entry
         return Err(
@@ -1018,8 +1003,9 @@ async fn check_update(app: AppHandle) -> crate::update::State {
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
-    crate::update::install(&app).await
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let sup = state.sup.clone();
+    crate::update::install(&app, &sup).await
 }
 
 #[tauri::command]
@@ -1414,7 +1400,7 @@ pub fn run(hidden: bool) {
     let mut builder = tauri::Builder::default();
     // A side-by-side development instance (scratch directories) must not hand itself over to the installed app.
     // Its reviewing still cannot overlap: each data directory has its own lock.
-    if !isolated() {
+    if !paths::isolated() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app)
         }));
@@ -1485,7 +1471,7 @@ pub fn run(hidden: bool) {
             let handle = app.handle().clone();
             let t = tray::build(&handle, &lang())?;
             status_loop(handle.clone(), t);
-            if !isolated() {
+            if !paths::isolated() {
                 crate::update::start(handle.clone());
             }
             // Remove the command-line edition's service (it holds the lock), then start reviewing.
@@ -1494,7 +1480,7 @@ pub fn run(hidden: bool) {
                     Ok(msgs) => {
                         // The old service started reviewing at sign-in; users who upgrade skip the setup (they are
                         // configured), so keep that behaviour by turning start-at-sign-in on in its place.
-                        if !msgs.is_empty() && !isolated() {
+                        if !msgs.is_empty() && !paths::isolated() {
                             match handle.autolaunch().enable() {
                                 Ok(()) => crate::info!("legacy: start at sign-in turned on in place of the old service"),
                                 Err(e) => crate::warn!("legacy: could not turn on start at sign-in: {e}"),

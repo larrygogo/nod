@@ -1,6 +1,7 @@
 //! Notification channels: `system` (desktop notifications), `feishu` (interactive cards), `webhook` (JSON events),
 //! `dingtalk` / `wecom` / `slack` (chat robots) and external plugins. Several can be on at once.
 
+pub mod external;
 pub mod feishu;
 pub mod feishu_auth;
 pub mod feishu_ws;
@@ -14,8 +15,8 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
+use crate::record::Entry;
 
 /// Who clicked, and on which message (from the Feishu callback).
 #[derive(Debug, Clone, Default)]
@@ -70,9 +71,7 @@ pub fn make_one(cfg: &Config, me: &str, channel: &str) -> Result<Arc<dyn Notifie
         "dingtalk" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::DingTalk)),
         "wecom" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::WeCom)),
         "slack" => Arc::new(robot::RobotNotifier::new(cfg, robot::Kind::Slack)),
-        c if c.starts_with("ext:") => {
-            Arc::new(crate::plugins::ExternalNotifier::new(cfg, &c[4..])?)
-        }
+        c if c.starts_with("ext:") => Arc::new(external::ExternalNotifier::new(cfg, &c[4..])?),
         "none" => Arc::new(NoNotify),
         c => bail!("unknown notification channel {c:?}"),
     })

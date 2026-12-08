@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::engine::Entry;
+use crate::forge::{is_network, is_rate_limited};
+use crate::record::Entry;
 use crate::util::now;
 use crate::{config, worker};
 
@@ -54,34 +55,6 @@ pub struct Status {
     pub action: Option<&'static str>,
     pub last_poll: f64,
     pub active: usize,
-}
-
-/// Whether an error is a network hiccup that the next poll may well not have.
-/// GitHub asked to slow down (its secondary limit, or the hourly allowance used up): Nod pauses and carries on by
-/// itself, nothing to fix.
-pub fn is_rate_limited(raw: &str) -> bool {
-    let r = raw.to_lowercase();
-    raw.contains(crate::forge::github::RATE_LIMITED)
-        || r.contains("secondary rate limit")
-        || r.contains("api rate limit exceeded")
-}
-
-pub fn is_network(raw: &str) -> bool {
-    let r = raw.to_lowercase();
-    [
-        "timeout",
-        "timed out",
-        "eof",
-        "connection",
-        "dial tcp",
-        "tls",
-        "network",
-        "resolve",
-        "no such host",
-        "cannot reach github",
-    ]
-    .iter()
-    .any(|k| r.contains(k))
 }
 
 /// A plain explanation of a worker error, and the fix the window can offer.
@@ -475,10 +448,10 @@ pub fn load_all() -> Vec<((String, String), String, Entry)> {
         cfg.accounts().into_iter().map(|a| (a.id, a.kind)).collect();
     crate::db::all_prs()
         .into_iter()
-        .filter_map(|(acc, k, e)| {
-            kinds
-                .get(&acc)
-                .map(|kind| ((acc.clone(), kind.clone()), k, e))
+        .filter_map(|(acc, k, text)| {
+            let kind = kinds.get(&acc)?.clone();
+            let e = crate::record::parse_entry(&text).ok()?;
+            Some(((acc, kind), k, e))
         })
         .collect()
 }

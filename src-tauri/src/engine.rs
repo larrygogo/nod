@@ -12,292 +12,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::forge::{split_key as parse_key, Forge, Pr, PrStatus};
 use crate::i18n::{t, tf, NON_QUALITY_REASONS};
 use crate::notify::Notifier;
+use crate::record::{Entry, Note, Round, StateData};
 use crate::review::{self, Verdict};
 use crate::reviewer::Reviewer;
 use crate::util::{self, now, truncate};
 use crate::{error, info, paths, warn};
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Note {
-    pub kind: String,
-    pub text: String,
-}
-
-/// One review of one commit, as the window lists them: what was found and what went up to the code host.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Round {
-    pub sha: String,
-    /// When the verdict came (or the approval, for one given without a review).
-    pub at: f64,
-    pub engine: String,
-    pub summary: String,
-    pub findings: Vec<review::Finding>,
-    /// The comments posted ahead of an approval that waited for CI.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment_url: Option<String>,
-    /// What was posted as the outcome (APPROVE / COMMENT), and where; none = nothing went up for this round.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// The approval was "Approve now" (you), not Nod's rules.
-    pub direct: bool,
-    /// The approval was withdrawn later.
-    pub withdrawn: bool,
-    /// The model the engine reviewed with; for a failed round, the one it was set to use (empty = its default).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub model: String,
-    /// The review gave no verdict: why. Retries that fail the same way on the same commit and engine fold into one
-    /// round, counted by `tries`, so failures do not push the reviews that worked out of the kept history.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub tries: u32,
-}
-
-/// An engine (and model) someone picked for reviewing one commit of a PR.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Pick {
-    pub engine: String,
-    /// Empty: the engine's own setting.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub model: String,
-    /// The commit it was picked for: a newer one goes back to the usual engines.
-    pub sha: String,
-}
-
-/// Rounds kept per PR (the oldest go first).
-const ROUNDS_KEPT: usize = 20;
-
-/// One PR's record. Unknown fields are kept so older/newer versions can share a state file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Entry {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub status: String,
-    /// The engine (and its model, "" = the engine's own default) reviewing now, while the status is "reviewing".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub running: Option<(String, String)>,
-    /// The engine picked for reviewing `pick.sha` by hand, if one was.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pick: Option<Pick>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub sha: String,
-    pub title: String,
-    pub url: String,
-    pub author: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verdict: Option<Verdict>,
-    /// The commit `verdict` was produced for. A verdict is only ever posted for exactly this commit.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub verdict_sha: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reasons: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<Note>,
-    pub attempts: u32,
-    pub post_attempts: u32,
-    /// Times the engine said it is out of quota (or rate limited) for this commit. These do not use up attempts.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub waits: u32,
-    /// The commit whose review comments are already on the code host, posted while the approval waits for CI.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub comment_sha: String,
-    /// While waiting for CI: when Nod stops waiting (unix seconds).
-    #[serde(skip_serializing_if = "is_zero_f")]
-    pub ci_deadline: f64,
-    /// A retry waits until this time (unix seconds); 0 = may run now.
-    #[serde(skip_serializing_if = "is_zero_f")]
-    pub retry_at: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub queued_at: f64,
-    pub started_at: f64,
-    pub reviewed_at: f64,
-    pub posted_at: f64,
-    pub direct_at: f64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub approve_ids: Vec<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub direct_approve_id: Option<u64>,
-    pub aborted: bool,
-    pub aborted_review: bool,
-    pub direct_busy: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub action_msg: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub draft_sha: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_pr_status: Option<PrStatus>,
-    // notification bookkeeping
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub message_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub chat_id: String,
-    pub card_sent_at: f64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub card_sig: String,
-    pub card_final: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub webhook_sig: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dry_run_file: Option<String>,
-    /// Every review of this PR, oldest first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rounds: Vec<Round>,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-fn is_zero_f(n: &f64) -> bool {
-    *n == 0.0
-}
-
-impl Entry {
-    /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the
-    /// code host, so the PR can be merged on it. The window, the tray and the notification all call this "Approved".
-    pub fn earlier_approval_counts(&self) -> bool {
-        self.event.as_deref() != Some("APPROVE")
-            && self.status != "direct_approved"
-            && (!self.approve_ids.is_empty() || self.direct_approve_id.is_some())
-            // what the code host says now: your own approval where it tells (GitHub; someone else's approval does not
-            // make yours count), else the PR's decision, else (Gitea) Nod's own record
-            && self.last_pr_status.as_ref().is_none_or(|s| match s.mine_approved {
-                Some(m) => m,
-                None => s.decision.is_empty() || s.decision == "APPROVED",
-            })
-    }
-
-    /// The latest round for `sha` that is not a failed review, if there is one.
-    pub fn round_mut(&mut self, sha: &str) -> Option<&mut Round> {
-        self.rounds
-            .iter_mut()
-            .rev()
-            .find(|r| r.sha == sha && r.error.is_none())
-    }
-
-    /// A review of `sha` by `engine` that gave no verdict. Folds into a failed round of the same commit and engine
-    /// among the latest failures, so a retrying review leaves one round per engine, not one per attempt.
-    pub fn record_failure(&mut self, sha: &str, engine: &str, model: &str, error: &str) {
-        let error = truncate(error, 800);
-        let same = self
-            .rounds
-            .iter_mut()
-            .rev()
-            .take_while(|r| r.sha == sha && r.error.is_some())
-            .find(|r| r.engine == engine);
-        if let Some(r) = same {
-            r.at = now();
-            r.model = model.into();
-            r.error = Some(error);
-            r.tries += 1;
-            return;
-        }
-        self.push_round(Round {
-            sha: sha.into(),
-            at: now(),
-            engine: engine.into(),
-            model: model.into(),
-            error: Some(error),
-            tries: 1,
-            ..Default::default()
-        });
-    }
-
-    /// Start a round (a new verdict, or an approval without one).
-    pub fn push_round(&mut self, r: Round) {
-        self.rounds.push(r);
-        if self.rounds.len() > ROUNDS_KEPT {
-            let extra = self.rounds.len() - ROUNDS_KEPT;
-            self.rounds.drain(..extra);
-        }
-    }
-
-    /// The outcome posted for `sha`: into its round, or a round of its own when there was no verdict.
-    pub fn record_outcome(&mut self, sha: &str, event: &str, url: &str, direct: bool) {
-        if self.round_mut(sha).is_none() {
-            self.push_round(Round {
-                sha: sha.into(),
-                at: now(),
-                ..Default::default()
-            });
-        }
-        let r = self.round_mut(sha).expect("just made");
-        r.event = Some(event.into());
-        r.url = Some(url.into());
-        r.direct = direct;
-    }
-
-    /// A retry that is still waiting (out of quota, or a pause after an error).
-    pub fn waiting(&self) -> bool {
-        self.status == "retry" && self.retry_at > now()
-    }
-
-    /// Start over on the same commit: the user asked for another review of a failed or waiting one.
-    pub fn reset_for_retry(&mut self) {
-        self.attempts = 0;
-        self.post_attempts = 0;
-        self.waits = 0;
-        self.retry_at = 0.0;
-        self.error = None;
-        self.note = None;
-        self.status = "retry".into();
-    }
-
-    /// "Review again" in the window: forget this commit's verdict and outcome and review it from scratch, whatever
-    /// happened before. Approvals already given stay on record (they can still be withdrawn).
-    pub fn reset_for_rereview(&mut self) {
-        self.reset_for_retry();
-        self.verdict = None;
-        self.verdict_sha.clear();
-        self.event = None;
-        self.reasons.clear();
-        self.comment_sha.clear();
-        self.ci_deadline = 0.0;
-        self.aborted = false;
-        self.aborted_review = false;
-        self.action_msg.clear();
-        self.card_final = false;
-    }
-
-    /// The PR was merged or closed. Reasons computed for a review that was never posted (e.g. while waiting for
-    /// CI) no longer explain anything, and would read as if Nod blocked an approval; replace or drop them.
-    pub fn mark_closed(&mut self) {
-        if self.event.is_none() {
-            self.reasons = if self.status == "awaiting_ci" {
-                vec!["closed_while_waiting".into()]
-            } else if self.verdict.is_some() && self.verdict_sha == self.sha {
-                // reviewed, but merged or closed before the verdict could go up
-                vec!["closed_before_posting".into()]
-            } else {
-                vec![]
-            };
-        }
-        self.status = "closed".into();
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct StateData {
-    #[serde(default)]
-    pub prs: HashMap<String, Entry>,
-}
 
 /// An account's PRs, kept in memory and written to the database. Long operations (GitHub, Claude) never hold the
 /// lock.
@@ -318,7 +43,7 @@ impl Store {
         let mut prs = HashMap::new();
         let mut saved = HashMap::new();
         for (k, text) in raw {
-            if let Ok(e) = crate::db::parse_entry(&text) {
+            if let Ok(e) = crate::record::parse_entry(&text) {
                 prs.insert(k.clone(), e);
                 saved.insert(k, text);
             }
@@ -405,19 +130,6 @@ impl Store {
             Err(e) => warn!("saving the records failed: {e:#}"),
         }
     }
-}
-
-/// Parse a state.json from before the database, ignoring null fields (written by other versions) instead of failing on them.
-pub fn parse_state(text: &str) -> Result<StateData> {
-    let mut v: Value = serde_json::from_str(text)?;
-    if let Some(prs) = v.get_mut("prs").and_then(Value::as_object_mut) {
-        for e in prs.values_mut() {
-            if let Some(o) = e.as_object_mut() {
-                o.retain(|_, x| !x.is_null());
-            }
-        }
-    }
-    Ok(serde_json::from_value(v)?)
 }
 
 fn short(s: &str) -> &str {

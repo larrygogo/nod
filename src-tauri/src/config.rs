@@ -566,6 +566,21 @@ pub struct ForgeAccount {
     pub settings: toml::Table,
 }
 
+impl ForgeAccount {
+    /// The keychain name of this account's token.
+    pub fn secret_name(&self) -> String {
+        format!("forge.{}.token", self.id)
+    }
+
+    /// The account's token (keychain, or the saved settings as a fallback).
+    pub fn token(&self) -> String {
+        if !self.token.is_empty() {
+            return self.token.clone();
+        }
+        crate::secrets::get(&self.secret_name()).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -1064,23 +1079,6 @@ pub fn load_saved(validate: bool) -> Result<Config> {
 /// Whether a configuration was saved.
 pub fn exists() -> bool {
     crate::db::config_text().is_some()
-}
-
-/// The configuration with secrets filled in from the keychain, validated.
-pub fn load() -> Result<Config> {
-    if !exists() {
-        return Err(anyhow!(
-            "no configuration yet; finish the setup in the Nod window first"
-        ));
-    }
-    // validated only once the secrets are in: the saved settings hold none of those the keychain keeps
-    let mut c = load_saved(false)?;
-    crate::secrets::hydrate(&mut c);
-    let mut c = c.validate()?;
-    // Development aid: show "Approve now" on your own PRs so the button can be tested end to end.
-    c.test_direct_button_on_own_pr =
-        std::env::var("NOD_TEST_DIRECT_ON_OWN").is_ok_and(|v| v == "1");
-    Ok(c)
 }
 
 /// The configuration as TOML: how it is stored, and what "Export" writes.

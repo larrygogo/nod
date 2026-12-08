@@ -398,7 +398,7 @@ mod tests {
         if std::env::var("NOD_LIVE_FEISHU").as_deref() != Ok("1") {
             return;
         }
-        let cfg = crate::config::load().unwrap();
+        let cfg = crate::vault::load().unwrap();
         let f = &cfg.notify.feishu;
         eprintln!(
             "WHO {:?}",
@@ -419,7 +419,7 @@ mod tests {
         if std::env::var("NOD_LIVE_FEISHU").as_deref() != Ok("1") {
             return;
         }
-        let cfg = crate::config::load().unwrap();
+        let cfg = crate::vault::load().unwrap();
         let (d, id, secret) = (
             &cfg.notify.feishu.domain,
             &cfg.notify.feishu.app_id,

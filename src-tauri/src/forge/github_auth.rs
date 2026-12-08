@@ -794,7 +794,7 @@ mod tests {
     fn lock_wait_message_is_not_a_network_error() {
         // the waiting message must not read as a network problem
         let e = "another Nod process is still renewing the GitHub sign-in; it will be tried again shortly";
-        assert!(!crate::supervisor::is_network(e));
+        assert!(!crate::forge::is_network(e));
     }
 
     /// Real GitHub, run by hand: `cargo test live_device_flow -- --ignored --nocapture`, then authorize the printed

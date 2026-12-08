@@ -1,6 +1,7 @@
 //! Code hosts ("forges"): GitHub, Gitee, Gitea/Forgejo and external plugins, behind one trait so the engine does
 //! not care where a pull request lives (and can be tested without the network).
 
+pub mod external;
 pub mod gitea;
 pub mod gitee;
 pub mod github;
@@ -88,6 +89,34 @@ pub trait Forge: Send + Sync {
     fn head_ref(&self, number: u64) -> String {
         format!("refs/pull/{number}/head")
     }
+}
+
+/// GitHub asked to slow down (its secondary limit, or the hourly allowance used up): Nod pauses and carries on by
+/// itself, nothing to fix.
+pub fn is_rate_limited(raw: &str) -> bool {
+    let r = raw.to_lowercase();
+    raw.contains(github::RATE_LIMITED)
+        || r.contains("secondary rate limit")
+        || r.contains("api rate limit exceeded")
+}
+
+/// Whether an error is a network hiccup that the next poll may well not have.
+pub fn is_network(raw: &str) -> bool {
+    let r = raw.to_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "eof",
+        "connection",
+        "dial tcp",
+        "tls",
+        "network",
+        "resolve",
+        "no such host",
+        "cannot reach github",
+    ]
+    .iter()
+    .any(|k| r.contains(k))
 }
 
 /// How to get a repository's code.
@@ -274,14 +303,11 @@ pub fn make(
     Ok(match acc.kind.as_str() {
         "github" => Arc::new(github::Gh::new(acc)),
         "gitee" => Arc::new(
-            gitee::Gitee::new(&acc.url, &crate::secrets::forge_token(acc))
+            gitee::Gitee::new(&acc.url, &acc.token())
                 .with_scope(&cfg.scope.repos, &cfg.scope.exclude_repos),
         ),
-        "gitea" => Arc::new(gitea::Gitea::new(
-            &acc.url,
-            &crate::secrets::forge_token(acc),
-        )),
-        k if k.starts_with("ext:") => Arc::new(crate::plugins::ExternalForge::new(acc)?),
+        "gitea" => Arc::new(gitea::Gitea::new(&acc.url, &acc.token())),
+        k if k.starts_with("ext:") => Arc::new(external::ExternalForge::new(acc)?),
         k => return Err(anyhow!("unknown code host kind {k:?}")),
     })
 }

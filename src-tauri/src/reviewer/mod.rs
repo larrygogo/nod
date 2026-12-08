@@ -12,6 +12,7 @@ pub mod api_responses;
 pub mod api_tools;
 pub mod claude;
 pub mod codex;
+pub mod external;
 pub mod kimi;
 pub mod models;
 
@@ -308,32 +309,7 @@ pub trait Reviewer: Send + Sync {
     }
 }
 
-/// The environment an engine runs with: everything except variables that look like credentials, minus `keep`
-/// (the engine's own login, e.g. OPENAI_API_KEY for Codex).
-pub fn safe_env(keep: &[&str]) -> HashMap<String, String> {
-    let secret = |k: &str| {
-        let u = k.to_uppercase();
-        if keep.iter().any(|x| x.eq_ignore_ascii_case(k)) {
-            return false;
-        }
-        [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "API_KEY",
-            "APIKEY",
-            "CREDENTIAL",
-        ]
-        .iter()
-        .any(|w| u.contains(w))
-            || [
-                "GH_", "GITHUB_", "GITLAB_", "GITEA_", "LARK", "FEISHU", "NOD_",
-            ]
-            .iter()
-            .any(|p| u.starts_with(p))
-    };
-    std::env::vars().filter(|(k, _)| !secret(k)).collect()
-}
+pub use crate::util::safe_env;
 
 /// Display name of the code host, for the prompt.
 pub fn platform(kind: &str) -> &'static str {
@@ -362,7 +338,7 @@ pub fn engine_named(cfg: &Config, name: &str) -> Result<Box<dyn Engine>> {
         "kimi" => Box::new(kimi::Kimi),
         "api" => Box::new(api::Api),
         n if n.starts_with("api:") => Box::new(api::ApiAt(n.to_string())),
-        n if n.starts_with("ext:") => Box::new(crate::plugins::ExternalEngine::new(cfg, &n[4..])?),
+        n if n.starts_with("ext:") => Box::new(external::ExternalEngine::new(cfg, &n[4..])?),
         n => return Err(anyhow!("unknown review engine {n:?}")),
     })
 }

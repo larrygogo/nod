@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 
 use super::Notifier;
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::t;
+use crate::record::Entry;
 
 const SIG: &str = "system_sig";
 

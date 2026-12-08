@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 
 use super::Notifier;
 use crate::config::Config;
-use crate::engine::Entry;
 use crate::forge::PrStatus;
 use crate::i18n::reason_text;
+use crate::record::Entry;
 use crate::util::now;
 
 pub struct WebhookNotifier {

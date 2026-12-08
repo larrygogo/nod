@@ -1,29 +1,22 @@
-//! The plugin catalog (what the window shows and builds its forms from) and the adapters that make external
-//! plugins look like built-in code hosts, review engines and notification channels.
+//! The plugin catalog (what the window shows and builds its forms from) and the host that runs third-party plugins.
+//! The adapters that make them look like built-in code hosts, review engines and notification channels live with
+//! those (`forge::external`, `reviewer::external`, `notify::external`).
 
 pub mod catalog;
 pub mod external;
 
-use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
 
-use crate::config::{Config, ForgeAccount};
-use crate::engine::Entry;
-use crate::forge::{DiffLines, Forge, Pr, PrStatus, Remote};
-use crate::notify::system::SystemNotifier;
-use crate::notify::Notifier;
-use crate::review::{build_prompt, Verdict, SCHEMA};
-use crate::reviewer::Engine;
+use crate::config::Config;
 use external::Host;
 
 pub use catalog::catalog;
 
-fn host(cfg: &Config, name: &str, kind: &str) -> Result<Host> {
+/// The running host of third-party plugin `name`, which must be of `kind`.
+pub fn host(cfg: &Config, name: &str, kind: &str) -> Result<Host> {
     let m = external::find(name)?;
     if m.kind != kind {
         return Err(anyhow!("plugin {name} is a {} plugin, not {kind}", m.kind));
@@ -33,228 +26,6 @@ fn host(cfg: &Config, name: &str, kind: &str) -> Result<Host> {
         external::settings_of(cfg, name),
         &cfg.language,
     ))
-}
-
-// ---------------------------------------------------------------- notification channel
-
-pub struct ExternalNotifier {
-    host: Host,
-    outcome: SystemNotifier,
-    slot: String,
-    dry_run: bool,
-}
-
-impl ExternalNotifier {
-    pub fn new(cfg: &Config, name: &str) -> Result<Self> {
-        Ok(ExternalNotifier {
-            host: host(cfg, name, "notify")?,
-            outcome: SystemNotifier::new(cfg),
-            slot: format!("ext_{name}_sig"),
-            dry_run: cfg.dry_run,
-        })
-    }
-
-    fn send(&self, kind: &str, key: &str, title: &str, text: &str, url: &str) -> Result<()> {
-        if self.dry_run {
-            crate::info!("[dry-run] plugin {}: {title}", self.host.manifest.name);
-            return Ok(());
-        }
-        self.host.call(
-            "notify.send",
-            json!({"kind": kind, "key": key, "title": title, "text": text, "url": url}),
-        )?;
-        Ok(())
-    }
-}
-
-impl Notifier for ExternalNotifier {
-    fn update(&self, key: &str, e: &mut Entry, _st: Option<&PrStatus>) -> anyhow::Result<bool> {
-        let Some((sig, title, text, url)) = self.outcome.message(key, e) else {
-            return Ok(true);
-        };
-        if e.extra.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
-            return Ok(true);
-        }
-        let kind = sig.split(':').next().unwrap_or("");
-        self.send(kind, key, &title, &text, &url)?;
-        e.extra.insert(self.slot.clone(), Value::String(sig));
-        Ok(true)
-    }
-
-    fn alert(&self, text: &str) -> anyhow::Result<()> {
-        self.send("alert", "", "nod", text, "")
-    }
-
-    fn test(&self) -> anyhow::Result<String> {
-        let r = self.host.call("notify.test", json!({}))?;
-        Ok(r.as_str().unwrap_or("sent").to_string())
-    }
-}
-
-// ---------------------------------------------------------------- review engine
-
-pub struct ExternalEngine {
-    host: Host,
-}
-
-impl ExternalEngine {
-    pub fn new(cfg: &Config, name: &str) -> Result<Self> {
-        Ok(ExternalEngine {
-            host: host(cfg, name, "engine")?,
-        })
-    }
-}
-
-fn pr_json(pr: &Pr) -> Value {
-    json!({"repo": pr.repo, "number": pr.number, "title": pr.title, "author": pr.author, "url": pr.url,
-           "head": pr.head, "base": pr.base, "draft": pr.draft, "state": pr.state, "body": pr.body})
-}
-
-impl Engine for ExternalEngine {
-    fn ask(
-        &self,
-        cfg: &Config,
-        pr: &Pr,
-        wt: &Path,
-        ctx: &Path,
-        discussion: &str,
-        platform: &str,
-    ) -> Result<Verdict> {
-        let caps = &self.host.manifest.capabilities;
-        let full = caps.repo_access != "diff";
-        let tools = if full {
-            crate::reviewer::codex::tools(&cfg.language)
-        } else {
-            crate::reviewer::api::tools(&cfg.language)
-        };
-        let prompt = format!(
-            "{}\n\n{}",
-            build_prompt(cfg, pr, ctx, discussion, platform, tools),
-            crate::reviewer::json_only(&cfg.language)
-        );
-        let r = self.host.call_with(
-            "review.run",
-            json!({"pr": pr_json(pr), "checkout": if full { wt.to_string_lossy().to_string() } else { String::new() },
-                   "context_dir": ctx, "prompt": prompt, "schema": serde_json::from_str::<Value>(SCHEMA)?,
-                   "language": cfg.language, "platform": platform}),
-            Duration::from_secs_f64(cfg.review.timeout_min * 60.0),
-        )?;
-        let verdict = r.get("verdict").cloned().unwrap_or(r);
-        let mut v = crate::review::validate_verdict(&verdict)?;
-        v.meta.engine = format!("ext:{}", self.host.manifest.name);
-        v.meta.no_approve = caps.isolation != "strong";
-        Ok(v)
-    }
-}
-
-// ---------------------------------------------------------------- code host
-
-pub struct ExternalForge {
-    host: Host,
-}
-
-impl ExternalForge {
-    pub fn new(acc: &ForgeAccount) -> Result<Self> {
-        let name = acc.kind.trim_start_matches("ext:");
-        let m = external::find(name)?;
-        let mut settings = serde_json::to_value(&acc.settings).unwrap_or(json!({}));
-        settings["url"] = json!(acc.url);
-        settings["token"] = json!(crate::secrets::forge_token(acc));
-        Ok(ExternalForge {
-            host: Host::new(m, settings, "en"),
-        })
-    }
-
-    fn call<T: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
-        let v = self.host.call(method, params)?;
-        serde_json::from_value(v).map_err(|e| {
-            anyhow!(
-                "plugin {}: bad answer to {method}: {e}",
-                self.host.manifest.name
-            )
-        })
-    }
-}
-
-fn pr_from(v: Value) -> Result<Pr> {
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Ok(Pr {
-        repo: s("repo"),
-        number: v["number"]
-            .as_u64()
-            .ok_or_else(|| anyhow!("pull request without a number"))?,
-        title: s("title"),
-        author: s("author"),
-        url: s("url"),
-        head: s("head"),
-        base: s("base"),
-        draft: v["draft"].as_bool().unwrap_or(false),
-        state: s("state"),
-        body: s("body"),
-    })
-}
-
-impl Forge for ExternalForge {
-    fn current_user(&self) -> Result<String> {
-        self.call("forge.currentUser", json!({}))
-    }
-    fn fetch_pr(&self, repo: &str, number: u64) -> Result<Pr> {
-        pr_from(
-            self.host
-                .call("forge.fetchPr", json!({"repo": repo, "number": number}))?,
-        )
-    }
-    fn requested_prs(&self, teams: bool) -> Result<Vec<(String, u64)>> {
-        self.call("forge.requestedPrs", json!({"teams": teams}))
-    }
-    fn ci_state(&self, pr: &Pr) -> Result<String> {
-        self.call("forge.ciState", json!({"pr": pr_json(pr)}))
-    }
-    fn pr_status(&self, repo: &str, number: u64) -> Result<PrStatus> {
-        self.call("forge.prStatus", json!({"repo": repo, "number": number}))
-    }
-    fn discussion(&self, pr: &Pr) -> Result<String> {
-        self.call("forge.discussion", json!({"pr": pr_json(pr)}))
-    }
-    fn diff_lines(&self, pr: &Pr) -> Result<DiffLines> {
-        self.call("forge.diffLines", json!({"pr": pr_json(pr)}))
-    }
-    fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)> {
-        let r: Value = self.call(
-            "forge.postReview",
-            json!({"pr": pr_json(pr), "review": review}),
-        )?;
-        Ok((
-            r["url"].as_str().unwrap_or_default().to_string(),
-            r["id"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("postReview returned no id"))?,
-        ))
-    }
-    fn list_reviews(&self, pr: &Pr) -> Result<Vec<(u64, String)>> {
-        self.call("forge.listReviews", json!({"pr": pr_json(pr)}))
-    }
-    fn dismiss_review(&self, pr: &Pr, id: u64, message: &str) -> Result<()> {
-        self.host.call(
-            "forge.dismissReview",
-            json!({"pr": pr_json(pr), "id": id, "message": message}),
-        )?;
-        Ok(())
-    }
-    fn remote(&self, repo: &str) -> Result<Remote> {
-        let r: Value = self.call("forge.remote", json!({"repo": repo}))?;
-        Ok(Remote::Git {
-            url: r["url"]
-                .as_str()
-                .ok_or_else(|| anyhow!("remote without url"))?
-                .to_string(),
-            header: r["header"].as_str().map(str::to_string),
-        })
-    }
-    fn head_ref(&self, number: u64) -> String {
-        self.call("forge.headRef", json!({"number": number}))
-            .unwrap_or_else(|_| format!("refs/pull/{number}/head"))
-    }
 }
 
 /// The example plugin shipped with Nod (examples/plugins/notify-log), for tests.
@@ -267,6 +38,9 @@ pub fn example_dir() -> PathBuf {
 mod tests {
     use super::*;
     use external::{discover_in, Manifest};
+    use serde_json::json;
+    use std::path::Path;
+    use std::time::Duration;
 
     /// A Python that really runs (on Windows `python3` may be the Microsoft Store stub).
     fn python() -> Option<String> {
