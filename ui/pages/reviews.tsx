@@ -131,7 +131,7 @@ export function ReviewsPage() {
                 items={filters.map(([f, k]) => ({ label: t(k), icon: filter === f ? "check" : "blank", onClick: () => setFilter(f) }))} />
             </div>
             <button class="icon-btn new-review home-btn" aria-label={t("rv.home")} title={t("rv.home")} onClick={() => go("reviews", "__home")}><Icon name="home" size={17} /></button>
-            <button class="icon-btn new-review" aria-label={t("btn.by_hand")} title={t("btn.by_hand")} onClick={() => setHand(true)}><Icon name="pr-add" size={17} /></button>
+            <Button icon="pr-add" onClick={() => setHand(true)}>{t("btn.by_hand")}</Button>
           </div>
           {/* paused is something to know before trusting the list: said in words, with the way back (I14) */}
           {ov.status.state === "paused" && (
@@ -497,7 +497,6 @@ export function Detail({ r }: { r: Row }) {
     ...(againFirst && canApprove ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
     ...(!againFirst && canAgain && canApprove ? [{ label: t("rv.again"), icon: "refresh", onClick: again }] : []),
     ...(canAgain ? [{ label: t("rv.again_with"), icon: "refresh", onClick: () => setPicking(true) }] : []),
-    ...(r.review_url ? [{ label: t(r.status === "closed" && !r.event ? "btn.open_last_review" : "btn.open_review"), icon: "external", onClick: () => api.url(r.review_url!) }] : []),
     ...(canWithdraw ? [{ label: t("rv.withdraw"), icon: "x", danger: true, onClick: () => setConfirm("withdraw") }] : []),
   ];
   return (
@@ -506,7 +505,9 @@ export function Detail({ r }: { r: Row }) {
         <div class="detail-top">
           <h2>{r.title || r.key}</h2>
           <div class="detail-actions">
-            {r.url && <button class="btn small icon-only" aria-label={t("btn.open_pr")} title={t("btn.open_pr")} onClick={() => api.url(r.url)}><Icon name="external" /></button>}
+            {r.url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.url)}>{t("btn.open_pr")}</Button>}
+            {r.review_url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.review_url!)}>
+              {t(r.status === "closed" && !r.event ? "btn.open_last_review" : "btn.open_review")}</Button>}
             {canApprove && !againFirst && (
               <Button small kind="primary" icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
             )}

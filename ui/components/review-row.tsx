@@ -82,7 +82,8 @@ export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => voi
   // flagged in place (product rule): every row that waits on you says so on the right, the same as the overview's chip
   const needs = needsYou(r);
   const loud = needs || tn === "warn" || tn === "bad";
-  const right = !loud ? null
+  // in progress (reviewing, waiting for CI, queued) says which, in words: a turning ring alone does not tell them apart
+  const right = !loud ? (tn === "busy" ? { text: rowStatusLabel(r), tone: "busy" } : null)
     : r.earlier_approved && needs ? { text: needWhy(r).text, tone: "warn" }
     : f && f.tone && r.status !== "failed" ? { text: f.short, tone: f.tone }
     : { text: rowStatusLabel(r), tone: tn === "bad" ? "bad" : "warn" };

@@ -27,11 +27,13 @@ function Choice({ p, selected, onPick, multi, children }: {
 }) {
   return (
     <div class={`choice-wrap${selected ? " selected" : ""}`}>
-      <button class={`choice${selected ? " selected" : ""}`} onClick={onPick} aria-pressed={selected} title={p.description}>
+      <button class={`choice${selected ? " selected" : ""}`} onClick={onPick} aria-pressed={selected}>
         <Tile icon={p.icon} size={28} />
         <span class="grow">
           <span class="choice-name">{p.name}
             {p.badges.map((b) => <Badge tone={b.tone === "warn" ? "warn" : "cap"}>{b.text}</Badge>)}</span>
+          {/* choosing between them is the moment their difference matters: said on the card, not in a tooltip */}
+          <span class="muted small">{p.description}</span>
         </span>
         <span class={`pick${multi ? " square" : ""}`}>{selected && <Icon name="check" size={12} />}</span>
       </button>
@@ -156,6 +158,7 @@ export function Setup() {
       <div class="setup-side">
         <div class="brand big"><img src="./logo.svg" alt="" />Nod</div>
         <h1>{t("ob.welcome")}</h1>
+        <p class="muted">{t("ob.intro")}</p>
         <ol class="steps">
           {steps.map((s, i) => <li class={i === step ? "current" : i < step ? "done" : ""}><span>{i < step ? <Icon name="check" size={12} /> : i + 1}</span>{s}</li>)}
         </ol>

@@ -121,12 +121,13 @@ function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, ac
         <header class="pane-head">
           <Tile icon={p.icon} size={40} />
           <div class="grow">
-            <h2 class="title-line">{p.name}{p.description && <InfoTip text={p.description} />} {!p.builtin && <Badge tone="info">{t("pl.third")}</Badge>}</h2>
+            <h2>{p.name} {!p.builtin && <Badge tone="info">{t("pl.third")}</Badge>}</h2>
             {status && <div class="pane-status">{status}</div>}
             {sub && <div class="muted small">{sub}</div>}
           </div>
           {control && <div class="pane-control">{control}</div>}
         </header>
+        <p class="pane-desc">{p.description}</p>
         {p.badges.length > 0 && <div class="caps">{p.badges.map((b) => <Badge tone={b.tone === "warn" ? "warn" : "cap"}>{b.text}</Badge>)}</div>}
       </div>
       {trouble && <section class="pane-card pane-trouble"><Checks checks={result as Check[]} /></section>}

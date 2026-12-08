@@ -195,7 +195,7 @@ function TopBar() {
           {items.map(([id, icon, label]) => (
             <button key={id} class={`nav${page === id ? " active" : ""}`} aria-current={page === id ? "page" : undefined}
               aria-label={t(label)} title={t(label)} onClick={() => go(id)}>
-              <Icon name={icon} size={17} />
+              <Icon name={icon} size={15} /><span>{t(label)}</span>
             </button>
           ))}
         </nav>
@@ -224,7 +224,7 @@ function UpdatePill() {
   );
 }
 
-/** The watch state as a dot (its words in the tooltip) and the pause / resume button next to it. */
+/** The watch state in a few words (what it is doing, or paused), and the pause / resume button beside it. */
 function StatusPill() {
   const { ov, refresh } = useStore();
   const s = ov.status;
@@ -232,11 +232,13 @@ function StatusPill() {
   const detail = s.active > 0 ? t("status.active", { n: s.active }) : t("status.last_poll", { t: ago(s.last_poll) });
   const act = paused ? t("btn.resume") : t("btn.pause");
   return (
-    <button class={`status-pill ${s.state}`} title={`${stateLabel(s)} · ${detail} · ${act}`} aria-label={`${stateLabel(s)} · ${act}`}
-      onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
+    <div class={`status-pill ${s.state}`} title={`${stateLabel(s)} · ${detail}`}>
       <span class="dot" />
-      <Icon name={paused ? "play" : "pause"} size={12} />
-    </button>
+      <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : t(`state.${s.state}` as Key)}</span>
+      <button class="status-pill-act" title={act} aria-label={act} onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
+        <Icon name={paused ? "play" : "pause"} size={12} />
+      </button>
+    </div>
   );
 }
 

@@ -1391,3 +1391,20 @@ details.more-opts > .fields { margin-top: 10px; }
 }
 /* no line ends on a single character in a banner */
 .banner, .note, .reasons-box { text-wrap: pretty; }
+
+/* ---- words back where an icon alone does not say it (leader: "省略过头了") */
+.nav { width: auto; padding: 0 10px; gap: 6px; }
+.nav .icon { color: var(--text-3); }
+.nav.active .icon { color: var(--accent-fg); }
+.status-pill {
+  height: 28px; gap: 7px; padding: 0 2px 0 10px; margin-left: 6px; border-radius: 999px; cursor: default;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: var(--w-medium);
+}
+.status-pill:hover { background: var(--surface); color: var(--text-2); }
+.status-pill-label { white-space: nowrap; }
+.status-pill-act { width: 24px; height: 24px; border-radius: 50%; }
+.status-pill.paused { color: var(--warn); background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
+.status-pill.error { color: var(--bad); background: var(--bad-bg); border-color: color-mix(in srgb, var(--bad) 32%, transparent); }
+.toolbar-row .btn { flex: none; height: 34px; }
+.row-right .state-label.busy { color: var(--busy); font-weight: var(--w-medium); }
+.detail-top .detail-actions .btn.quiet { color: var(--text-2); }
