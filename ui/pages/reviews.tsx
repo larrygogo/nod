@@ -264,7 +264,9 @@ function roundOutcome(x: Round): { text: string; tone: string } {
 }
 
 const LIST_W = { def: 376, min: 340, store: "reviews.listW" };
-const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6)));
+// the right side keeps at least 420 px: the overview (week chart, engine cards) is drawn for that
+const HOME_MIN = 420;
+const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6), window.innerWidth - HOME_MIN));
 const clampW = (w: number) => Math.round(Math.min(maxListW(), Math.max(LIST_W.min, w)));
 
 /** The review list's width: dragged by the sash, kept between visits. */

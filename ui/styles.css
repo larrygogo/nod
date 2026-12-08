@@ -1389,3 +1389,5 @@ details.more-opts > .fields { margin-top: 10px; }
   .home .engine-head + .engine-row::before { display: none; }
   .home .engine-row { align-items: start; }
 }
+/* no line ends on a single character in a banner */
+.banner, .note, .reasons-box { text-wrap: pretty; }
