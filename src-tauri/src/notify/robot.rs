@@ -17,7 +17,7 @@ use super::Notifier;
 use crate::config::{Config, Robot};
 use crate::forge::PrStatus;
 use crate::i18n::t;
-use crate::record::Entry;
+use crate::record::{Channels, Entry};
 use crate::util::now;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -372,15 +372,21 @@ pub fn redact_url(text: &str, url: &str) -> String {
 }
 
 impl Notifier for RobotNotifier {
-    fn update(&self, key: &str, e: &mut Entry, _st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        _st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         let Some((sig, title, text, url)) = self.outcome.message(key, e) else {
             return Ok(true);
         };
-        if e.extra.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
+        if channels.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         self.send(&title, &text, &url)?;
-        e.extra.insert(self.slot.clone(), Value::String(sig));
+        channels.insert(self.slot.clone(), Value::String(sig));
         Ok(true)
     }
 
@@ -427,7 +433,7 @@ mod tests {
             ("POST /services/T/B/X", 200, "ok".into()),
         ]);
         let c = cfg(&f.url);
-        let mut e = Entry {
+        let e = Entry {
             status: "posted".into(),
             event: Some("COMMENT".into()),
             sha: "abc".into(),
@@ -435,10 +441,11 @@ mod tests {
             url: "https://github.com/a/b/pull/1".into(),
             ..Default::default()
         };
+        let mut ch = crate::record::Channels::new();
         for k in [Kind::DingTalk, Kind::WeCom, Kind::Slack] {
             let n = RobotNotifier::new(&c, k);
-            n.update("a/b#1", &mut e, None).unwrap();
-            n.update("a/b#1", &mut e, None).unwrap(); // unchanged: not sent again
+            n.update("a/b#1", &e, None, &mut ch).unwrap();
+            n.update("a/b#1", &e, None, &mut ch).unwrap(); // unchanged: not sent again
         }
         let seen = f.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);

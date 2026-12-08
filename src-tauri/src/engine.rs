@@ -230,7 +230,8 @@ impl Engine {
             e.last_pr_status = st.clone();
         }
         let shown = st.or_else(|| e.last_pr_status.clone());
-        let ok = match self.notifier.update(key, &mut e, shown.as_ref()) {
+        let mut channels = e.channels.clone();
+        let ok = match self.notifier.update(key, &e, shown.as_ref(), &mut channels) {
             Ok(ok) => ok,
             Err(err) => {
                 warn!("{key}: notification failed: {err}");
@@ -240,16 +241,7 @@ impl Engine {
         // Write back only the fields the notifier and refresh own, so concurrent status changes are not lost.
         self.store.with(key, |cur| {
             cur.last_pr_status = e.last_pr_status.clone();
-            cur.message_id = e.message_id.clone();
-            cur.chat_id = e.chat_id.clone();
-            cur.card_sent_at = e.card_sent_at;
-            cur.card_sig = e.card_sig.clone();
-            cur.webhook_sig = e.webhook_sig.clone();
-            // channels without a dedicated field (desktop, robots, external plugins) keep their "already sent"
-            // marks in `extra` under `*_sig`
-            for (k, v) in e.extra.iter().filter(|(k, _)| k.ends_with("_sig")) {
-                cur.extra.insert(k.clone(), v.clone());
-            }
+            cur.channels = channels;
         });
         self.store.save();
         ok

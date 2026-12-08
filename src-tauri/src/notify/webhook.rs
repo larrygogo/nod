@@ -11,8 +11,11 @@ use super::Notifier;
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::i18n::reason_text;
-use crate::record::Entry;
+use crate::record::{Channels, Entry};
 use crate::util::now;
+
+/// Where the webhook keeps what it last posted for a PR (in `Entry::channels`).
+const SIG: &str = "webhook_sig";
 
 pub struct WebhookNotifier {
     lang: String,
@@ -83,13 +86,19 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Notifier for WebhookNotifier {
-    fn update(&self, key: &str, e: &mut Entry, st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         if let Some(app) = &self.app {
-            return app.update(key, e, st);
+            return app.update(key, e, st, channels);
         }
         let mut payload = self.payload(key, e, st);
         let sig = hex(&Sha256::digest(payload.to_string().as_bytes()));
-        if sig == e.webhook_sig {
+        if channels.get(SIG).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         if self.dry_run {
@@ -98,7 +107,7 @@ impl Notifier for WebhookNotifier {
             payload["sent_at"] = json!(now() as u64);
             self.post(&payload)?;
         }
-        e.webhook_sig = sig;
+        channels.insert(SIG.into(), Value::String(sig));
         Ok(true)
     }
 
@@ -184,10 +193,11 @@ mod tests {
             verdict: Some(v),
             ..Default::default()
         };
-        n.update("o/r#1", &mut e, None).unwrap();
-        n.update("o/r#1", &mut e, None).unwrap(); // unchanged: not sent again
+        let mut ch = crate::record::Channels::new();
+        n.update("o/r#1", &e, None, &mut ch).unwrap();
+        n.update("o/r#1", &e, None, &mut ch).unwrap(); // unchanged: not sent again
         e.status = "direct_approved".into();
-        n.update("o/r#1", &mut e, None).unwrap();
+        n.update("o/r#1", &e, None, &mut ch).unwrap();
         let (body, sig) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(sig.unwrap(), WebhookNotifier::sign("k3y", body.as_bytes()));
         let p: Value = serde_json::from_str(&body).unwrap();

@@ -13,7 +13,7 @@ use crate::daemon::Daemon;
 use crate::engine::{Engine, Store};
 use crate::forge::{DiffLines, Forge, Pr, PrStatus};
 use crate::notify::{ClickIds, Notifier};
-use crate::record::{Entry, Round};
+use crate::record::{Channels, Entry, Round};
 use crate::review::tests::{clean, finding};
 use crate::review::Verdict;
 use crate::reviewer::Reviewer;
@@ -195,14 +195,23 @@ impl Reviewer for Fake {
 }
 
 impl Notifier for Fake {
-    fn update(&self, _: &str, e: &mut Entry, _: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        _: &str,
+        e: &Entry,
+        _: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         let kind = e.note.as_ref().map(|n| n.kind.clone()).unwrap_or_default();
         self.w().updates.push((e.status.clone(), kind));
-        e.message_id = "om_1".into();
+        channels.insert("fake".into(), Value::from("om_1"));
         Ok(true)
     }
     fn supports_actions(&self) -> bool {
         true
+    }
+    fn sent_message(&self, channels: &Channels, message_id: &str) -> bool {
+        channels.get("fake").and_then(Value::as_str) == Some(message_id)
     }
     fn may_act(&self, ids: &ClickIds, _: &Entry) -> bool {
         ids.open_id == "me-id"
@@ -1477,4 +1486,106 @@ fn a_new_commit_stops_the_review_of_the_old_one() {
     assert_eq!(e(&en).sha, "bbbbbbb2");
     util::abort("o/r#1"); // do not leave the second sleeper running
     wait_for(|| !util::abort_target_exists("o/r#1"));
+}
+
+/// An upgrade from a version that kept the Feishu card's ids on the record itself (state.json of 0.1.x, read into the
+/// database): the next refresh updates the card already sent, never sends a second one, and the other channels'
+/// "already sent" marks carry over too.
+#[test]
+fn an_old_record_keeps_updating_its_feishu_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("state.json"),
+        r#"{"prs": {"o/r#1": {"status": "posted", "sha": "abc", "title": "Fix", "url": "https://github.com/o/r/pull/1",
+            "author": "alice", "event": "APPROVE", "queued_at": 1.0,
+            "message_id": "om_old", "chat_id": "oc_1", "card_sent_at": 1700000000.0, "card_sig": "stale",
+            "webhook_sig": "w1", "system_sig": "approve:abc", "dingtalk_sig": "approve:abc"}}}"#,
+    )
+    .unwrap();
+    let db = dir.path().join("nod.db");
+    let mut c = crate::db::open_at(&db).unwrap();
+    crate::db::import_from(&mut c, &dir.path().join("config.toml"), &data).unwrap();
+    drop(c);
+
+    let feishu = crate::forge::http::fake::serve(vec![
+        (
+            "POST /open-apis/auth/v3/tenant_access_token/internal",
+            200,
+            json!({"code": 0, "tenant_access_token": "t", "expire": 7200}).to_string(),
+        ),
+        (
+            "PATCH /open-apis/im/v1/messages/om_old",
+            200,
+            json!({"code": 0}).to_string(),
+        ),
+        (
+            "POST /open-apis/im/v1/messages",
+            200,
+            json!({"code": 0, "data": {"message_id": "om_new", "chat_id": "oc_1"}}).to_string(),
+        ),
+    ]);
+    let mut cfg = Config::default();
+    cfg.notify.feishu.app_id = "a".into();
+    cfg.notify.feishu.app_secret = "s".into();
+    cfg.notify.feishu.domain = feishu.url.clone();
+    cfg.notify.feishu.recipient = "open_id:ou_me".into();
+    let f = Fake(Arc::new(Mutex::new(World::default())));
+    let engine = Engine {
+        notifier: Arc::new(crate::notify::feishu::FeishuNotifier::new(&cfg, "me")),
+        cfg,
+        store: Arc::new(Store::open(Some(db.clone()), "github").unwrap()),
+        me: "me".into(),
+        forge: Arc::new(f.clone()),
+        reviewer: Arc::new(f.clone()),
+    };
+
+    let before = engine.store.get("o/r#1").unwrap();
+    assert_eq!(before.channels["feishu"]["message_id"], "om_old");
+    assert_eq!(before.channels["system_sig"], "approve:abc");
+    assert_eq!(before.channels["dingtalk_sig"], "approve:abc");
+    assert_eq!(before.channels["webhook_sig"], "w1");
+    assert!(!before.extra.contains_key("message_id") && !before.extra.contains_key("system_sig"));
+    assert_eq!(engine.notifier.sent_at(&before.channels), 1700000000.0);
+    assert!(engine.notifier.sent_message(&before.channels, "om_old"));
+
+    assert!(engine.refresh("o/r#1", None, false));
+    let seen: Vec<String> = feishu
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect();
+    assert!(
+        seen.iter()
+            .any(|s| s == "PATCH /open-apis/im/v1/messages/om_old"),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|s| s.starts_with("POST /open-apis/im/v1/messages")),
+        "{seen:?}"
+    );
+
+    // stored in the new shape: the card under its channel, nothing of it left on the record itself
+    let after = Store::open(Some(db), "github")
+        .unwrap()
+        .get("o/r#1")
+        .unwrap();
+    assert_eq!(after.channels["feishu"]["message_id"], "om_old");
+    assert_ne!(after.channels["feishu"]["sig"], "stale");
+    let raw = serde_json::to_value(&after).unwrap();
+    for old in [
+        "message_id",
+        "chat_id",
+        "card_sent_at",
+        "card_sig",
+        "webhook_sig",
+        "system_sig",
+    ] {
+        assert!(raw.get(old).is_none(), "{old} is still on the record");
+    }
 }

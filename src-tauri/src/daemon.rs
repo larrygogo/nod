@@ -418,7 +418,8 @@ impl Daemon {
             let waiting_on_user = still_open
                 && (e.status == "failed"
                     || (e.status == "posted" && e.event.as_deref() == Some("COMMENT")));
-            if e.card_final || (!waiting_on_user && e.card_sent_at.max(e.queued_at) < horizon) {
+            let sent_at = self.engine.notifier.sent_at(&e.channels);
+            if e.card_final || (!waiting_on_user && sent_at.max(e.queued_at) < horizon) {
                 continue;
             }
             let st = match parse_key(&key).and_then(|(r, n)| self.engine.forge.pr_status(&r, n)) {
@@ -521,9 +522,9 @@ impl Daemon {
 
     /// Whether a click on message `message_id` belongs to this account's PR `key`.
     fn owns(&self, key: &str, message_id: &str) -> bool {
-        self.store()
-            .get(key)
-            .is_some_and(|e| message_id.is_empty() || e.message_id == message_id)
+        self.store().get(key).is_some_and(|e| {
+            message_id.is_empty() || self.engine.notifier.sent_message(&e.channels, message_id)
+        })
     }
 
     pub fn start_refresher(self: &Arc<Self>) {

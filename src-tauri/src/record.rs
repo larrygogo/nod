@@ -1,7 +1,7 @@
 //! A PR's review record: what was reviewed, what came of it, and the rounds so far. Plain data, stored by `db` and
 //! moved along by `engine`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use serde_json::Value;
 use crate::forge::PrStatus;
 use crate::review::{self, Verdict};
 use crate::util::{now, truncate};
+
+/// Notification channels' own records of a PR, by channel (see `Entry::channels`).
+pub type Channels = BTreeMap<String, Value>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -129,16 +132,11 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pr_status: Option<PrStatus>,
     // notification bookkeeping
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub message_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub chat_id: String,
-    pub card_sent_at: f64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub card_sig: String,
     pub card_final: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub webhook_sig: String,
+    /// What each notification channel keeps about this PR (the message it sent, what it last showed), by channel.
+    /// Only the channels read and write it; to everything else it is opaque.
+    #[serde(default, skip_serializing_if = "Channels::is_empty")]
+    pub channels: Channels,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run_file: Option<String>,
     /// Every review of this PR, oldest first.
@@ -292,5 +290,48 @@ pub fn parse_entry(text: &str) -> Result<Entry> {
     if let Some(o) = v.as_object_mut() {
         o.retain(|_, x| !x.is_null());
     }
-    Ok(serde_json::from_value(v)?)
+    let mut e: Entry = serde_json::from_value(v)?;
+    e.adopt_old_channel_fields();
+    Ok(e)
+}
+
+/// Fields that channels kept on the record itself before `Entry::channels` (Feishu's card), as they are named there.
+const OLD_FEISHU: [(&str, &str); 4] = [
+    ("message_id", "message_id"),
+    ("chat_id", "chat_id"),
+    ("card_sent_at", "sent_at"),
+    ("card_sig", "sig"),
+];
+
+impl Entry {
+    /// Records written before `channels` existed kept the Feishu card's ids at the top level and every other
+    /// channel's "already sent" mark as `<slot>_sig` (now in `extra`): move them where the channels look for them,
+    /// so an upgrade updates the card already sent instead of sending a new one.
+    fn adopt_old_channel_fields(&mut self) {
+        let mut card = serde_json::Map::new();
+        for (old, new) in OLD_FEISHU {
+            if let Some(v) = self.extra.remove(old) {
+                let empty = v.as_str() == Some("") || v.as_f64() == Some(0.0);
+                if !empty {
+                    card.insert(new.into(), v);
+                }
+            }
+        }
+        if !card.is_empty() {
+            self.channels
+                .entry("feishu".into())
+                .or_insert(Value::Object(card));
+        }
+        let marks: Vec<String> = self
+            .extra
+            .keys()
+            .filter(|k| k.ends_with("_sig"))
+            .cloned()
+            .collect();
+        for k in marks {
+            if let Some(v) = self.extra.remove(&k) {
+                self.channels.entry(k).or_insert(v);
+            }
+        }
+    }
 }

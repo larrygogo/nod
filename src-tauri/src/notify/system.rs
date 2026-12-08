@@ -14,7 +14,7 @@ use super::Notifier;
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::i18n::t;
-use crate::record::Entry;
+use crate::record::{Channels, Entry};
 
 const SIG: &str = "system_sig";
 
@@ -81,11 +81,17 @@ impl SystemNotifier {
 }
 
 impl Notifier for SystemNotifier {
-    fn update(&self, key: &str, e: &mut Entry, _st: Option<&PrStatus>) -> Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        _st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> Result<bool> {
         let Some((sig, title, body, url)) = self.message(key, e) else {
             return Ok(true);
         };
-        if e.extra.get(SIG).and_then(Value::as_str) == Some(sig.as_str()) {
+        if channels.get(SIG).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         if self.dry_run {
@@ -93,7 +99,7 @@ impl Notifier for SystemNotifier {
         } else {
             self.emit(&title, &body, &url)?;
         }
-        e.extra.insert(SIG.into(), Value::String(sig));
+        channels.insert(SIG.into(), Value::String(sig));
         Ok(true)
     }
 
@@ -143,8 +149,9 @@ mod tests {
         assert_eq!(sig, "approve:abc");
         assert!(title.starts_with("Approved"));
         assert_eq!(url, "https://github.com/a/b/pull/1");
-        n.update("a/b#1", &mut e, None).unwrap();
-        assert_eq!(e.extra[SIG], "approve:abc");
+        let mut ch = crate::record::Channels::new();
+        n.update("a/b#1", &e, None, &mut ch).unwrap();
+        assert_eq!(ch[SIG], "approve:abc");
         // not approved: says so, with the reasons instead of the summary
         let mut c = e.clone();
         c.event = Some("COMMENT".into());

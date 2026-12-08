@@ -8,7 +8,7 @@ use super::Notifier;
 use crate::config::Config;
 use crate::forge::PrStatus;
 use crate::plugins::external::Host;
-use crate::record::Entry;
+use crate::record::{Channels, Entry};
 
 pub struct ExternalNotifier {
     host: Host,
@@ -41,16 +41,22 @@ impl ExternalNotifier {
 }
 
 impl Notifier for ExternalNotifier {
-    fn update(&self, key: &str, e: &mut Entry, _st: Option<&PrStatus>) -> anyhow::Result<bool> {
+    fn update(
+        &self,
+        key: &str,
+        e: &Entry,
+        _st: Option<&PrStatus>,
+        channels: &mut Channels,
+    ) -> anyhow::Result<bool> {
         let Some((sig, title, text, url)) = self.outcome.message(key, e) else {
             return Ok(true);
         };
-        if e.extra.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
+        if channels.get(&self.slot).and_then(Value::as_str) == Some(sig.as_str()) {
             return Ok(true);
         }
         let kind = sig.split(':').next().unwrap_or("");
         self.send(kind, key, &title, &text, &url)?;
-        e.extra.insert(self.slot.clone(), Value::String(sig));
+        channels.insert(self.slot.clone(), Value::String(sig));
         Ok(true)
     }
 
