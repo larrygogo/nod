@@ -176,7 +176,8 @@ fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
             .as_ref()
             .map(|v| v.meta.engine.clone())
             .filter(|x| !x.is_empty())
-            .unwrap_or_else(|| if e.verdict.is_some() { "claude".into() } else { String::new() }),
+            // a verdict from before engines were named
+            .unwrap_or_else(|| if e.verdict.is_some() { crate::reviewer::registry::BUILTIN[0].id.into() } else { String::new() }),
         key: key.to_string(),
         title: e.title.clone(),
         url: e.url.clone(),
@@ -488,8 +489,8 @@ async fn feishu_connect_poll(device_code: String) -> Result<FeishuConnect, Strin
 
 /// The plugin catalog in `lang` (the window's current language, which may not be saved yet).
 #[tauri::command]
-fn catalog(lang: Option<String>) -> Vec<crate::plugins::catalog::Plugin> {
-    crate::plugins::catalog(&lang.unwrap_or_else(self::lang))
+fn catalog(lang: Option<String>) -> Vec<crate::plugins::form::Plugin> {
+    crate::catalog::catalog(&lang.unwrap_or_else(self::lang))
 }
 
 /// Keep a copy of a saved configuration that cannot be read before it is replaced, so nothing is lost silently.

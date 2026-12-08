@@ -953,31 +953,6 @@ impl Config {
         rest
     }
 
-    /// These settings with `engine` tried first and, when `model` is not empty, using that model.
-    pub fn with_pick(&self, engine: &str, model: &str) -> Config {
-        let mut c = self.clone();
-        c.engine_first = engine.to_string();
-        if !model.is_empty() {
-            let r = &mut c.review;
-            match engine {
-                "claude" => r.model = model.into(),
-                "codex" => r.codex.model = model.into(),
-                "antigravity" => r.antigravity.model = model.into(),
-                "kimi" => r.kimi.model = model.into(),
-                "api" => r.api.model = model.into(),
-                e => {
-                    if let Some(a) = e
-                        .strip_prefix("api:")
-                        .and_then(|id| r.apis.iter_mut().find(|a| a.id == id))
-                    {
-                        a.model = model.into();
-                    }
-                }
-            }
-        }
-        c
-    }
-
     /// The settings of an OpenAI-compatible engine: `api`, or `api:<id>` from `review.apis`.
     pub fn api_for(&self, engine: &str) -> Option<&ApiEngine> {
         if engine == "api" {
@@ -1348,7 +1323,7 @@ engines = []
             repo: "o/r".into(),
             engine: "kimi".into(),
         }];
-        let p = c.with_pick("codex", "gpt-x");
+        let p = crate::reviewer::registry::with_pick(&c, "codex", "gpt-x");
         let o = p.engine_order("o/r", "me");
         assert_eq!(
             o,
@@ -1357,10 +1332,19 @@ engines = []
         );
         assert_eq!(p.review.codex.model, "gpt-x");
         assert_eq!(
-            c.with_pick("kimi", "").review.kimi.model,
+            crate::reviewer::registry::with_pick(&c, "kimi", "")
+                .review
+                .kimi
+                .model,
             c.review.kimi.model
         );
-        assert_eq!(c.with_pick("kimi", "k3").review.kimi.model, "k3");
+        assert_eq!(
+            crate::reviewer::registry::with_pick(&c, "kimi", "k3")
+                .review
+                .kimi
+                .model,
+            "k3"
+        );
     }
 
     #[test]

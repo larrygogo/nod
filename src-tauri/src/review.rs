@@ -508,29 +508,16 @@ pub fn scope(v: &mut Verdict, diff: &DiffLines) {
     }
 }
 
-/// The engine's name as people know it, for the review's signature.
-pub fn engine_name(id: &str) -> String {
-    match id {
-        "" | "claude" => "Claude Code".into(),
-        "codex" => "OpenAI Codex".into(),
-        "antigravity" => "Antigravity".into(),
-        "kimi" => "Kimi Code".into(),
-        "api" => "AI".into(),
-        a if a.starts_with("api:") => "AI".into(),
-        other => other.trim_start_matches("ext:").to_string(),
-    }
-}
-
-/// The signature at the end of a review ([review] footer_enabled / footer): None when turned off.
-pub fn footer_text(lang: &str, cfg: &crate::config::Review, engine: &str) -> Option<String> {
+/// The signature at the end of a review ([review] footer_enabled / footer), naming the engine as `name`: None when
+/// turned off.
+pub fn footer_text(lang: &str, cfg: &crate::config::Review, name: &str) -> Option<String> {
     if !cfg.footer_enabled {
         return None;
     }
-    let name = engine_name(engine);
     let text = if cfg.footer.trim().is_empty() {
-        tf(lang, "review.footer", &[("engine", &name)])
+        tf(lang, "review.footer", &[("engine", name)])
     } else {
-        cfg.footer.trim().replace("{engine}", &name)
+        cfg.footer.trim().replace("{engine}", name)
     };
     Some(text)
 }
@@ -903,18 +890,25 @@ pub mod tests {
     fn signature() {
         let mut c = crate::config::Review::default();
         // the default names the engine that actually reviewed
-        let f = footer_text("en", &c, "codex").unwrap();
+        let f = footer_text("en", &c, &crate::reviewer::registry::display_name("codex")).unwrap();
         assert!(f.contains("OpenAI Codex") && !f.contains("Claude"), "{f}");
-        assert!(footer_text("zh-CN", &c, "claude")
-            .unwrap()
-            .contains("Claude Code"));
+        assert!(footer_text(
+            "zh-CN",
+            &c,
+            &crate::reviewer::registry::display_name("claude")
+        )
+        .unwrap()
+        .contains("Claude Code"));
         c.footer = "  — reviewed with {engine} by our bot  ".into();
         assert_eq!(
-            footer_text("en", &c, "kimi").unwrap(),
+            footer_text("en", &c, &crate::reviewer::registry::display_name("kimi")).unwrap(),
             "— reviewed with Kimi Code by our bot"
         );
         c.footer_enabled = false;
-        assert_eq!(footer_text("en", &c, "claude"), None);
+        assert_eq!(
+            footer_text("en", &c, &crate::reviewer::registry::display_name("claude")),
+            None
+        );
         let body = build_review(
             "en",
             &pr("a"),

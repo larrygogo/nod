@@ -8,15 +8,48 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
+use super::registry::Builtin;
 use super::Engine;
 use crate::config::Config;
 use crate::forge::Pr;
+use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::review::{
     build_prompt, expand_path, validate_verdict, Meta, Verdict, REVIEW_TOOLS, SCHEMA,
 };
 use crate::util::{run_raw, which, RunOpts};
 
 pub struct Claude;
+
+/// Claude Code in the engine registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "claude",
+    name: "Claude Code",
+    make: || Box::new(Claude),
+    model: |r| &r.model,
+    model_mut: |r| &mut r.model,
+    signin_fix: ("在终端运行 claude，输入 /login 重新登录（想长期不过期可改用 claude setup-token）", "run claude in a terminal and type /login (claude setup-token gives a sign-in that lasts a year)"),
+    models: |_| super::models::provider_catalog(&super::models::get_catalog()?, "anthropic"),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("claude", "engine", "Claude Code",
+      l.t("用你自己的 Claude 订阅。", "Anthropic's Claude Code on your own subscription."),
+      "claude",
+      vec![
+          f("review.claude", l.t("程序路径", "Program"), "text").ph("claude").opt(),
+          f("review.claude_config_dir", l.t("Claude 配置目录", "Claude config directory"), "text")
+              .ph(&l.t("留空：用终端里登录的账号", "Empty: the account you signed in with in a terminal"))
+              .help(l.t(
+                  "只在想让 Nod 用另一个 Claude 账号时填：那个账号的配置目录（通常是 ~/.claude），不是用户目录。",
+                  "Only to use another Claude account: that account's config directory (normally ~/.claude), not your home folder.",
+              )).opt(),
+          f("review.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
+      ],
+      vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
+      "https://docs.claude.com/en/docs/claude-code/setup")
+}
 
 pub fn tools(lang: &str) -> &'static str {
     if lang == "en" {

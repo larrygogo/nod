@@ -15,6 +15,7 @@ pub mod codex;
 pub mod external;
 pub mod kimi;
 pub mod models;
+pub mod registry;
 
 use std::collections::HashMap;
 use std::fs;
@@ -276,17 +277,6 @@ pub struct Failed {
     pub error: String,
 }
 
-/// The model `engine` is set to use in the settings; empty = the engine's own default (or an external plugin's).
-pub fn configured_model(cfg: &Config, engine: &str) -> String {
-    match engine {
-        "claude" => cfg.review.model.clone(),
-        "codex" => cfg.review.codex.model.clone(),
-        "antigravity" => cfg.review.antigravity.model.clone(),
-        "kimi" => cfg.review.kimi.model.clone(),
-        e => cfg.api_for(e).map(|a| a.model.clone()).unwrap_or_default(),
-    }
-}
-
 pub trait Reviewer: Send + Sync {
     /// Returns (checkout, context dir with diff/commit files).
     fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)>;
@@ -310,6 +300,7 @@ pub trait Reviewer: Send + Sync {
 }
 
 pub use crate::util::safe_env;
+pub use registry::{configured_model, engine_named};
 
 /// Display name of the code host, for the prompt.
 pub fn platform(kind: &str) -> &'static str {
@@ -327,20 +318,6 @@ pub struct Router {
     pub ws: Arc<Workspace>,
     pub platform: &'static str,
     pub me: String,
-}
-
-/// The engine called `name`: built-in, or `ext:<plugin>`.
-pub fn engine_named(cfg: &Config, name: &str) -> Result<Box<dyn Engine>> {
-    Ok(match name {
-        "claude" => Box::new(claude::Claude),
-        "codex" => Box::new(codex::Codex),
-        "antigravity" => Box::new(antigravity::Antigravity),
-        "kimi" => Box::new(kimi::Kimi),
-        "api" => Box::new(api::Api),
-        n if n.starts_with("api:") => Box::new(api::ApiAt(n.to_string())),
-        n if n.starts_with("ext:") => Box::new(external::ExternalEngine::new(cfg, &n[4..])?),
-        n => return Err(anyhow!("unknown review engine {n:?}")),
-    })
 }
 
 /// Run the engines in `order` until one gives a verdict: when one fails for any reason (out of quota, signed out, a

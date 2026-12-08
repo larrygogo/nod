@@ -1,122 +1,8 @@
 //! What the window knows about every plugin: name, description, icon, settings (the form is built from these) and
 //! badges that state what the plugin can see or do.
 
-use serde::Serialize;
-
-use super::external;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Field {
-    /// Config path for engines and channels (`review.codex.model`); a field of the account for code hosts (`url`).
-    pub key: String,
-    pub label: String,
-    /// text | password | number | bool | select
-    pub kind: String,
-    pub options: Vec<(String, String)>,
-    pub placeholder: String,
-    pub help: String,
-    /// Stored in the system keychain; the window never receives the value.
-    pub secret: bool,
-    /// Works when left as it is (detected or defaulted): first-run setup folds it away.
-    pub optional: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Badge {
-    /// good | warn | info
-    pub tone: &'static str,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Plugin {
-    /// `github`, `codex`, `feishu`, `ext:<name>` …
-    pub id: String,
-    /// forge | engine | notify
-    pub kind: String,
-    pub name: String,
-    pub description: String,
-    /// Icon name the window knows (brand or generic).
-    pub icon: String,
-    pub builtin: bool,
-    pub fields: Vec<Field>,
-    pub badges: Vec<Badge>,
-    /// Setup guide.
-    pub help_url: String,
-    /// Could not be loaded (external plugins).
-    pub error: Option<String>,
-}
-
-struct L<'a>(&'a str);
-impl L<'_> {
-    fn t(&self, zh: &str, en: &str) -> String {
-        if self.0 == "en" { en } else { zh }.to_string()
-    }
-}
-
-fn f(key: &str, label: String, kind: &str) -> Field {
-    Field {
-        key: key.into(),
-        label,
-        kind: kind.into(),
-        options: vec![],
-        placeholder: String::new(),
-        help: String::new(),
-        secret: kind == "password",
-        optional: false,
-    }
-}
-
-impl Field {
-    fn ph(mut self, p: &str) -> Self {
-        self.placeholder = p.into();
-        self
-    }
-    fn help(mut self, h: String) -> Self {
-        self.help = h;
-        self
-    }
-    fn opt(mut self) -> Self {
-        self.optional = true;
-        self
-    }
-    fn options(mut self, o: &[(&str, &str)]) -> Self {
-        self.options = o
-            .iter()
-            .map(|(v, l)| (v.to_string(), l.to_string()))
-            .collect();
-        self
-    }
-}
-
-fn b(tone: &'static str, text: String) -> Badge {
-    Badge { tone, text }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn p(
-    id: &str,
-    kind: &str,
-    name: &str,
-    description: String,
-    icon: &str,
-    fields: Vec<Field>,
-    badges: Vec<Badge>,
-    help_url: &str,
-) -> Plugin {
-    Plugin {
-        id: id.into(),
-        kind: kind.into(),
-        name: name.into(),
-        description,
-        icon: icon.into(),
-        builtin: true,
-        fields,
-        badges,
-        help_url: help_url.into(),
-        error: None,
-    }
-}
+use crate::plugins::external;
+use crate::plugins::form::{b, f, p, Field, Plugin, L};
 
 const DOCS: &str = "https://github.com/larrygogo/nod/blob/main/docs";
 
@@ -154,51 +40,14 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
                   .help(l.t("在「设置 → 应用」创建，权限勾选 read:user、write:repository、write:issue。", "Create it under Settings → Applications with read:user, write:repository and write:issue.")),
           ],
           vec![b("info", l.t("令牌存系统钥匙串", "Token kept in the system keychain"))], &doc("forges")),
-        // ------------------------------------------------------------ review engines
-        p("claude", "engine", "Claude Code",
-          l.t("用你自己的 Claude 订阅。", "Anthropic's Claude Code on your own subscription."),
-          "claude",
-          vec![
-              f("review.claude", l.t("程序路径", "Program"), "text").ph("claude").opt(),
-              f("review.claude_config_dir", l.t("Claude 配置目录", "Claude config directory"), "text")
-                  .ph(&l.t("留空：用终端里登录的账号", "Empty: the account you signed in with in a terminal"))
-                  .help(l.t(
-                      "只在想让 Nod 用另一个 Claude 账号时填：那个账号的配置目录（通常是 ~/.claude），不是用户目录。",
-                      "Only to use another Claude account: that account's config directory (normally ~/.claude), not your home folder.",
-                  )).opt(),
-              f("review.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
-          ],
-          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
-          "https://docs.claude.com/en/docs/claude-code/setup"),
-        p("codex", "engine", "OpenAI Codex",
-          l.t("用你自己的 OpenAI 账号，在系统只读沙箱里运行。", "OpenAI's Codex CLI on your own account, in its read-only OS sandbox."),
-          "openai",
-          vec![
-              f("review.codex.exe", l.t("程序路径", "Program"), "text").ph("codex").opt(),
-              f("review.codex.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
-          ],
-          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读沙箱，不能联网", "Read-only sandbox, no network"))],
-          "https://developers.openai.com/codex/cli"),
-        p("antigravity", "engine", "Antigravity",
-          l.t("Google 的 Antigravity CLI，以只读模式运行。没有系统沙箱保证只读，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only mode. No OS sandbox enforces that, so by default it comments but never approves; turn on the switch below to let it approve."),
-          "antigravity",
-          vec![
-              f("review.antigravity.exe", l.t("程序路径", "Program"), "text").ph("agy").opt(),
-              f("review.antigravity.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
-              f("review.antigravity.allow_approve", l.t("允许自动 approve（隔离较弱）", "Allow auto-approval (weaker isolation)"), "bool").opt(),
-          ],
-          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("warn", l.t("无系统沙箱", "No OS sandbox"))],
-          "https://antigravity.google/docs/cli"),
-        p("kimi", "engine", "Kimi Code",
-          l.t("用你自己的 Kimi Code 账号。", "Moonshot's Kimi Code CLI on your own account."),
-          "kimi",
-          vec![
-              f("review.kimi.exe", l.t("程序路径", "Program"), "text").ph("kimi").opt(),
-              f("review.kimi.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default"))
-                  .help(l.t("填 Kimi Code 配置里的模型别名。", "An alias from Kimi Code's config.")).opt(),
-          ],
-          vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("good", l.t("只读，不能执行命令", "Read-only, no commands"))],
-          "https://moonshotai.github.io/kimi-code/"),
+    ];
+    // ------------------------------------------------------------ review engines
+    v.extend(
+        crate::reviewer::registry::BUILTIN
+            .iter()
+            .map(|e| (e.plugin)(&l)),
+    );
+    v.extend([
         p("api", "engine", l.t("模型 API", "Model API").as_str(),
           l.t(
               "直接调用模型接口，支持 OpenAI、OpenAI Responses、Anthropic、Google GenAI 四种协议；DeepSeek、Kimi、通义千问、Ollama 等兼容服务走 OpenAI 协议。接口不支持工具调用时只看代码改动。",
@@ -270,7 +119,7 @@ pub fn catalog(lang: &str) -> Vec<Plugin> {
               f("notify.webhook.secret", l.t("签名密钥（可选）", "Signing secret (optional)"), "password"),
           ],
           vec![], &format!("{DOCS}/webhook.md")),
-    ];
+    ]);
     let (ok, bad) = external::discover();
     for m in ok {
         let mut fields: Vec<Field> = m

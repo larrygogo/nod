@@ -161,20 +161,6 @@ pub fn quota_backoff(n: u32) -> f64 {
 /// An engine that is signed out is tried again at least this often, so fixing the sign-in is noticed soon.
 pub const SIGNIN_RETRY_MAX_S: f64 = 1800.0;
 
-/// How to get an engine that cannot run working again, in a few words.
-fn signin_fix(lang: &str, engine: &str) -> String {
-    let zh = lang != "en";
-    match engine {
-        "" | "claude" if zh => "在终端运行 claude，输入 /login 重新登录（想长期不过期可改用 claude setup-token）",
-        "" | "claude" => "run claude in a terminal and type /login (claude setup-token gives a sign-in that lasts a year)",
-        "codex" if zh => "在终端运行 codex login 重新登录",
-        "codex" => "run codex login in a terminal",
-        _ if zh => "到「插件」页检查审查引擎",
-        _ => "check the review engine on the Plugins page",
-    }
-    .to_string()
-}
-
 const RECALL: [&str; 6] = [
     "posted",
     "stale",
@@ -457,7 +443,7 @@ impl Engine {
             {
                 Some(p) => {
                     info!("{key}: {} picked for this review", p.engine);
-                    self.cfg.with_pick(&p.engine, &p.model)
+                    crate::reviewer::registry::with_pick(&self.cfg, &p.engine, &p.model)
                 }
                 None => self.cfg.clone(),
             };
@@ -600,8 +586,10 @@ impl Engine {
                     };
                     let id = ids[0].clone();
                     let sep = if self.lang() == "en" { ", " } else { "、" };
-                    let mut names: Vec<String> =
-                        ids.iter().map(|i| review::engine_name(i)).collect();
+                    let mut names: Vec<String> = ids
+                        .iter()
+                        .map(|i| crate::reviewer::registry::display_name(i))
+                        .collect();
                     names.dedup();
                     let engine = names.join(sep);
                     let until = self.store.get(&key).map(|e| e.retry_at).unwrap_or_default();
@@ -609,7 +597,13 @@ impl Engine {
                         tf(
                             self.lang(),
                             "note.signin_wait",
-                            &[("engine", &engine), ("fix", &signin_fix(self.lang(), &id))],
+                            &[
+                                ("engine", &engine),
+                                (
+                                    "fix",
+                                    &crate::reviewer::registry::signin_fix(self.lang(), &id),
+                                ),
+                            ],
                         )
                     } else {
                         tf(
@@ -746,7 +740,11 @@ impl Engine {
         self.store.with(key, |e| e.reasons = reasons.clone());
         let only_ci = reasons == ["ci_pending"] || reasons == ["ci_none_wait"];
         let commented = e.comment_sha == pr.head;
-        let footer = review::footer_text(self.lang(), &self.cfg.review, &verdict.meta.engine);
+        let footer = review::footer_text(
+            self.lang(),
+            &self.cfg.review,
+            &crate::reviewer::registry::display_name(&verdict.meta.engine),
+        );
         if (ci == "pending" || ci == "none_wait")
             && only_ci
             && waited < self.cfg.review.ci_wait_max_min
@@ -1113,7 +1111,11 @@ impl Engine {
                     .filter(|_| e0.verdict_sha == sha && e0.comment_sha != sha)
                     .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
                     .map(|(v, d)| {
-                        let footer = review::footer_text(&lang, &self.cfg.review, &v.meta.engine);
+                        let footer = review::footer_text(
+                            &lang,
+                            &self.cfg.review,
+                            &crate::reviewer::registry::display_name(&v.meta.engine),
+                        );
                         let mut b = review::build_review(
                             &lang,
                             &pr,

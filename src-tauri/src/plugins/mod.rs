@@ -2,8 +2,8 @@
 //! The adapters that make them look like built-in code hosts, review engines and notification channels live with
 //! those (`forge::external`, `reviewer::external`, `notify::external`).
 
-pub mod catalog;
 pub mod external;
+pub mod form;
 
 #[cfg(test)]
 use std::path::PathBuf;
@@ -12,8 +12,6 @@ use anyhow::{anyhow, Result};
 
 use crate::config::Config;
 use external::Host;
-
-pub use catalog::catalog;
 
 /// The running host of third-party plugin `name`, which must be of `kind`.
 pub fn host(cfg: &Config, name: &str, kind: &str) -> Result<Host> {

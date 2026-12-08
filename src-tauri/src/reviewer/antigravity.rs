@@ -17,13 +17,41 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
+use super::registry::Builtin;
 use super::{json_only, prompt_in_file, safe_env, verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
+use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::review::{build_prompt, Verdict};
 use crate::util::{run_raw, which, RunOpts};
 
 pub struct Antigravity;
+
+/// Antigravity in the engine registry.
+pub static ENTRY: Builtin = Builtin {
+    id: "antigravity",
+    name: "Antigravity",
+    make: || Box::new(Antigravity),
+    model: |r| &r.antigravity.model,
+    model_mut: |r| &mut r.antigravity.model,
+    signin_fix: super::registry::GENERIC_FIX,
+    models: |_| super::models::provider_catalog(&super::models::get_catalog()?, "google"),
+    plugin,
+};
+
+/// Its entry on the Plugins page.
+fn plugin(l: &L) -> Plugin {
+    p("antigravity", "engine", "Antigravity",
+      l.t("Google 的 Antigravity CLI，以只读模式运行。没有系统沙箱保证只读，所以默认只评论、不 approve；打开下面的开关后也会 approve。", "Google's Antigravity CLI in read-only mode. No OS sandbox enforces that, so by default it comments but never approves; turn on the switch below to let it approve."),
+      "antigravity",
+      vec![
+          f("review.antigravity.exe", l.t("程序路径", "Program"), "text").ph("agy").opt(),
+          f("review.antigravity.model", l.t("模型", "Model"), "text").ph(&l.t("默认", "Default")).opt(),
+          f("review.antigravity.allow_approve", l.t("允许自动 approve（隔离较弱）", "Allow auto-approval (weaker isolation)"), "bool").opt(),
+      ],
+      vec![b("good", l.t("读整个仓库", "Reads the whole repository")), b("warn", l.t("无系统沙箱", "No OS sandbox"))],
+      "https://antigravity.google/docs/cli")
+}
 
 pub fn tools(lang: &str) -> &'static str {
     if lang == "en" {

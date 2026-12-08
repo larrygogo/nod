@@ -62,11 +62,10 @@ pub fn refresh(cfg: &Config, engine: &str) -> Listed {
 
 /// The models `engine` can use now.
 pub fn fetch(cfg: &Config, engine: &str) -> Result<Vec<ApiModel>> {
+    if let Some(b) = super::registry::builtin(engine) {
+        return (b.models)(cfg);
+    }
     match engine {
-        "kimi" => kimi(&run(&cfg.review.kimi.exe, &["provider", "list", "--json"])?),
-        "codex" => codex(&run(&cfg.review.codex.exe, &["debug", "models"])?),
-        "" | "claude" => catalog(&get_catalog()?, "anthropic"),
-        "antigravity" => catalog(&get_catalog()?, "google"),
         e if e == "api" || e.starts_with("api:") => {
             let a = cfg.api_for(e).ok_or_else(|| anyhow!("no engine {e}"))?;
             if a.base_url.trim().is_empty() {
@@ -79,7 +78,7 @@ pub fn fetch(cfg: &Config, engine: &str) -> Result<Vec<ApiModel>> {
 }
 
 /// Run an engine's command line and return what it printed.
-fn run(exe: &str, args: &[&str]) -> Result<String> {
+pub(super) fn run(exe: &str, args: &[&str]) -> Result<String> {
     let path = which(exe).ok_or_else(|| anyhow!("{exe} not found on PATH"))?;
     let path = path.to_string_lossy().to_string();
     let mut argv = vec![path.as_str()];
@@ -104,7 +103,7 @@ fn run(exe: &str, args: &[&str]) -> Result<String> {
     Ok(o.stdout)
 }
 
-fn get_catalog() -> Result<Value> {
+pub(super) fn get_catalog() -> Result<Value> {
     let r = ureq::get(CATALOG)
         .timeout(Duration::from_secs(20))
         .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")))
@@ -125,7 +124,7 @@ fn json_in(out: &str) -> Result<Value> {
 }
 
 /// `kimi provider list --json`: every model alias set up in Kimi Code (the alias is what `--model` takes).
-fn kimi(out: &str) -> Result<Vec<ApiModel>> {
+pub(super) fn kimi_list(out: &str) -> Result<Vec<ApiModel>> {
     let v = json_in(out)?;
     let models = v["models"]
         .as_object()
@@ -149,7 +148,7 @@ fn kimi(out: &str) -> Result<Vec<ApiModel>> {
 }
 
 /// `codex debug models`: the models Codex offers in its picker, in its order.
-fn codex(out: &str) -> Result<Vec<ApiModel>> {
+pub(super) fn codex_list(out: &str) -> Result<Vec<ApiModel>> {
     let v = json_in(out)?;
     let mut list: Vec<&Value> = v["models"]
         .as_array()
@@ -172,7 +171,7 @@ fn codex(out: &str) -> Result<Vec<ApiModel>> {
 
 /// One provider's models in the models.dev catalog that can review: they call tools, answer in text and are not
 /// retired. Newest first.
-fn catalog(v: &Value, provider: &str) -> Result<Vec<ApiModel>> {
+pub(super) fn provider_catalog(v: &Value, provider: &str) -> Result<Vec<ApiModel>> {
     let models = v[provider]["models"]
         .as_object()
         .ok_or_else(|| anyhow!("models.dev lists no {provider} models"))?;
@@ -211,7 +210,7 @@ mod tests {
 {"providers": {"p": {"apiKey": "SECRET"}}, "models": {
   "kimi-code/k3": {"provider": "managed:kimi-code", "model": "k3", "maxContextSize": 1048576, "displayName": "K3"},
   "relay/claude-opus-5-5": {"provider": "r", "model": "claude-opus-5-5"}}}"#;
-        let m = kimi(out).unwrap();
+        let m = kimi_list(out).unwrap();
         assert_eq!(m.len(), 2);
         let k3 = &m[0];
         assert_eq!(k3.id, "kimi-code/k3", "Kimi's own models first");
@@ -227,7 +226,11 @@ mod tests {
             {"slug": "a", "display_name": "A", "visibility": "list", "priority": 1, "context_window": 2},
         ]})
         .to_string();
-        let ids: Vec<String> = codex(&out).unwrap().into_iter().map(|m| m.id).collect();
+        let ids: Vec<String> = codex_list(&out)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(ids, vec!["a", "b"]);
     }
 
@@ -241,11 +244,11 @@ mod tests {
             "no-tools": {"tool_call": false, "release_date": "2026-01-01"},
             "image": {"tool_call": true, "release_date": "2026-02-01", "modalities": {"output": ["image"]}},
         }}});
-        let m = catalog(&v, "anthropic").unwrap();
+        let m = provider_catalog(&v, "anthropic").unwrap();
         let ids: Vec<&str> = m.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ids, vec!["new", "old"]);
         assert_eq!(m[0].context, 1000000);
-        assert!(catalog(&v, "google").is_err());
+        assert!(provider_catalog(&v, "google").is_err());
     }
 
     /// Against the real command lines and catalog: `cargo test live_model_lists -- --ignored --nocapture`.
