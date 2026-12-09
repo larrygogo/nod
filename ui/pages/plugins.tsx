@@ -785,12 +785,12 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
             const weigh = (n: number) => save(rows, on ? drawn.map((d) => (d.model === r.id ? { ...d, weight: n } : d)).filter((d) => d.weight > 0) : [...drawn, { model: r.id, weight: n }]);
             return <Fragment key={i}>
               <input type="checkbox" checked={on} disabled={!r.id || (on && drawn.length === 1)} aria-label={t("pool.join")}
-                title={on && drawn.length === 1 ? t("pool.help") : undefined}
+                title={on && drawn.length === 1 ? t("pool.last") : undefined}
                 onChange={() => save(rows, on ? drawn.filter((d) => d.model !== r.id) : [...drawn, { model: r.id, weight: 1 }])} />
               <TextInput mono value={r.id} placeholder="model-id" onInput={(v) => put({ id: v })} />
               <TextInput type="number" value={r.context || ""} placeholder={t("api.auto")} onInput={(v) => put({ context: Number(v) || 0 })} />
               <TextInput value={r.name ?? ""} placeholder={r.id} onInput={(v) => put({ name: v })} />
-              <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} onChange={(n) => (n > 0 || drawn.length > 1 || !on) && weigh(n)} />
+              <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
               <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
               <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
             </Fragment>;

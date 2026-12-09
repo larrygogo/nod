@@ -4,7 +4,7 @@ import { enabledEngines, getPath, poolOf, setPath, setPool, type ApiEndpoint, ty
 import { useStore } from "../store";
 import { Icon } from "../icons";
 import { t } from "../i18n";
-import { InfoTip, TextInput } from "../ui";
+import { InfoTip } from "../ui";
 import { MODEL_FIELDS, ModelPicker } from "./engine-choice";
 
 /** Where `engine` keeps the model it is set to use. */
@@ -47,10 +47,20 @@ export function savePool(c: Config, engine: string, list: PoolModel[]) {
   } else setPool(c, engine, list, path);
 }
 
-/** A weight field: whole numbers 0–100. */
-export function WeightInput({ value, onChange, disabled, label }: { value: number; onChange: (n: number) => void; disabled?: boolean; label: string }) {
-  return <TextInput type="number" value={value} disabled={disabled} aria-label={label}
-    onInput={(v) => onChange(Math.max(0, Math.min(100, Math.round(Number(v) || 0))))} />;
+/** A weight field: whole numbers `min`–100 (min 1 for the last model with a weight, which cannot sit out). A value
+ *  below the floor is put back in the field at once, so it never shows a number that is not kept. */
+export function WeightInput({ value, onChange, disabled, label, min = 0, title }: {
+  value: number; onChange: (n: number) => void; disabled?: boolean; label: string; min?: number; title?: string;
+}) {
+  return <input class="input" type="number" min={min} max={100} value={value} disabled={disabled} aria-label={label} title={title}
+    onInput={(e) => {
+      const el = e.target as HTMLInputElement;
+      if (el.value === "") return; // typing over the number: wait for a digit
+      const n = Math.max(min, Math.min(100, Math.round(Number(el.value) || 0)));
+      if (String(n) !== el.value) el.value = String(n);
+      onChange(n);
+    }}
+    onBlur={(e) => { const el = e.target as HTMLInputElement; if (el.value === "") el.value = String(value); }} />;
 }
 
 /** The pool of a command-line engine (Claude Code, Codex, Kimi, Antigravity): one row per model. */
@@ -71,17 +81,23 @@ export function ModelPool({ engine, engineName }: { engine: string; engineName: 
         <span class="muted small">{t("pool.weight")}</span>
         <span class="muted small" title={t("pool.chance_help")}>{t("pool.chance")}</span>
         <span />
-        {rows.map((r, i) => (
+        {rows.map((r, i) => {
+          // the last model with a weight stays in: an engine switched on always reviews with something
+          const last = r.weight > 0 && rows.filter((x) => x.weight > 0).length === 1;
+          return (
           <div class="pool-row" key={`${i}`}>
             <ModelPicker engine={engine} engineName={engineName} value={r.model} quiet
               onChange={(v) => put(rows.map((x, j) => (j === i ? { ...x, model: v } : x)))} />
-            <WeightInput value={r.weight} label={t("pool.weight")} onChange={(w) => put(rows.map((x, j) => (j === i ? { ...x, weight: w } : x)))} />
+            <WeightInput value={r.weight} label={t("pool.weight")} min={last ? 1 : 0} title={last ? t("pool.last") : undefined}
+              onChange={(w) => put(rows.map((x, j) => (j === i ? { ...x, weight: w } : x)))} />
             <span class={`pool-chance${r.weight ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off ? "—" : chanceOf(draft, engine, r.weight) || "—"}</span>
             {rows.length > 1
-              ? <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => put(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>
+              ? <button class="icon-btn" aria-label={t("btn.remove")} title={last ? t("pool.last") : t("btn.remove")} disabled={last}
+                  onClick={() => put(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>
               : <span />}
           </div>
-        ))}
+          );
+        })}
       </div>
       <button class="link small api-add-model" onClick={() => put([...rows, { model: "", weight: 1 }])}><Icon name="plus" size={13} />{t("pool.add")}</button>
     </div>

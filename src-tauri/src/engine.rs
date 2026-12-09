@@ -382,13 +382,15 @@ impl Engine {
             if same && e.status == "reviewing" {
                 // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
                 // switched on: each may run after the one before timed out)
-                let runs = self
+                let units: usize = self
                     .cfg
                     .enabled_engines()
                     .iter()
                     .map(|e| crate::reviewer::draw::pool_of(&self.cfg, e).len())
-                    .sum::<usize>()
-                    .max(1) as f64;
+                    .sum();
+                // an engine picked by hand for this commit runs too, switched on or not
+                let picked = usize::from(e.pick.as_ref().is_some_and(|p| p.sha == pr.head));
+                let runs = (units + picked).max(1) as f64;
                 if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
                     continue;
                 }

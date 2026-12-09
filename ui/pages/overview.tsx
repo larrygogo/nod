@@ -251,7 +251,11 @@ function EngineComparison() {
   const counted = engineMetrics(ov.rows, from);
   const byModel = engineMetrics(ov.rows, from, true);
   const allModels = engineMetrics(ov.rows, 0, true);
-  const metrics = ordered(counted, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
+  // an engine whose stats were cleared keeps its line (empty, with the date) until new reviews come in; only "hide"
+  // takes a line away
+  const kept = everything.map((m) => counted.find((x) => x.engine === m.engine) ?? (prefs.resets[m.engine] ? emptyMetric(m.engine, "") : null))
+    .filter((m): m is EngineMetric => !!m);
+  const metrics = ordered(kept, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
   const plugin = (pid: string) => catalog.find((p) => p.id === pid);
   const hiddenN = everything.filter((m) => prefs.hidden.includes(m.engine)).length;
   const anyReset = prefs.since > 0 || Object.keys(prefs.resets).length > 0;
