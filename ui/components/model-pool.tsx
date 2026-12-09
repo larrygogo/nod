@@ -60,7 +60,8 @@ export function ModelPool({ engine, engineName }: { engine: string; engineName: 
   const listed = poolOf(draft, engine);
   const rows: PoolModel[] = listed.length ? listed : [{ model: path ? String(getPath(draft, path) ?? "") : "", weight: 1 }];
   const off = !enabledEngines(draft).includes(engine);
-  const put = (list: PoolModel[]) => edit((c) => savePool(c, engine, list));
+  // at least one model keeps a weight: an engine switched on with every weight at 0 would still review with its own model
+  const put = (list: PoolModel[]) => { if (list.some((m) => m.weight > 0)) edit((c) => savePool(c, engine, list)); };
   return (
     <div class="field pool">
       <span class="field-label">{t("pool.title")}</span>

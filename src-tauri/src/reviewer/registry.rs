@@ -81,10 +81,16 @@ pub fn with_pick(cfg: &Config, engine: &str, model: &str) -> Config {
 
 /// These settings with `engine` using `model` (empty = as they are).
 pub fn with_model(cfg: &Config, engine: &str, model: &str) -> Config {
-    let mut c = cfg.clone();
     if model.is_empty() {
-        return c;
+        return cfg.clone();
     }
+    with_exact_model(cfg, engine, model)
+}
+
+/// These settings with `engine` using exactly `model`; empty = the engine's own default, not the model it is set to
+/// use (a pool row "default" means the engine's default).
+pub fn with_exact_model(cfg: &Config, engine: &str, model: &str) -> Config {
+    let mut c = cfg.clone();
     if let Some(b) = BUILTIN.iter().find(|b| b.id == engine) {
         *(b.model_mut)(&mut c.review) = model.into();
     } else if engine == "api" {
@@ -162,6 +168,20 @@ mod tests {
         assert_eq!(
             with_pick(&c, "codex", "").review.codex.model,
             c.review.codex.model
+        );
+    }
+
+    #[test]
+    fn a_default_row_runs_the_engines_default_not_its_set_model() {
+        let mut c = Config::default();
+        c.review.model = "opus".into();
+        assert_eq!(
+            configured_model(&with_exact_model(&c, "claude", ""), "claude"),
+            ""
+        );
+        assert_eq!(
+            configured_model(&with_model(&c, "claude", ""), "claude"),
+            "opus"
         );
     }
 

@@ -54,7 +54,12 @@ pub fn review_order_with(
         }
     }
     let mut units: Vec<(Pick, u32)> = vec![];
-    for e in cfg.enabled_engines() {
+    // an engine picked by hand takes part even when it is switched off (with its own models, when none was picked)
+    let mut engines = cfg.enabled_engines();
+    if !cfg.engine_first.is_empty() && !engines.contains(&cfg.engine_first) {
+        engines.push(cfg.engine_first.clone());
+    }
+    for e in engines {
         for m in pool_of(cfg, &e) {
             units.push((
                 Pick {
@@ -237,6 +242,26 @@ mod tests {
             }
         );
         assert_eq!(o[1].engine, "codex");
+    }
+
+    #[test]
+    fn an_engine_picked_by_hand_runs_first_even_when_off_and_without_a_model() {
+        let c = parse(
+            "[review]\nengines = [\"claude\", \"kimi\"]\n[review.codex]\nmodel = \"gpt-x\"\n",
+        )
+        .unwrap();
+        for s in 1..20 {
+            let p = crate::reviewer::registry::with_pick(&c, "codex", "");
+            let o = review_order_with(&p, "o/r", "me", &mut seeded(s));
+            assert_eq!(
+                o[0],
+                Pick {
+                    engine: "codex".into(),
+                    model: "gpt-x".into()
+                }
+            );
+            assert_eq!(o.len(), 3);
+        }
     }
 
     #[test]

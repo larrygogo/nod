@@ -554,7 +554,7 @@ impl Reviewer for Router {
     ) -> Result<Verdict> {
         let order = draw::review_order(cfg, &pr.repo, &self.me);
         with_failover(&pr.key(), &order, failed, started, |p| {
-            let c = registry::with_model(cfg, &p.engine, &p.model);
+            let c = registry::with_exact_model(cfg, &p.engine, &p.model);
             engine_named(&c, &p.engine)?.ask(&c, pr, wt, ctx, discussion, self.platform)
         })
     }

@@ -1,11 +1,11 @@
 // The home pane (right of the review list while nothing is picked): is it working (and the fix if not), what waits on
 // you, the week, the engines compared, and the chain a review runs through.
-import type { ApiEndpoint, Row } from "../api";
+import type { ApiEndpoint, ApiModel, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
 import { lang, t } from "../i18n";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
 import { SEV, daily, dayStart, engineMetrics, needsYou, type EngineMetric } from "../derive";
@@ -210,10 +210,21 @@ function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
 }
 const dateOf = (ts: number) => new Date(ts * 1000).toLocaleDateString(lang(), { month: "long", day: "numeric" });
 
-/** A model as people know it: the name an API engine's table gives it, or its id; "" = the engine's default. */
-function useModelName() {
+/** A model as people know it: the name its engine's model list gives it (an API engine's table, or the list last
+ *  synced from the engine), or its id; "" = the engine's default. */
+function useModelName(engines: string[]) {
   const { draft } = useStore();
+  const [listed, setListed] = useState<Record<string, ApiModel[]>>({});
+  const want = engines.filter((e) => !(e in listed)).join(",");
+  useEffect(() => {
+    if (!want) return;
+    let live = true;
+    Promise.all(want.split(",").map((e) => api.engineModelsCached(e).then((l) => [e, l?.models ?? []] as const).catch(() => [e, []] as const)))
+      .then((got) => { if (live) setListed((x) => ({ ...x, ...Object.fromEntries(got) })); });
+    return () => { live = false; };
+  }, [want]);
   const names = new Map<string, string>();
+  for (const [e, ms] of Object.entries(listed)) for (const m of ms) if (m.name) names.set(modelKey(e, m.id), m.name);
   for (const a of [draft.review.api, ...((draft.review.apis ?? []) as ApiEndpoint[])] as (ApiEndpoint | undefined)[]) {
     const engine = !a ? "" : a === draft.review.api ? "api" : `api:${a.id}`;
     for (const m of a?.models ?? []) if (m.name) names.set(modelKey(engine, m.id), m.name);
@@ -221,14 +232,20 @@ function useModelName() {
   return (engine: string, model: string) => (model ? names.get(modelKey(engine, model)) ?? model : t("ov.eng.default_model"));
 }
 
+/** A line with nothing counted yet (a model whose stats were just cleared). */
+const emptyMetric = (engine: string, model: string): EngineMetric => ({
+  engine, model, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0, sev: { high: 0, medium: 0, low: 0, nit: 0 },
+  ownFindings: 0, oldFindings: 0, followUps: 0, fixed: 0, heldSettled: 0, overridden: 0,
+});
+
 /** Side-by-side quality comparison across AI engines based on historical review outcomes; an engine that reviewed
  *  with more than one model also shows each model under it. */
 function EngineComparison() {
   const { ov, catalog, go } = useStore();
   const [prefs, setPrefs] = useState(loadPrefs);
   const [managing, setManaging] = useState(false);
-  const modelName = useModelName();
   const everything = engineMetrics(ov.rows);
+  const modelName = useModelName(everything.map((m) => m.engine));
   if (everything.length === 0) return null;
   const from = cutoff(prefs);
   const counted = engineMetrics(ov.rows, from);
@@ -265,7 +282,9 @@ function EngineComparison() {
           <span title={t("ov.eng.tip_findings")}>{t("ov.eng.col_findings")}</span>
         </div>
         {metrics.map((m) => {
-          const models = byModel.filter((x) => x.engine === m.engine);
+          // every model the engine reviewed with, also one whose stats were just cleared (shown empty, with the date)
+          const models = allModels.filter((x) => x.engine === m.engine)
+            .map((x) => byModel.find((y) => y.engine === x.engine && y.model === x.model) ?? emptyMetric(x.engine, x.model ?? ""));
           const since = Math.max(prefs.since, prefs.resets[m.engine] ?? 0);
           return <Fragment key={m.engine}>
             <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)} />
