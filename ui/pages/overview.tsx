@@ -203,9 +203,9 @@ const modelKey = (engine: string, model: string) => `${engine}|${model}`;
 /** From when on the reviews of `engine` with `model` count: the latest of the resets that cover it. */
 const cutoff = (p: ComparePrefs) => (engine: string, model: string) =>
   Math.max(p.since, p.resets[engine] ?? 0, p.resets[modelKey(engine, model)] ?? 0);
-/** Whether the stats of `engine`, or of any of its models, were cleared. */
+/** Whether the stats of `engine`, or of any of its models, were cleared after the last reset of everything. */
 const wasCleared = (p: ComparePrefs, engine: string) =>
-  Object.keys(p.resets).some((k) => k === engine || k.startsWith(`${engine}|`));
+  Object.entries(p.resets).some(([k, at]) => (k === engine || k.startsWith(`${engine}|`)) && at > p.since);
 /** Engines in the order picked; ones not placed yet keep their own order after them. */
 function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
   const at = (x: T) => { const i = order.indexOf(id(x)); return i < 0 ? order.length + items.indexOf(x) : i; };
