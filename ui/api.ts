@@ -89,9 +89,12 @@ export function withApis(catalog: Plugin[], c: Config | null): Plugin[] {
   const base = catalog.find((p) => p.id === "api");
   if (!base || !c) return catalog;
   // the name is edited in the pane's title (apiNamePath), not as a field
-  const main: Plugin = { ...base, name: c.review.api?.name || base.name };
+  // An API engine the user named shows its initial instead of the shared plug, so two of them (a relay and a proxy,
+  // say) are told apart in the engine table, the chain and the plugin list; unnamed ones keep the plug.
+  const mark = (name: string | undefined) => (name?.trim() ? `letter:${Array.from(name.trim())[0].toUpperCase()}` : base.icon);
+  const main: Plugin = { ...base, name: c.review.api?.name || base.name, icon: mark(c.review.api?.name) };
   const extra = ((c.review.apis ?? []) as ApiEndpoint[]).map((a, i): Plugin => ({
-    ...base, id: `api:${a.id}`, name: a.name || `${base.name} ${i + 2}`,
+    ...base, id: `api:${a.id}`, name: a.name || `${base.name} ${i + 2}`, icon: mark(a.name),
     fields: base.fields.map((f) => ({ ...f, key: f.key.replace(/^review\.api\./, `review.apis.${i}.`) })),
   }));
   const at = catalog.indexOf(base);

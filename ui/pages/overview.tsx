@@ -52,7 +52,7 @@ export function OverviewPane() {
   const activeForges = accounts(draft).filter((a) => a.enabled);
   const chainItem = (key: string, icon: string, name: string, h?: string) => (
     <span class={`chain-item${h ? " " + h : ""}`} key={key} title={h ? `${name} · ${t(h === "bad" ? "pl.broken" : "pl.attention")}` : name}>
-      <Tile icon={icon} size={22} />{h && <Icon name="alert" size={12} />}</span>
+      <Tile icon={icon} size={20} /><span class="chain-name">{name}</span>{h && <Icon name="alert" size={12} />}</span>
   );
 
   return (
@@ -92,12 +92,19 @@ export function OverviewPane() {
       <section class="block chain-block">
       <header class="block-head"><div class="block-title-row"><h2 class="block-title">{t("ov.chain_title")}</h2></div></header>
       <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
-        {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
-        <Icon name="arrow-right" size={12} />
-        {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
-        <Icon name="arrow-right" size={12} />
-        {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
-          : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+        {/* three stages; each arrow opens the stage after it, so a wrapped line never ends on a lone arrow */}
+        <span class="chain-stage">
+          {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
+        </span>
+        <span class="chain-stage">
+          <Icon name="arrow-right" size={12} />
+          {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
+        </span>
+        <span class="chain-stage">
+          <Icon name="arrow-right" size={12} />
+          {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
+            : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+        </span>
       </button>
       </section>
     </div>
@@ -314,8 +321,11 @@ function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; ico
     <button class="engine-row" onClick={onClick}>
       <span class="engine-name">
         <Tile icon={p?.icon ?? "plugin"} size={20} />
-        <span class="ellipsis">{p?.name ?? m.engine}</span>
-        {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
+        {/* failures sit under the name like the other cells' second line, so every row has the same shape */}
+        <span class="engine-who">
+          <span class="ellipsis">{p?.name ?? m.engine}</span>
+          {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
+        </span>
       </span>
       <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
       <span class="engine-cell" data-label={t("ov.eng.col_approve")} title={t("ov.eng.tip_approve")}>
