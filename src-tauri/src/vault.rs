@@ -433,7 +433,10 @@ recipient = "email:me@example.com"
         );
         assert_eq!(c.notify.active(), vec!["feishu".to_string()]);
         assert_eq!(c.enabled_engines(), ["claude"]);
-        assert_eq!(c.engine_order("acme/app", "me"), ["claude"]);
+        assert_eq!(
+            crate::reviewer::draw::engines_in_order(&c, "acme/app", "me"),
+            ["claude"]
+        );
         let (disk, kept) = stash(&c, &c);
         assert!(kept.is_empty());
         let text = crate::config::dumps(&disk);

@@ -94,6 +94,36 @@ pub struct Review {
     /// use (default, fallback, per-repository rules); `upgrade` fills it in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engines: Option<Vec<String>>,
+    /// The models of each engine that take part in the draw, with their weights (`[[review.pool.claude]]`). An
+    /// engine not listed draws only the model it is set to use, with weight 1; a model with weight 0 sits out.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pool: std::collections::BTreeMap<String, Vec<PoolModel>>,
+}
+
+/// One model of an engine in the draw. Each review orders every (engine, model) switched on at random, the chance
+/// of going first in proportion to `weight`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct PoolModel {
+    /// Empty = the engine's own default model.
+    pub model: String,
+    pub weight: u32,
+}
+
+impl Default for PoolModel {
+    fn default() -> Self {
+        PoolModel {
+            model: String::new(),
+            weight: 1,
+        }
+    }
+}
+
+/// One way to review: an engine and the model it uses ("" = its default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    pub engine: String,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -207,6 +237,27 @@ pub struct ApiEngine {
     /// The endpoint's models as listed in the window; `model` is the one that reviews.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ApiModel>,
+    /// How the window draws it; none = its initial (or the plug, unnamed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<Avatar>,
+}
+
+/// A picture for an API engine, made in the window: up to two characters on a colour, or an image.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct Avatar {
+    /// Up to two characters; empty = the engine's initial.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// "solid" (white text on the colour) or "outline" (coloured text and ring).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub style: String,
+    /// A colour of the window's palette, by name ("blue", "g-ocean", …).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    /// A small picture (a data: URL, at most 96 px), drawn instead of the text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
 }
 
 /// One model of an API endpoint.
@@ -238,6 +289,7 @@ impl Default for ApiEngine {
             params: String::new(),
             max_diff_kb: 0,
             models: vec![],
+            avatar: None,
         }
     }
 }
@@ -303,6 +355,7 @@ impl Default for Review {
             api: ApiEngine::default(),
             apis: vec![],
             engines: None,
+            pool: Default::default(),
         }
     }
 }
@@ -607,6 +660,9 @@ pub struct Config {
     /// Runtime only: the engine someone picked for this one review ("Review" with an engine chosen), tried first.
     #[serde(skip)]
     pub engine_first: String,
+    /// Runtime only: the model picked with `engine_first`; empty = the engine's models drawn as usual.
+    #[serde(skip)]
+    pub model_first: String,
 }
 
 impl Default for Config {
@@ -623,6 +679,7 @@ impl Default for Config {
             dry_run: false,
             test_direct_button_on_own_pr: false,
             engine_first: String::new(),
+            model_first: String::new(),
         }
     }
 }
@@ -933,28 +990,6 @@ impl Config {
         self.forges.clone()
     }
 
-    /// The engines to try for `repo`, in order: the one a per-repository rule names (when it is switched on), then
-    /// the others switched on in random order. A review takes the first that gives a verdict.
-    pub fn engine_order(&self, repo: &str, me: &str) -> Vec<String> {
-        let mut rest = self.enabled_engines();
-        shuffle(&mut rest);
-        if let Some(r) = self
-            .review
-            .per_repo
-            .iter()
-            .find(|r| self.engine_on(&r.engine) && repo_matches(&r.repo, repo, me))
-        {
-            rest.retain(|e| *e != r.engine);
-            rest.insert(0, r.engine.clone());
-        }
-        // picked for this review: first, switched on or not (the others still take over when it fails)
-        if !self.engine_first.is_empty() {
-            rest.retain(|e| *e != self.engine_first);
-            rest.insert(0, self.engine_first.clone());
-        }
-        rest
-    }
-
     /// The settings of an OpenAI-compatible engine: `api`, or `api:<id>` from `review.apis`.
     pub fn api_for(&self, engine: &str) -> Option<&ApiEngine> {
         if engine == "api" {
@@ -989,23 +1024,6 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.notify.webhook.secret.clone())
-    }
-}
-
-/// Put `v` in random order (seeded from the clock: picking an engine needs no better randomness).
-pub fn shuffle<T>(v: &mut [T]) {
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15)
-        | 1;
-    for i in (1..v.len()).rev() {
-        // xorshift64*
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        let j = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) % (i as u64 + 1)) as usize;
-        v.swap(i, j);
     }
 }
 
@@ -1074,6 +1092,38 @@ pub fn save(cfg: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_pool_and_a_picture_come_back_as_they_were_written() {
+        // what the window sends: two Claude models with weights, an endpoint with a picture
+        let v = serde_json::json!({
+            "review": {
+                "engines": ["claude", "api:relay"],
+                "pool": {"claude": [{"model": "opus", "weight": 3}, {"model": "sonnet", "weight": 1}]},
+                "apis": [{"id": "relay", "name": "Relay", "protocol": "openai", "base_url": "https://x.example/v1",
+                          "model": "m", "key": "", "params": "",
+                          "avatar": {"text": "中转", "style": "outline", "color": "g-sunset", "image": ""}}]
+            }
+        });
+        let c: Config = serde_json::from_value(v).unwrap();
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("[[review.pool.claude]]"), "{text}");
+        let back = parse(&text).unwrap();
+        assert_eq!(back.review.pool["claude"].len(), 2);
+        assert_eq!(back.review.pool["claude"][0].weight, 3);
+        let a = back.review.apis[0].avatar.clone().unwrap();
+        assert_eq!(
+            (a.text.as_str(), a.style.as_str(), a.color.as_str()),
+            ("中转", "outline", "g-sunset")
+        );
+        // nothing set: nothing written
+        assert!(!toml::to_string(&Config::default())
+            .unwrap()
+            .contains("pool"));
+        assert!(!toml::to_string(&Config::default())
+            .unwrap()
+            .contains("avatar"));
+    }
 
     #[test]
     fn feishu_recipient_takes_what_people_type() {
@@ -1326,7 +1376,7 @@ engines = []
             engine: "kimi".into(),
         }];
         let p = crate::reviewer::registry::with_pick(&c, "codex", "gpt-x");
-        let o = p.engine_order("o/r", "me");
+        let o = crate::reviewer::draw::engines_in_order(&p, "o/r", "me");
         assert_eq!(
             o,
             ["codex", "kimi", "claude"],
@@ -1355,7 +1405,7 @@ engines = []
         c.review.engines = Some(vec!["claude".into(), "codex".into(), "kimi".into()]);
         let mut firsts = std::collections::HashSet::new();
         for _ in 0..300 {
-            let o = c.engine_order("o/r", "me");
+            let o = crate::reviewer::draw::engines_in_order(&c, "o/r", "me");
             assert_eq!(o.len(), 3);
             firsts.insert(o[0].clone());
             std::thread::sleep(std::time::Duration::from_micros(50));
@@ -1409,7 +1459,7 @@ max_diff_kb = 64
         assert_eq!(c.api_for("api:ds").unwrap().model, "deepseek-chat");
         assert!(c.api_for("api:nope").is_none() && c.api_for("api").is_some());
         // the repository's own engine first, then the others
-        let o = c.engine_order("o/a", "me");
+        let o = crate::reviewer::draw::engines_in_order(&c, "o/a", "me");
         assert_eq!(o[0], "api:ds");
         let mut rest = o[1..].to_vec();
         rest.sort();
@@ -1418,7 +1468,7 @@ max_diff_kb = 64
 
         c.review.engines = Some(vec!["kimi".into()]);
         assert_eq!(
-            c.engine_order("o/a", "me"),
+            crate::reviewer::draw::engines_in_order(&c, "o/a", "me"),
             ["kimi"],
             "the rule's engine is off"
         );

@@ -55,6 +55,8 @@ export function daily(rows: Row[], days: number, now = Date.now() / 1000) {
 
 export interface EngineMetric {
   engine: string;
+  /** Counted per model (`byModel`): the model ("" = the engine's default); otherwise undefined. */
+  model?: string;
   rounds: number;
   prs: number;
   approved: number;
@@ -77,22 +79,24 @@ export interface EngineMetric {
  *  - bypass rate: among settled PRs this engine's last posted review held back, how often you approved anyway
  *    ("Approve now"); someone else's approval or merge is theirs, and PRs on an "always approve" rule are left out
  *  - avg findings & severity mix: PR-introduced findings per round, plus pre-existing issue noise
- *  `since` (epoch seconds, 0 = everything): only rounds from then on count, so a reset starts the comparison afresh
- *  without deleting any review. */
-export function engineMetrics(all: Row[], since = 0): EngineMetric[] {
-  const rows = since > 0
-    ? all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= since) })).filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= since))
-    : all;
+ *  `since` (epoch seconds, 0 = everything; or one per engine and model): only rounds from then on count, so a reset
+ *  starts the comparison afresh — for everything, one engine or one model — without deleting any review.
+ *  `byModel`: one line per engine and model instead of per engine. */
+export function engineMetrics(all: Row[], since: number | ((engine: string, model: string) => number) = 0, byModel = false): EngineMetric[] {
+  const from = typeof since === "number" ? () => since : since;
+  const rows = all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= from(x.engine || r.engine, x.model)) }))
+    .filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= from(r.engine, "")));
   const map = new Map<string, EngineMetric & { prSet: Set<string> }>();
-  const get = (id: string) => {
-    let m = map.get(id);
+  const get = (id: string, model = "") => {
+    const k = byModel ? `${id}\u0000${model}` : id;
+    let m = map.get(k);
     if (!m) {
       m = {
-        engine: id, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0,
+        engine: id, ...(byModel ? { model } : {}), rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0,
         sev: { high: 0, medium: 0, low: 0, nit: 0 }, ownFindings: 0, oldFindings: 0,
         followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, prSet: new Set(),
       };
-      map.set(id, m);
+      map.set(k, m);
     }
     return m;
   };
@@ -104,7 +108,7 @@ export function engineMetrics(all: Row[], since = 0): EngineMetric[] {
     // before failed rounds were kept count the PR's failed status instead.
     const failedRounds = r.rounds.filter((x) => x.error && x.engine);
     for (const x of failedRounds) {
-      const m = get(x.engine);
+      const m = get(x.engine, x.model);
       m.failed++;
       m.prSet.add(prKey);
     }
@@ -119,7 +123,7 @@ export function engineMetrics(all: Row[], since = 0): EngineMetric[] {
       const x = aiRounds[i];
       const eid = x.engine || r.engine;
       if (!eid) continue;
-      const m = get(eid);
+      const m = get(eid, x.model);
       m.rounds++;
       m.prSet.add(prKey);
       const sNow = serious(x.findings);
@@ -157,7 +161,7 @@ export function engineMetrics(all: Row[], since = 0): EngineMetric[] {
         // An "Approve now" round keeps the AI's own review, so it still says whether the AI held back.
         const aiBlocked = (lastAi.event !== "APPROVE" || lastAi.direct) && (current && r.ai_blocked != null ? r.ai_blocked : serious(lastAi.findings) > 0);
         if (aiBlocked) {
-          const m = get(eid);
+          const m = get(eid, lastAi.model);
           m.heldSettled++;
           if (r.direct) m.overridden++;
         }

@@ -73,8 +73,15 @@ pub fn configured_model(cfg: &Config, engine: &str) -> String {
 
 /// These settings with `engine` tried first and, when `model` is not empty, using that model.
 pub fn with_pick(cfg: &Config, engine: &str, model: &str) -> Config {
-    let mut c = cfg.clone();
+    let mut c = with_model(cfg, engine, model);
     c.engine_first = engine.to_string();
+    c.model_first = model.to_string();
+    c
+}
+
+/// These settings with `engine` using `model` (empty = as they are).
+pub fn with_model(cfg: &Config, engine: &str, model: &str) -> Config {
+    let mut c = cfg.clone();
     if model.is_empty() {
         return c;
     }

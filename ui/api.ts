@@ -4,11 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 // What the commands return: generated from the Rust types (src-tauri/src/bindings.rs), never written by hand.
 export type {
   Overview, Status, Row, RoundView, Check, Plugin, Field, Badge, GithubSession, DeviceCode, GithubPoll, FeishuDeviceCode,
-  FeishuConnect, FeishuPoll, FeishuWho, UpdateState, ModelList, ApiModel, ApiEndpoint,
+  FeishuConnect, FeishuPoll, FeishuWho, UpdateState, ModelList, ApiModel, ApiEndpoint, Avatar, PoolModel,
 } from "./bindings";
 export type { FindingView as Finding } from "./bindings";
+import { engineAvatars } from "./icons";
 import type {
-  ApiEndpoint, Check, DeviceCode, FeishuConnect, FeishuDeviceCode, FeishuPoll, FeishuWho, GithubPoll, GithubSession,
+  ApiEndpoint, Avatar, PoolModel, Check, DeviceCode, FeishuConnect, FeishuDeviceCode, FeishuPoll, FeishuWho, GithubPoll, GithubSession,
   ModelList, Overview, Plugin, UpdateState,
 } from "./bindings";
 
@@ -91,14 +92,39 @@ export function withApis(catalog: Plugin[], c: Config | null): Plugin[] {
   // the name is edited in the pane's title (apiNamePath), not as a field
   // An API engine the user named shows its initial instead of the shared plug, so two of them (a relay and a proxy,
   // say) are told apart in the engine table, the chain and the plugin list; unnamed ones keep the plug.
-  const mark = (name: string | undefined) => (name?.trim() ? `letter:${Array.from(name.trim())[0].toUpperCase()}` : base.icon);
-  const main: Plugin = { ...base, name: c.review.api?.name || base.name, icon: mark(c.review.api?.name) };
+  // One given a picture of its own (avatar) shows that everywhere instead.
+  engineAvatars.clear();
+  const mark = (engine: string, a: ApiEndpoint | undefined, name: string) => {
+    if (a && hasAvatar(a.avatar)) { engineAvatars.set(engine, { avatar: a.avatar!, name }); return `avatar:${engine}`; }
+    return a?.name?.trim() ? `letter:${Array.from(a.name.trim())[0].toUpperCase()}` : base.icon;
+  };
+  const mainName = c.review.api?.name || base.name;
+  const main: Plugin = { ...base, name: mainName, icon: mark("api", c.review.api as ApiEndpoint | undefined, mainName) };
   const extra = ((c.review.apis ?? []) as ApiEndpoint[]).map((a, i): Plugin => ({
-    ...base, id: `api:${a.id}`, name: a.name || `${base.name} ${i + 2}`, icon: mark(a.name),
+    ...base, id: `api:${a.id}`, name: a.name || `${base.name} ${i + 2}`, icon: mark(`api:${a.id}`, a, a.name || `${base.name} ${i + 2}`),
     fields: base.fields.map((f) => ({ ...f, key: f.key.replace(/^review\.api\./, `review.apis.${i}.`) })),
   }));
   const at = catalog.indexOf(base);
   return [...catalog.slice(0, at), main, ...extra, ...catalog.slice(at + 1)];
+}
+
+/** Whether a picture was made (an image, text or a colour picked); an empty one is the same as none. */
+export const hasAvatar = (a: Avatar | null | undefined) => !!a && !!(a.image || a.text?.trim() || a.color || a.style);
+
+/** The models of `engine` in the draw and their weights, as the settings list them (`review.pool.<engine>`); empty =
+ *  only the model the engine is set to use (src-tauri/src/reviewer/draw.rs). */
+export function poolOf(c: Config, engine: string): PoolModel[] {
+  return ((c.review.pool ?? {})[engine] ?? []) as PoolModel[];
+}
+
+/** Set the models of `engine` in the draw. The engine's own model setting follows the first one with a weight, so
+ *  its self-test and older versions use a model that takes part. */
+export function setPool(c: Config, engine: string, list: PoolModel[], modelPath: string | null) {
+  const pool = { ...(c.review.pool ?? {}) };
+  if (list.length) pool[engine] = list; else delete pool[engine];
+  c.review.pool = pool;
+  const first = list.find((m) => m.weight > 0);
+  if (modelPath && first) setPath(c, modelPath, first.model);
 }
 
 /** Where an API engine's name is kept: `review.api.name`, or `review.apis.<i>.name`; null for other engines. */

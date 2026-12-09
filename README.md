@@ -132,7 +132,8 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
 | `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |
-| `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one at random; when it fails, the next takes over |
+| `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one by weight (see `review.pool`); when it fails, the next takes over |
+| `review.pool` | each engine's own model, weight 1 | several models of one engine in the draw, each with a weight, e.g. `claude = [{ model = "claude-opus-5-5", weight = 3 }, { model = "claude-sonnet-5-5", weight = 1 }]`; weight 0 sits out |
 | `review.per_repo` | | another engine for some repositories, e.g. `[{ repo = "my-org/infra", engine = "codex" }]` |
 | `[[forges]]` | one GitHub account | code-host accounts: `id`, `kind` (`github`, `gitee`, `gitea`), `url`, `enabled` |
 | `notify.channels` | | channels on at once: `system`, `feishu`, `dingtalk`, `wecom`, `slack`, `webhook` |

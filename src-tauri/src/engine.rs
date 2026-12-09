@@ -382,7 +382,13 @@ impl Engine {
             if same && e.status == "reviewing" {
                 // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
                 // switched on: each may run after the one before timed out)
-                let runs = self.cfg.enabled_engines().len().max(1) as f64;
+                let runs = self
+                    .cfg
+                    .enabled_engines()
+                    .iter()
+                    .map(|e| crate::reviewer::draw::pool_of(&self.cfg, e).len())
+                    .sum::<usize>()
+                    .max(1) as f64;
                 if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
                     continue;
                 }
@@ -448,10 +454,10 @@ impl Engine {
                 None => self.cfg.clone(),
             };
             // the window shows which engine and model are at it
-            let started = |name: &str| {
-                let model = crate::reviewer::configured_model(&cfg, name);
-                self.store
-                    .with(&key, |e| e.running = Some((name.to_string(), model)));
+            let started = |name: &str, model: &str| {
+                self.store.with(&key, |e| {
+                    e.running = Some((name.to_string(), model.to_string()))
+                });
                 self.store.save();
             };
             let asked = self
@@ -545,8 +551,7 @@ impl Engine {
                 let ran: Vec<String> = failed.iter().map(|f| f.engine.clone()).collect();
                 let (failed, first_wait, note) = self.store.with(&key, |e| {
                     if failed.is_empty() {
-                        let model = crate::reviewer::configured_model(&self.cfg, &primary);
-                        e.record_failure(&pr.head, &primary, &model, &text);
+                        e.record_failure(&pr.head, &primary.engine, &primary.model, &text);
                     }
                     for f in &failed {
                         e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
@@ -580,7 +585,7 @@ impl Engine {
                 self.store.save();
                 if first_wait {
                     let ids = if ran.is_empty() {
-                        vec![primary.clone()]
+                        vec![primary.engine.clone()]
                     } else {
                         ran.clone()
                     };

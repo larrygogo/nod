@@ -5,6 +5,16 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Engines and models
+
+- One engine can take part with several models, each with a weight (`review.pool`): each review draws an engine and
+  model by weight, and when it fails the next is drawn the same way. Plugins shows the chance of each model going
+  first. Settings without a pool review as before.
+- An API engine can have a picture of its own: up to two characters on a plain or gradient colour, solid or outlined,
+  or an uploaded image. It shows wherever the engine does.
+- The engine comparison shows each model under its engine when there is more than one, and the stats of one engine
+  or one model can be cleared (counted again from now) and restored, apart from the others. No review is deleted.
+
 ### Storage
 
 - Settings and review records now live in a local database (`nod.db` in the data folder) instead of `config.toml`,

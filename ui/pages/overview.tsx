@@ -1,11 +1,12 @@
 // The home pane (right of the review list while nothing is picked): is it working (and the fix if not), what waits on
 // you, the week, the engines compared, and the chain a review runs through.
-import type { Row } from "../api";
+import type { ApiEndpoint, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
 import { lang, t } from "../i18n";
 import { useState } from "preact/hooks";
+import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
 import { SEV, daily, dayStart, engineMetrics, needsYou, type EngineMetric } from "../derive";
 import { healthOf, usePluginHealth } from "../health";
@@ -52,7 +53,7 @@ export function OverviewPane() {
   const activeForges = accounts(draft).filter((a) => a.enabled);
   const chainItem = (key: string, icon: string, name: string, h?: string) => (
     <span class={`chain-item${h ? " " + h : ""}`} key={key} title={h ? `${name} · ${t(h === "bad" ? "pl.broken" : "pl.attention")}` : name}>
-      <Tile icon={icon} size={20} /><span class="chain-name">{name}</span>{h && <Icon name="alert" size={12} />}</span>
+      <Tile icon={icon} size={16} /><span class="chain-name">{name}</span>{h && <Icon name="alert" size={12} />}</span>
   );
 
   return (
@@ -93,17 +94,21 @@ export function OverviewPane() {
       <header class="block-head"><div class="block-title-row"><h2 class="block-title">{t("ov.chain_title")}</h2></div></header>
       <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
         {/* three stages; each arrow opens the stage after it, so a wrapped line never ends on a lone arrow */}
-        <span class="chain-stage">
+        <span class="chain-stage"><span class="chain-group">
           {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
+        </span></span>
+        <span class="chain-stage">
+          <Icon name="arrow-right" size={12} />
+          <span class="chain-group">
+            {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
+          </span>
         </span>
         <span class="chain-stage">
           <Icon name="arrow-right" size={12} />
-          {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
-        </span>
-        <span class="chain-stage">
-          <Icon name="arrow-right" size={12} />
-          {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
-            : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+          <span class="chain-group">
+            {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
+              : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+          </span>
         </span>
       </button>
       </section>
@@ -180,18 +185,24 @@ function WeekBars({ rows }: { rows: Row[] }) {
 const pct = (a: number, b: number) => (b > 0 ? `${Math.round((a / b) * 100)}%` : "—");
 
 /** How the engine comparison is shown, kept on this computer: which engines, in what order, and from when on the
- *  reviews count (0 = all of them; a reset only moves this, no review is deleted). */
-interface ComparePrefs { order: string[]; hidden: string[]; since: number }
+ *  reviews count — for all of them (`since`), one engine (`resets[engine]`) or one model (`resets[engine|model]`);
+ *  0 / missing = all reviews. A reset only moves these, no review is deleted. */
+interface ComparePrefs { order: string[]; hidden: string[]; since: number; resets: Record<string, number> }
 const PREFS_KEY = "nod.engineCompare";
 function loadPrefs(): ComparePrefs {
   try {
     const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
-    return { order: Array.isArray(p.order) ? p.order : [], hidden: Array.isArray(p.hidden) ? p.hidden : [], since: Number(p.since) || 0 };
-  } catch { return { order: [], hidden: [], since: 0 }; }
+    const resets = p.resets && typeof p.resets === "object" ? Object.fromEntries(Object.entries(p.resets).filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)])) : {};
+    return { order: Array.isArray(p.order) ? p.order : [], hidden: Array.isArray(p.hidden) ? p.hidden : [], since: Number(p.since) || 0, resets };
+  } catch { return { order: [], hidden: [], since: 0, resets: {} }; }
 }
 function savePrefs(p: ComparePrefs) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* not kept */ }
 }
+const modelKey = (engine: string, model: string) => `${engine}|${model}`;
+/** From when on the reviews of `engine` with `model` count: the latest of the resets that cover it. */
+const cutoff = (p: ComparePrefs) => (engine: string, model: string) =>
+  Math.max(p.since, p.resets[engine] ?? 0, p.resets[modelKey(engine, model)] ?? 0);
 /** Engines in the order picked; ones not placed yet keep their own order after them. */
 function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
   const at = (x: T) => { const i = order.indexOf(id(x)); return i < 0 ? order.length + items.indexOf(x) : i; };
@@ -199,17 +210,34 @@ function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
 }
 const dateOf = (ts: number) => new Date(ts * 1000).toLocaleDateString(lang(), { month: "long", day: "numeric" });
 
-/** Side-by-side quality comparison across AI engines based on historical review outcomes. */
+/** A model as people know it: the name an API engine's table gives it, or its id; "" = the engine's default. */
+function useModelName() {
+  const { draft } = useStore();
+  const names = new Map<string, string>();
+  for (const a of [draft.review.api, ...((draft.review.apis ?? []) as ApiEndpoint[])] as (ApiEndpoint | undefined)[]) {
+    const engine = !a ? "" : a === draft.review.api ? "api" : `api:${a.id}`;
+    for (const m of a?.models ?? []) if (m.name) names.set(modelKey(engine, m.id), m.name);
+  }
+  return (engine: string, model: string) => (model ? names.get(modelKey(engine, model)) ?? model : t("ov.eng.default_model"));
+}
+
+/** Side-by-side quality comparison across AI engines based on historical review outcomes; an engine that reviewed
+ *  with more than one model also shows each model under it. */
 function EngineComparison() {
   const { ov, catalog, go } = useStore();
   const [prefs, setPrefs] = useState(loadPrefs);
   const [managing, setManaging] = useState(false);
+  const modelName = useModelName();
   const everything = engineMetrics(ov.rows);
   if (everything.length === 0) return null;
-  const counted = prefs.since ? engineMetrics(ov.rows, prefs.since) : everything;
+  const from = cutoff(prefs);
+  const counted = engineMetrics(ov.rows, from);
+  const byModel = engineMetrics(ov.rows, from, true);
+  const allModels = engineMetrics(ov.rows, 0, true);
   const metrics = ordered(counted, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
   const plugin = (pid: string) => catalog.find((p) => p.id === pid);
   const hiddenN = everything.filter((m) => prefs.hidden.includes(m.engine)).length;
+  const anyReset = prefs.since > 0 || Object.keys(prefs.resets).length > 0;
   return (
     <section class="block">
       <header class="block-head">
@@ -221,11 +249,11 @@ function EngineComparison() {
           <button class="icon-btn" aria-label={t("ov.eng.manage_title")} title={t("ov.eng.manage_title")} onClick={() => setManaging(true)}><Icon name="settings" size={15} /></button>
         </span>
       </header>
-      {managing && <ManageEngines all={everything.map((m) => m.engine)} prefs={prefs} plugin={plugin}
+      {managing && <ManageEngines all={everything.map((m) => m.engine)} models={allModels} modelName={modelName} prefs={prefs} plugin={plugin}
         onClose={(p) => { setManaging(false); if (p) { setPrefs(p); savePrefs(p); } }} />}
       {metrics.length === 0 ? (
         <div class="engine-card engine-empty muted small">
-          {prefs.since && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(prefs.since) }) : t("ov.eng.all_hidden", { n: hiddenN })}
+          {anyReset && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(Math.max(prefs.since, ...Object.values(prefs.resets))) }) : t("ov.eng.all_hidden", { n: hiddenN })}
         </div>
       ) : <div class="engine-card">
         <div class="engine-row engine-head">
@@ -236,21 +264,35 @@ function EngineComparison() {
           <span title={t("ov.eng.tip_override")}>{t("ov.eng.col_override")}</span>
           <span title={t("ov.eng.tip_findings")}>{t("ov.eng.col_findings")}</span>
         </div>
-        {metrics.map((m) => <EngineRow key={m.engine} m={m} p={plugin(m.engine)} onClick={() => go("reviews", `__engine:${m.engine}`)} />)}
+        {metrics.map((m) => {
+          const models = byModel.filter((x) => x.engine === m.engine);
+          const since = Math.max(prefs.since, prefs.resets[m.engine] ?? 0);
+          return <Fragment key={m.engine}>
+            <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)} />
+            {/* one line per model only when there is more than one to compare */}
+            {models.length > 1 && models.map((x) => {
+              const own = prefs.resets[modelKey(x.engine, x.model ?? "")] ?? 0;
+              return <EngineRow key={modelKey(x.engine, x.model ?? "")} m={x} label={modelName(x.engine, x.model ?? "")}
+                since={own > since ? own : 0} onClick={() => go("reviews", `__engine:${m.engine}`)} />;
+            })}
+          </Fragment>;
+        })}
       </div>}
     </section>
   );
 }
 
 /** Which engines the comparison shows and in what order (drag, or the arrow keys on the handle), and from when on it
- *  counts. Nothing changes until it is saved. */
-function ManageEngines({ all, prefs, plugin, onClose }: {
-  all: string[]; prefs: ComparePrefs; plugin: (id: string) => { name: string; icon: string } | undefined;
+ *  counts: for everything, one engine or one model. Nothing changes until it is saved. */
+function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
+  all: string[]; models: EngineMetric[]; modelName: (engine: string, model: string) => string;
+  prefs: ComparePrefs; plugin: (id: string) => { name: string; icon: string } | undefined;
   onClose: (p: ComparePrefs | null) => void;
 }) {
   const [order, setOrder] = useState(() => ordered(all, (x) => x, prefs.order));
   const [hidden, setHidden] = useState(prefs.hidden.filter((x) => all.includes(x)));
   const [since, setSince] = useState(prefs.since);
+  const [resets, setResets] = useState(prefs.resets);
   const [dragging, setDragging] = useState<string | null>(null);
   const move = (id: string, to: number) => setOrder((o) => {
     const from = o.indexOf(id);
@@ -258,16 +300,30 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
     const n = [...o]; n.splice(from, 1); n.splice(to, 0, id); return n;
   });
   const name = (id: string) => plugin(id)?.name ?? id;
+  const now = () => Math.floor(Date.now() / 1000);
+  const toggle = (key: string) => setResets((r) => {
+    const n = { ...r };
+    if (n[key]) delete n[key]; else n[key] = now();
+    return n;
+  });
+  /** "Clear stats", or when cleared, from when on it counts and "Restore". */
+  const reset = (k: string, x: string) => resets[k]
+    ? <span class="manage-reset"><span class="muted small">{t("ov.eng.cleared", { d: dateOf(resets[k]) })}</span>
+        <button class="link small" onClick={() => toggle(k)}>{t("ov.eng.undo")}</button></span>
+    : <button class="link small manage-clear" aria-label={t("ov.eng.clear_x", { x })} onClick={() => toggle(k)}>{t("ov.eng.clear")}</button>;
   return (
     <Dialog title={t("ov.eng.manage_title")} onClose={() => onClose(null)}
       footer={<>
         <Button kind="quiet" onClick={() => onClose(null)}>{t("btn.cancel")}</Button>
-        <Button kind="primary" onClick={() => onClose({ order, hidden, since })}>{t("btn.save")}</Button>
+        <Button kind="primary" onClick={() => onClose({ order, hidden, since, resets })}>{t("btn.save")}</Button>
       </>}>
       <p class="muted small manage-help">{t("ov.eng.manage_help")}</p>
       <ol class="manage-list">
-        {order.map((id, i) => (
+        {order.map((id, i) => {
+          const own = models.filter((m) => m.engine === id);
+          return (
           <li key={id} data-id={id} class={`manage-item${dragging === id ? " dragging" : ""}${hidden.includes(id) ? " off" : ""}`}>
+            <div class="manage-main">
             {/* pointer events, not HTML drag and drop: the webview's own file drop handling swallows the latter on Windows */}
             <button class="manage-grip" aria-label={t("ov.eng.move", { x: name(id) })} title={t("ov.eng.move_tip")}
               onPointerDown={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); setDragging(id); }}
@@ -288,10 +344,20 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
               }}><Icon name="grip" size={16} /></button>
             <Tile icon={plugin(id)?.icon ?? "plugin"} size={20} />
             <span class="grow ellipsis">{name(id)}</span>
+            {reset(id, name(id))}
             <Switch on={!hidden.includes(id)} label={t("ov.eng.show", { x: name(id) })}
               onChange={(on) => setHidden((h) => on ? h.filter((x) => x !== id) : [...h, id])} />
+            </div>
+            {own.length > 1 && <ul class="manage-models">
+              {own.map((m) => {
+                const k = modelKey(id, m.model ?? "");
+                const label = modelName(id, m.model ?? "");
+                return <li key={k}><span class="grow ellipsis">{label}</span><span class="muted small">{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>{reset(k, `${name(id)} · ${label}`)}</li>;
+              })}
+            </ul>}
           </li>
-        ))}
+          );
+        })}
       </ol>
       <div class="manage-data">
         <div class="grow">
@@ -302,13 +368,15 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
         </div>
         {since
           ? <Button small onClick={() => setSince(0)}>{t("ov.eng.restore")}</Button>
-          : <Button small kind="danger" icon="refresh" onClick={() => setSince(Math.floor(Date.now() / 1000))}>{t("ov.eng.reset")}</Button>}
+          : <Button small kind="danger" icon="refresh" onClick={() => setSince(now())}>{t("ov.eng.reset")}</Button>}
       </div>
     </Dialog>
   );
 }
 
-function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; icon: string }; onClick: () => void }) {
+/** One engine — or, with `label`, one of its models, drawn under it. `since`: counted only from then (a reset of this
+ *  line alone). */
+function EngineRow({ m, p, label, since, onClick }: { m: EngineMetric; p?: { name: string; icon: string }; label?: string; since?: number; onClick: () => void }) {
   const decided = m.approved + m.commented;
   const avg = m.rounds > 0 ? (m.ownFindings / m.rounds).toFixed(1) : "—";
   const fixRatio = m.followUps > 0 ? m.fixed / m.followUps : null;
@@ -318,13 +386,14 @@ function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; ico
   const ovTone = ovRatio === null ? "" : ovRatio >= 0.35 ? " bad" : ovRatio >= 0.15 ? " warn" : " good";
   const totalOwn = Math.max(1, m.ownFindings);
   return (
-    <button class="engine-row" onClick={onClick}>
+    <button class={`engine-row${label !== undefined ? " engine-model" : ""}`} onClick={onClick}>
       <span class="engine-name">
-        <Tile icon={p?.icon ?? "plugin"} size={20} />
+        {label === undefined && <Tile icon={p?.icon ?? "plugin"} size={20} />}
         {/* failures sit under the name like the other cells' second line, so every row has the same shape */}
         <span class="engine-who">
-          <span class="ellipsis">{p?.name ?? m.engine}</span>
+          <span class="ellipsis" title={label}>{label ?? p?.name ?? m.engine}</span>
           {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
+          {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
         </span>
       </span>
       <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>

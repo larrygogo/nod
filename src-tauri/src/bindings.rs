@@ -30,6 +30,8 @@ fn generated() -> String {
         crate::reviewer::models::Listed::decl(&cfg),
         crate::config::ApiModel::decl(&cfg),
         crate::config::ApiEngine::decl(&cfg),
+        crate::config::Avatar::decl(&cfg),
+        crate::config::PoolModel::decl(&cfg),
     ];
     let mut out = String::from(
         "// Generated from the Rust types (src-tauri/src/bindings.rs). Do not edit: run\n\

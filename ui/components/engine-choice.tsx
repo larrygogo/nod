@@ -53,8 +53,10 @@ export function EngineChoicePicker({ value, onChange }: { value: EngineChoice; o
 
 /** Pick an engine's model from the list the engine itself (or its catalog) gives: shown at once from the last sync,
  *  synced again whenever the pane opens, and on demand. Empty = the engine's own default. */
-export function ModelPicker({ engine, value, onChange, engineName, required }: {
+export function ModelPicker({ engine, value, onChange, engineName, required, quiet }: {
   engine: string; value: string; onChange: (v: string, m?: ApiModel) => void; engineName: string;
+  /** without the line saying when the list was synced (one picker of several for the same engine says it) */
+  quiet?: boolean;
   /** no "default" choice: the engine needs a model (an API endpoint) */
   required?: boolean;
 }) {
@@ -162,12 +164,12 @@ export function ModelPicker({ engine, value, onChange, engineName, required }: {
           </ul>
         </div>
       )}
-      <span class={`muted small${list?.error ? " model-err" : ""}`}>
+      {(!quiet || list?.error) && <span class={`muted small${list?.error ? " model-err" : ""}`}>
         {busy && !list ? t("pick.syncing")
           : list?.error ? t(models.length ? "pick.failed" : "pick.failed_none", { e: list.error })
           : list ? t("pick.synced", { n: models.length, when: ago(list.at) })
           : ""}
-      </span>
+      </span>}
     </div>
   );
 }

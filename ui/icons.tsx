@@ -1,6 +1,7 @@
 // 16 px line icons (1.75 stroke, currentColor), drawn for Nod in the Lucide style.
 import type { JSX } from "preact";
 import { brandMarks } from "./brands";
+import type { Avatar } from "./bindings";
 
 const paths: Record<string, JSX.Element> = {
   home: <><path d="M3 10.2a2 2 0 0 1 .7-1.5l7-5.9a2 2 0 0 1 2.6 0l7 5.9a2 2 0 0 1 .7 1.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><path d="M9 21v-7a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7" /></>,
@@ -21,6 +22,7 @@ const paths: Record<string, JSX.Element> = {
   copy: <><rect width="13" height="13" x="8" y="8" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
   search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
   check: <path d="m5 12.5 4.5 4.5L19 7.5" />,
+  camera: <><path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2.2l1.5-2h5.6l1.5 2h2.2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z" /><circle cx="12" cy="12.75" r="3.25" /></>,
   "check-circle": <><circle cx="12" cy="12" r="9" /><path d="m8.8 12.2 2.2 2.2 4.4-4.6" /></>,
   x: <path d="M6 6l12 12M18 6 6 18" />,
   alert: <><path d="M10.3 3.8 2.4 17.5a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.8a2 2 0 0 0-3.4 0z" /><path d="M12 9.5v4M12 17h.01" /></>,
@@ -86,8 +88,45 @@ const brands: Record<string, [string, string]> = {
 /** Brands whose colour is near black or grey: a tinted tile would be muddy, so they use the neutral surface. */
 const neutral = new Set(["github", "bell", "webhook", "plugin", "rules"]);
 
+/** The colours an API engine's picture can take: plain, then gradients (like a chat app's group pictures). */
+export const AVATAR_COLORS: [string, string][] = [
+  ["blue", "#3b82f6"], ["violet", "#7c7cf5"], ["sky", "#0ea5e9"], ["teal", "#0d9f8a"], ["lime", "#65a30d"],
+  ["orange", "#f97316"], ["pink", "#ec4899"], ["red", "#ef4444"], ["fuchsia", "#c026d3"], ["slate", "#475569"],
+  ["g-ocean", "linear-gradient(135deg, #2563eb, #06b6d4)"], ["g-dusk", "linear-gradient(135deg, #6366f1, #a855f7)"],
+  ["g-mint", "linear-gradient(135deg, #0ea5e9, #10b981)"], ["g-forest", "linear-gradient(135deg, #047857, #65a30d)"],
+  ["g-sunset", "linear-gradient(135deg, #f97316, #ec4899)"], ["g-candy", "linear-gradient(135deg, #ec4899, #8b5cf6)"],
+  ["g-ember", "linear-gradient(135deg, #ef4444, #f59e0b)"], ["g-night", "linear-gradient(135deg, #1e293b, #475569)"],
+];
+const avatarPaint = (color: string) => AVATAR_COLORS.find(([k]) => k === color)?.[1] ?? AVATAR_COLORS[0][1];
+/** The plain colour of a paint (a gradient's first stop), for text and rings. */
+const inkOf = (paint: string) => paint.match(/#[0-9a-f]{6}/i)?.[0] ?? paint;
+
+/** API engines with a picture of their own, by engine id: filled in by withApis (api.ts) as the settings change. */
+export const engineAvatars = new Map<string, { avatar: Avatar; name: string }>();
+
+/** Up to two characters of `text` (as people read them, so an emoji or a Chinese character counts once). */
+export const avatarText = (text: string) => Array.from(text.trim()).slice(0, 2).join("");
+
+/** An API engine's own picture: the image, or up to two characters on a colour (solid) or in a coloured ring. */
+export function AvatarTile({ avatar, name, size }: { avatar: Avatar; name: string; size: number }) {
+  const radius = Math.round(size * (size < 24 ? 0.28 : 0.26));
+  if (avatar.image) return <img class="tile avatar-img" src={avatar.image} alt="" width={size} height={size} style={{ width: size, height: size, borderRadius: radius, objectFit: "cover" }} />;
+  const text = avatarText(avatar.text || Array.from(name.trim())[0]?.toUpperCase() || "A");
+  const paint = avatarPaint(avatar.color ?? "");
+  const n = Array.from(text).length;
+  const fontSize = size * (n > 1 ? (size < 24 ? 0.42 : 0.36) : (size < 24 ? 0.6 : 0.46));
+  const outline = avatar.style === "outline";
+  const style = outline
+    ? { width: size, height: size, borderRadius: radius, fontSize, color: inkOf(paint), boxShadow: `inset 0 0 0 ${size < 24 ? 1.25 : 1.5}px ${inkOf(paint)}`, background: "transparent" }
+    : { width: size, height: size, borderRadius: radius, fontSize, color: "#fff", background: paint, boxShadow: "none" };
+  return <span class="tile avatar" style={style}>{text}</span>;
+}
+
 export function Tile({ icon, size = 32 }: { icon: string; size?: number }) {
   if (brandMarks[icon]) return <BrandMark icon={icon} size={size} />;
+  // "avatar:<engine>" — an API engine with a picture of its own (see withApis in api.ts)
+  const own = icon.startsWith("avatar:") ? engineAvatars.get(icon.slice(7)) : undefined;
+  if (own) return <AvatarTile avatar={own.avatar} name={own.name} size={size} />;
   // "letter:X" — a named API engine: its initial in the API colour (see withApis in api.ts)
   const letter = icon.startsWith("letter:") ? icon.slice(7) : null;
   const [c, txt] = letter ? [(brands.api ?? brands.plugin)[0], letter] : brands[icon] ?? brands.plugin;
@@ -96,6 +135,9 @@ export function Tile({ icon, size = 32 }: { icon: string; size?: number }) {
   const small = size < 24;
   // the API engine has no brand: small, a bare plug in its colour, like the brand marks it sits beside
   if (small && icon === "api") return <span class="brand-mark" style={{ width: size, height: size, color: c }}><Icon name="api" size={Math.round(size * 0.95)} /></span>;
+  // a drawn glyph without a brand (the system notification's bell): small, bare in the text colour — a solid tile
+  // of the text colour reads as a white box on the dark theme
+  if (small && (icon === "bell" || icon === "rules")) return <span class="brand-mark" style={{ width: size, height: size, color: "var(--text-2)" }}><Icon name={icon} size={Math.round(size * 0.95)} /></span>;
   const ratio = small ? [0.62, 0.48, 0.36][Math.min(txt.length, 3) - 1] ?? 0.36 : txt.length > 2 ? 0.3 : 0.4;
   const style = { "--c": c, width: size, height: size, fontSize: size * ratio, borderRadius: Math.round(size * (small ? 0.28 : 0.26)) } as unknown as JSX.CSSProperties;
   return (
