@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "Nod",
-        "width": 960,
-        "height": 680,
-        "minWidth": 720,
-        "minHeight": 520,
+        "width": 1104,
+        "height": 782,
+        "minWidth": 828,
+        "minHeight": 598,
         "visible": true,
         "center": true,
         "create": false

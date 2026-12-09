@@ -87,7 +87,10 @@ export function OverviewPane() {
 
       <EngineComparison />
 
-      {/* the chain a review runs through, as marks: code hosts → engines (the next takes over when one fails) → channels */}
+      {/* the chain a review runs through, as marks: code hosts → engines (the next takes over when one fails) → channels.
+          Titled like the blocks above, so the row of marks reads as "the plugins in use" without hovering. */}
+      <section class="block chain-block">
+      <header class="block-head"><div class="block-title-row"><h2 class="block-title">{t("ov.chain_title")}</h2></div></header>
       <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
         {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
         <Icon name="arrow-right" size={12} />
@@ -96,6 +99,7 @@ export function OverviewPane() {
         {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
           : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
       </button>
+      </section>
     </div>
   );
 }

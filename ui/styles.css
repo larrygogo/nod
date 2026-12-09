@@ -783,7 +783,7 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .engine-cell.good b { color: var(--good); }
 .engine-cell.warn b { color: var(--warn); }
 .engine-cell.bad b { color: var(--bad); }
-.engine-sub { font-size: 11px; color: var(--text-3); }
+.engine-sub { font-size: 11px; color: var(--text-3); white-space: nowrap; }
 .engine-find { gap: 5px; }
 .engine-find-top { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .sev-bar { display: flex; height: 5px; width: 100%; max-width: 110px; border-radius: 999px; overflow: hidden; background: var(--surface-2); gap: 1px; }
@@ -1028,7 +1028,7 @@ details.round > summary > span.round-who { white-space: normal; overflow-wrap: a
   margin: 10px 0 4px;
 }
 .approve-rules-title { color: var(--text-2); font-size: 12px; font-weight: var(--w-medium); margin-bottom: 8px; }
-.approve-rules ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 5px 16px; }
+.approve-rules ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
 .approve-rules li { display: flex; align-items: center; gap: 7px; font-size: 12.5px; }
 .approve-rules li .icon { color: var(--good); flex: none; }
 .always-note { margin: 0 0 12px; background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 18%, transparent); }
@@ -1285,7 +1285,7 @@ details.more-opts > .fields { margin-top: 10px; }
 .home .block-head { padding: 0; }
 .home .block-title { font-size: 13px; color: var(--text-3); }
 .home .chain {
-  margin-top: auto; align-self: flex-start; justify-content: flex-start; gap: 8px; padding: 6px; border: 0; box-shadow: none;
+  align-self: flex-start; justify-content: flex-start; gap: 8px; padding: 6px; margin-left: -6px; border: 0; box-shadow: none;
   background: transparent; border-radius: var(--r-md); cursor: pointer; color: var(--text-3);
 }
 .home .chain:hover { background: var(--surface-2); }
@@ -1381,6 +1381,11 @@ details.more-opts > .fields { margin-top: 10px; }
 .home .engine-name .ellipsis { overflow: visible; text-overflow: clip; }
 .meta-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .meta-item .sep { color: var(--text-3); }
+/* In the detail header the "·" sits in the gap before its item and the row clips only its left edge, so an item that
+   wraps to a new line starts clean instead of with a lone dot (menus can still drop below and to the right). */
+.detail-sub { clip-path: inset(-100vh -100vw -100vh 0); column-gap: 14px; }
+.detail-sub .meta-item { position: relative; }
+.detail-sub .meta-item .sep { position: absolute; left: -10px; }
 /* the old narrow-window rule dropped the volume column; on home every figure stays */
 .home .engine-row > :nth-child(2) { display: flex; }
 .home .engine-head > :nth-child(2) { display: block; }

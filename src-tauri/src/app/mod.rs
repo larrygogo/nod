@@ -24,6 +24,9 @@ pub struct AppState {
     pub(crate) legacy: Mutex<Vec<String>>,
 }
 
+/// Default zoom of the window's web view: 13 px body text reads like 15 px.
+const UI_ZOOM: f64 = 1.15;
+
 pub(crate) fn lang() -> String {
     config::load_saved(false)
         .map(|c| c.language)
@@ -56,7 +59,12 @@ pub fn show_main(app: &AppHandle) {
                 b.build()
             });
             match built {
-                Ok(w) => w,
+                Ok(w) => {
+                    // The page is designed at 13 px; shown at 100 % it reads small on a desktop. Zooming the whole web
+                    // view (not CSS zoom) keeps media queries in step, like the browser's own zoom.
+                    let _ = w.set_zoom(UI_ZOOM);
+                    w
+                }
                 Err(e) => {
                     crate::error!("cannot open the window: {e}");
                     return;
