@@ -307,6 +307,7 @@ details code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; m
   border: none; border-radius: var(--r-sm); background: transparent; color: var(--text-2); cursor: pointer;
 }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
+.icon-btn:disabled { opacity: .35; cursor: not-allowed; background: none; }
 
 .link {
   border: none; background: none; color: var(--accent-fg); font: inherit; font-weight: var(--w-medium);

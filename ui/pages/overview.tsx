@@ -203,6 +203,9 @@ const modelKey = (engine: string, model: string) => `${engine}|${model}`;
 /** From when on the reviews of `engine` with `model` count: the latest of the resets that cover it. */
 const cutoff = (p: ComparePrefs) => (engine: string, model: string) =>
   Math.max(p.since, p.resets[engine] ?? 0, p.resets[modelKey(engine, model)] ?? 0);
+/** Whether the stats of `engine`, or of any of its models, were cleared. */
+const wasCleared = (p: ComparePrefs, engine: string) =>
+  Object.keys(p.resets).some((k) => k === engine || k.startsWith(`${engine}|`));
 /** Engines in the order picked; ones not placed yet keep their own order after them. */
 function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
   const at = (x: T) => { const i = order.indexOf(id(x)); return i < 0 ? order.length + items.indexOf(x) : i; };
@@ -251,9 +254,9 @@ function EngineComparison() {
   const counted = engineMetrics(ov.rows, from);
   const byModel = engineMetrics(ov.rows, from, true);
   const allModels = engineMetrics(ov.rows, 0, true);
-  // an engine whose stats were cleared keeps its line (empty, with the date) until new reviews come in; only "hide"
+  // an engine whose stats were cleared (as a whole or model by model) keeps its line (empty, with the date) until new reviews come in; only "hide"
   // takes a line away
-  const kept = everything.map((m) => counted.find((x) => x.engine === m.engine) ?? (prefs.resets[m.engine] ? emptyMetric(m.engine, "") : null))
+  const kept = everything.map((m) => counted.find((x) => x.engine === m.engine) ?? (wasCleared(prefs, m.engine) ? emptyMetric(m.engine, "") : null))
     .filter((m): m is EngineMetric => !!m);
   const metrics = ordered(kept, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
   const plugin = (pid: string) => catalog.find((p) => p.id === pid);
