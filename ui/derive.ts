@@ -111,12 +111,16 @@ export function failureKind(text: string): string {
     // a random id mixes letters and digits ("req_011cva8q…", "chatcmpl-9x7…", a commit hash, a temp folder's "xk3p9q");
     // a model name's parts are short or switch between letters and digits once ("opus45")
     .replace(/[a-z0-9]{6,}/g, (m) => {
-      if (!/\d/.test(m) || !/[a-z]/.test(m)) return m;
+      if (!/\d/.test(m) || !/[a-z]/.test(m) || /^0x[0-9a-f]+$/.test(m)) return m;
       const switches = (m.match(/[a-z](?=\d)|\d(?=[a-z])/g) ?? []).length;
       return m.length >= 10 || (m.length >= 7 && /^[0-9a-f]+$/.test(m)) || switches >= 3 ? "<id>" : m;
     });
-  return s.replace(/\d+(?:[.:]\d+)*/g, (m, at: number) =>
-    /(?:http |status |code |error: |exited some\(|os error )$/.test(s.slice(Math.max(0, at - 14), at)) ? m : "<n>")
+  // a hex code ("exit code: 0xc0000005", an HRESULT) names the failure and stays whole
+  return s.replace(/0x[0-9a-f]+|\d+(?:[.:]\d+)*/g, (m, at: number) =>
+    // kept only as a whole number: "error: 127.0.0.1:18765" is an address, "error: 529" a status
+    m.startsWith("0x") || (/^\d+$/.test(m)
+      && (/(?:http |status |status: |code |exited some\(|exitstatus\(|os error )$/.test(s.slice(Math.max(0, at - 14), at))
+        || (/^\d{3}$/.test(m) && s.slice(Math.max(0, at - 7), at) === "error: "))) ? m : "<n>")
     .replace(/<n> ?(?:am|pm)(?![a-z])/g, "<time>")
     .replace(/(?:<n> ?(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s|天|小时|分钟|秒)(?![a-z]) ?)+/g, "<wait> ");
 }

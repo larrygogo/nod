@@ -831,6 +831,7 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .engine-why-text { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; user-select: text; }
 .engine-why-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin: 3px 0 0; font-size: 11px; color: var(--text-2); }
 .engine-why-meta .link { font-size: 11px; padding: 0 2px; margin: 0 -2px; }
+.engine-why-meta .engine-why-more { color: var(--text-2); font-weight: var(--w-regular); }
 .engine-why + .engine-row::before { display: none; }
 .engine-since { font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); white-space: nowrap; }
 /* a model under its engine: indented to the engine's name, lighter, no divider above it (it belongs to the line before) */

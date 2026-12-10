@@ -281,7 +281,13 @@ function EngineComparison() {
         <div class="engine-card engine-empty muted small">
           {anyReset && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(Math.max(prefs.since, ...Object.values(prefs.resets))) }) : t("ov.eng.all_hidden", { n: hiddenN })}
         </div>
-      ) : <div class="engine-card" onKeyDown={(e) => { if (e.key === "Escape" && why) { e.preventDefault(); e.stopPropagation(); setWhy(null); } }}>
+      ) : <div class="engine-card" onKeyDown={(e) => {
+        if (e.key !== "Escape" || !why) return;
+        e.preventDefault(); e.stopPropagation();
+        // focus may sit in the list that is about to go: hand it back to the button that opened it
+        (e.currentTarget.querySelector('.engine-fail[aria-expanded="true"]') as HTMLElement | null)?.focus();
+        setWhy(null);
+      }}>
         <div class="engine-row engine-head">
           <span>{t("ov.eng.col_engine")}</span>
           <span>{t("ov.eng.col_volume")}</span>
@@ -470,23 +476,26 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
 /** Why one line failed, under it: each reason once, the most frequent first, with how often, when last, and the PRs
  *  it happened on (a PR opens its review). */
 function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
+  return <ul class="engine-why">{groups.map((g) => <FailureLine key={g.text} g={g} onPr={onPr} />)}</ul>;
+}
+
+/** One reason: the first three PRs, the rest behind "+N more". */
+function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  const prs = all ? g.prs : g.prs.slice(0, 3);
   return (
-    <ul class="engine-why">
-      {groups.map((g) => (
-        <li key={g.text}>
-          <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
-          <div class="engine-why-body">
-            <p class="engine-why-text">{g.text || t("ov.eng.why_none")}</p>
-            <p class="engine-why-meta">
-              <span>{ago(g.last)}</span>
-              {g.prs.slice(0, 3).map((pr) => (
-                <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
-              ))}
-              {g.prs.length > 3 && <span>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</span>}
-            </p>
-          </div>
-        </li>
-      ))}
-    </ul>
+    <li>
+      <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
+      <div class="engine-why-body">
+        <p class="engine-why-text">{g.text || t("ov.eng.why_none")}</p>
+        <p class="engine-why-meta">
+          <span>{ago(g.last)}</span>
+          {prs.map((pr) => (
+            <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
+          ))}
+          {!all && g.prs.length > 3 && <button class="link small engine-why-more" onClick={() => setAll(true)}>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</button>}
+        </p>
+      </div>
+    </li>
   );
 }
