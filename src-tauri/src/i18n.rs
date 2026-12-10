@@ -43,6 +43,7 @@ const TABLE: &[(&str, &str, &str)] = &[
         "问题清单（🔴 高会阻塞 approve；🟠 中建议本 PR 修；🟡 低可排后；⚪ nit 顺手改）：",
         "Findings (🔴 High blocks approval; 🟠 Medium should be fixed in this PR; 🟡 Low can wait; ⚪ Nit is optional):",
     ),
+    ("review.since", "只审了 `{sha}` 之后的新提交，上一轮的问题已重新核实。", "Reviewed the commits since `{sha}`; the earlier findings were checked again."),
     ("review.unseen", "**AI 没有看到这些文件的改动，需要人工看：** {files}", "**The AI did not see the changes of these files; a person has to look at them:** {files}"),
     ("review.unseen_minor", "没看的低价值文件（lockfile、压缩产物、快照，不影响 approve）：{files}", "Low-value files it did not look at (lock files, minified bundles, snapshots; they do not hold the approval): {files}"),
     ("review.and_more", " 等，还有 {n} 个", " and {n} more"),

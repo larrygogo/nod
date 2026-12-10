@@ -51,6 +51,16 @@ pub struct Round {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub tries: u32,
+    /// Changed files the engine never saw (see `review::Meta::unseen`): a later review of what changed since this one
+    /// still has to look at them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<String>,
+    /// The engine said it could not give a trustworthy verdict: a later review starts over instead of building on it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unable: bool,
+    /// The review looked at what changed since this commit (the last one reviewed before), not at the whole PR.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub since: String,
 }
 
 /// An engine (and model) someone picked for reviewing one commit of a PR.
@@ -167,6 +177,18 @@ impl Entry {
                 Some(m) => m,
                 None => s.decision.is_empty() || s.decision == "APPROVED",
             })
+    }
+
+    /// The latest review that gave a verdict, when it was of an older commit than `head` and can be built on: the next
+    /// review then looks at what changed since. None after a fresh start, a review that could not conclude, or when
+    /// the latest verdict is for `head` itself (reviewing the same commit again starts over).
+    pub fn reviewed_before(&self, head: &str) -> Option<&Round> {
+        self.rounds
+            .iter()
+            .rev()
+            // a round with neither is an approval that went up without a review
+            .find(|r| r.error.is_none() && !(r.engine.is_empty() && r.summary.is_empty()))
+            .filter(|r| r.sha != head && !r.unable)
     }
 
     /// The latest round for `sha` that is not a failed review, if there is one.
@@ -333,5 +355,41 @@ impl Entry {
                 self.channels.entry(k).or_insert(v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round(sha: &str, engine: &str) -> Round {
+        Round {
+            sha: sha.into(),
+            engine: engine.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A newer commit builds on the latest review that gave a verdict: not on a failed run, an approval without a
+    /// review, one that could not conclude, or a verdict for the same commit.
+    #[test]
+    fn what_a_newer_commit_builds_on() {
+        let mut e = Entry::default();
+        assert!(e.reviewed_before("c2").is_none());
+        e.push_round(round("c1", "api"));
+        e.record_failure("c2", "claude", "", "quota");
+        assert_eq!(e.reviewed_before("c2").map(|r| r.sha.as_str()), Some("c1"));
+        e.record_outcome("c2", "APPROVE", "u", true);
+        assert_eq!(e.reviewed_before("c3").map(|r| r.sha.as_str()), Some("c1"));
+        e.push_round(round("c3", "api"));
+        assert!(
+            e.reviewed_before("c3").is_none(),
+            "the same commit again starts over"
+        );
+        e.push_round(Round {
+            unable: true,
+            ..round("c4", "api")
+        });
+        assert!(e.reviewed_before("c5").is_none());
     }
 }

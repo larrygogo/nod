@@ -28,7 +28,7 @@ use super::api_tools::{
 use super::{json_only, verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
-use crate::review::{build_prompt, Verdict};
+use crate::review::{build_prompt_with, Verdict};
 
 pub struct Api;
 
@@ -53,10 +53,13 @@ const SHORT_ANSWER: usize = 320;
 const ROOM_SLACK: usize = 1024;
 /// The model's names for the files left out of the message are listed up to this many.
 const LIST_MAX: usize = 200;
-/// When the conversation has to make room, it is brought down to this share (of 4) of the room at once. Taking out one
-/// old result per turn changes the start of every request, so the endpoint's prompt cache never hits and each turn is
-/// paid in full; one larger cut leaves the following turns adding at the end only, read from the cache.
-const LOW_WATER: usize = 3;
+/// Room made at once is enough for about this many turns like the ones so far. Taking out one old result per turn
+/// changes the start of every request, so the endpoint's prompt cache never matches and each turn is paid in full;
+/// a cut changes the start once, and the turns after it only add to the end. The share of a review the cache can
+/// serve grows with the turns between two cuts.
+const TURNS_PER_CUT: usize = 30;
+/// A cut keeps at least this share (of 10) of the room, so the model does not lose most of what it read at once.
+const KEEP_MIN: usize = 4;
 const SYSTEM: &str = "You are a meticulous code reviewer. Your final reply is a single JSON object and nothing else.";
 
 #[cfg(test)]
@@ -237,6 +240,8 @@ pub struct Prepared {
     pub files: Vec<FileDiff>,
     /// Files whose whole diff is in the message.
     pub included: Vec<String>,
+    /// Changed files the last review saw and the newer commits did not touch (a review of what changed since).
+    pub before: Vec<String>,
 }
 
 /// The user message, at most about `space` bytes: the prompt plus the change itself. With tools, a change that fits
@@ -252,6 +257,7 @@ pub fn message(
     with_tools: bool,
     space: usize,
     rmax: usize,
+    incremental: bool,
 ) -> Prepared {
     let read = |n: &str| std::fs::read_to_string(ctx.join(n)).unwrap_or_default();
     let en = cfg.language == "en";
@@ -260,15 +266,34 @@ pub fn message(
     } else {
         tools(&cfg.language)
     };
+    let files = split_diff(&read("diff.patch"));
+    // a review of what changed since the last one (see `builds_on_last`): that change goes in, with the PR's diffs of
+    // the files it touches; the files it does not touch were seen by that review
+    let since = read(crate::review::INCREMENTAL_PATCH);
+    let prev = crate::review::Previous::read(ctx).filter(|_| incremental);
     let mut user = format!(
         "{}\n\n{}\n\n## diffstat.txt\n```\n{}\n```\n\n## commits.txt\n```\n{}\n```\n\n",
-        build_prompt(cfg, pr, ctx, discussion, platform, line),
+        build_prompt_with(cfg, pr, ctx, discussion, platform, line, prev.is_some()),
         json_only(&cfg.language),
         read("diffstat.txt").trim(),
         read("commits.txt").trim(),
     );
-    let files = split_diff(&read("diff.patch"));
-    let whole: usize = files.iter().map(|f| f.text.len()).sum();
+    let (now, before): (Vec<FileDiff>, Vec<FileDiff>) = match &prev {
+        Some(p) => {
+            let changed = crate::review::Previous::changed_files(ctx);
+            files
+                .iter()
+                .cloned()
+                .partition(|f| changed.contains(&f.path) || p.unseen.contains(&f.path))
+        }
+        None => (files.clone(), vec![]),
+    };
+    if prev.is_some() {
+        user.push_str("## incremental.patch\n```diff\n");
+        user.push_str(&since);
+        user.push_str("```\n\n");
+    }
+    let whole: usize = now.iter().map(|f| f.text.len()).sum();
     // JSON escaping makes the text longer on the wire: count it in
     let left = (space * 9 / 10).saturating_sub(user.len() + 64);
     let room = if !with_tools {
@@ -278,7 +303,7 @@ pub fn message(
     } else {
         left.saturating_sub((4 * rmax).min(left / 2))
     };
-    let p = pack(&files, room);
+    let p = pack(&now, room);
     user.push_str("## diff.patch\n```diff\n");
     user.push_str(&p.text);
     user.push_str("```\n");
@@ -291,22 +316,50 @@ pub fn message(
         };
         user.push_str(head);
         user.push('\n');
-        for (path, size) in p.left_out.iter().take(LIST_MAX) {
-            user.push_str(&format!("- {path} ({} KB)\n", size.div_ceil(1024)));
-        }
-        if p.left_out.len() > LIST_MAX {
-            let more = p.left_out.len() - LIST_MAX;
-            user.push_str(&if en {
-                format!("- … and {more} more (see diffstat.txt)\n")
-            } else {
-                format!("- ……还有 {more} 个（见 diffstat.txt）\n")
-            });
-        }
+        list_files(&mut user, &p.left_out, en);
+    }
+    if !before.is_empty() {
+        user.push_str(if en {
+            "\nThe diffs of these changed files are left out: the last review saw them and the newer commits do not touch them. Fetch one with get_diff only when you need it:"
+        } else {
+            "\n下面这些改动文件的 diff 没有附上：上一轮已经审过，新提交没有碰它们。确实需要时再用 get_diff 取："
+        });
+        user.push('\n');
+        let sizes: Vec<(String, usize)> = before
+            .iter()
+            .map(|f| (f.path.clone(), f.text.len()))
+            .collect();
+        list_files(&mut user, &sizes, en);
     }
     Prepared {
         user,
         files,
         included: p.included,
+        before: before.into_iter().map(|f| f.path).collect(),
+    }
+}
+
+/// Whether the review builds on the last one: there is one to build on, the model can fetch the diffs left out, and
+/// the change since fits into half of the message's `space` (it cannot be fetched). Otherwise the whole PR.
+fn builds_on_last(ctx: &Path, with_tools: bool, space: usize) -> bool {
+    with_tools
+        && crate::review::Previous::read(ctx).is_some()
+        && std::fs::metadata(ctx.join(crate::review::INCREMENTAL_PATCH))
+            .is_ok_and(|m| m.len() as usize + 64 <= space * 9 / 10 / 2)
+}
+
+/// List changed files with their sizes, up to [`LIST_MAX`].
+fn list_files(user: &mut String, files: &[(String, usize)], en: bool) {
+    for (path, size) in files.iter().take(LIST_MAX) {
+        user.push_str(&format!("- {path} ({} KB)\n", size.div_ceil(1024)));
+    }
+    if files.len() > LIST_MAX {
+        let more = files.len() - LIST_MAX;
+        user.push_str(&if en {
+            format!("- … and {more} more (see diffstat.txt)\n")
+        } else {
+            format!("- ……还有 {more} 个（见 diffstat.txt）\n")
+        });
     }
 }
 
@@ -568,6 +621,9 @@ struct Outcome {
     verdict: Verdict,
     model: String,
     requests: u64,
+    /// Input tokens of the requests, and those the endpoint read from its cache (None: it never said).
+    input: u64,
+    cached: Option<u64>,
     unseen: Vec<String>,
     unseen_minor: Vec<String>,
 }
@@ -617,6 +673,11 @@ struct Talk<'a> {
     discussion: &'a str,
     platform: &'a str,
     with_tools: bool,
+    /// The review builds on the last one (see `builds_on_last`).
+    incremental: bool,
+    /// Bytes the model's turns added (its message and the results), and how many turns: see `low_water`.
+    grown: usize,
+    turns: usize,
     window: usize,
     narrowed: usize,
     defs: usize,
@@ -654,10 +715,18 @@ impl Talk<'_> {
                 return Ok(());
             }
             // results the model has not got yet go last: taking them out unread makes it ask again and again
-            if self.cut_to(target * LOW_WATER / 4, true) {
+            if self.cut_to(self.low_water(target), true) {
                 continue;
             }
-            if self.shrink_first(total - target) || self.remove_one(usize::MAX, true) {
+            // the first message changing makes the whole conversation new to the cache: once, for many turns. Diffs
+            // the model has not got yet stay unless they must go
+            let got_first = self.inline.iter().all(|f| self.seen_inline.contains(f));
+            let by = if got_first {
+                total - self.low_water(target).min(target)
+            } else {
+                total - target
+            };
+            if self.shrink_first(by) || self.remove_one(usize::MAX, true) {
                 continue;
             }
             bail!(
@@ -666,6 +735,17 @@ impl Talk<'_> {
                 (total + reserve(self.window)).div_ceil(1024)
             );
         }
+    }
+
+    /// The size a cut brings the conversation down to: room for [`TURNS_PER_CUT`] turns as long as the ones so far
+    /// (before the first, as long as a whole tool result), and a quarter of `target` at least.
+    fn low_water(&self, target: usize) -> usize {
+        let turn = self
+            .grown
+            .checked_div(self.turns)
+            .unwrap_or_else(|| result_max(self.window));
+        let free = (target / 4).max(TURNS_PER_CUT * turn);
+        target.saturating_sub(free).max(target * KEEP_MIN / 10)
     }
 
     /// Take out old results the model already got (no diff first; diffs only when `diffs`) until the conversation is
@@ -703,6 +783,7 @@ impl Talk<'_> {
             self.with_tools,
             first.saturating_sub(by),
             result_max(self.window),
+            self.incremental,
         );
         let m = json!({"role": "user", "content": p.user});
         if size(&m) >= first {
@@ -767,11 +848,15 @@ impl Talk<'_> {
             if fits {
                 break;
             }
-            // room has to be made: make it for many turns at once (see LOW_WATER)
-            let goal =
-                (target * LOW_WATER / 4).saturating_sub(rmax + ROOM_SLACK + after * SHORT_ANSWER);
-            // a diff makes way for another diff; other results only for each other
-            if !(self.cut_to(goal, diff) || got_first && self.shrink_first(need)) {
+            // room has to be made: make it for many turns at once (see TURNS_PER_CUT)
+            let goal = self
+                .low_water(target)
+                .saturating_sub(rmax + ROOM_SLACK + after * SHORT_ANSWER);
+            // a diff makes way for another diff; other results only for each other. The first message gives up its
+            // diffs down to the same mark: shortened by just what this call needs, it would change in every turn and
+            // the endpoint could not read any of the conversation from its cache
+            let by = need.max(self.total().saturating_sub(goal));
+            if !(self.cut_to(goal, diff) || got_first && self.shrink_first(by)) {
                 break;
             }
         }
@@ -922,7 +1007,18 @@ fn converse(
     let defs = if with_tools { size(&Tools::defs()) } else { 0 };
     let rmax = result_max(window);
     let space = window.saturating_sub(reserve(window) + SYSTEM.len() + 64 + defs);
-    let prep = message(cfg, pr, ctx, discussion, platform, with_tools, space, rmax);
+    let incremental = builds_on_last(ctx, with_tools, space);
+    let prep = message(
+        cfg,
+        pr,
+        ctx,
+        discussion,
+        platform,
+        with_tools,
+        space,
+        rmax,
+        incremental,
+    );
     let mut t = Talk {
         cfg,
         pr,
@@ -930,6 +1026,9 @@ fn converse(
         discussion,
         platform,
         with_tools,
+        incremental,
+        grown: 0,
+        turns: 0,
         window,
         narrowed: 0,
         defs,
@@ -940,11 +1039,13 @@ fn converse(
         calls: vec![],
         inline: prep.included,
         seen_ranges: vec![],
-        seen_inline: BTreeSet::new(),
+        // what the last review saw and the newer commits left alone counts as seen
+        seen_inline: prep.before.into_iter().collect(),
         tools: Tools::new(wt, prep.files, rmax),
     };
     t.size_pages();
     let mut requests = 0u64;
+    let (mut input, mut cached) = (0u64, None::<u64>);
     // whether the endpoint has answered at all yet
     let mut answered = false;
     let (mut closing, mut json_mode, mut fixed) = (false, true, false);
@@ -1095,6 +1196,16 @@ fn converse(
         }
         answered = true;
         t.delivered();
+        input += res["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        // OpenAI's field; DeepSeek and Moonshot name it their own way
+        let u = &res["usage"];
+        if let Some(c) = u["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
+            .or_else(|| u["cached_tokens"].as_u64())
+        {
+            *cached.get_or_insert(0) += c;
+        }
         // a server that answers an error with status 200 (some relays do): say what it said
         if res["choices"].as_array().is_none_or(|c| c.is_empty()) && !res["error"].is_null() {
             bail!("the API replied with an error: {}", said(&res["error"]));
@@ -1179,6 +1290,9 @@ fn converse(
                 t.msgs
                     .push(json!({"role": "tool", "tool_call_id": c["id"], "content": out}));
             }
+            // this turn: the model's message and its results (making room only took out older ones)
+            t.grown += t.msgs[t.last_answer()..].iter().map(size).sum::<usize>();
+            t.turns += 1;
             // asking for the same things over and over (what it got does not stay in a small context): no progress
             stale = if fresh { 0 } else { stale + 1 };
             if stale >= STALE_TURNS && !closing {
@@ -1206,6 +1320,8 @@ fn converse(
                     verdict,
                     model: res["model"].as_str().unwrap_or("").to_string(),
                     requests,
+                    input,
+                    cached,
                     unseen,
                     unseen_minor,
                 })));
@@ -1299,6 +1415,23 @@ impl Engine for Api {
         v.meta.unseen_minor = o.unseen_minor;
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.turns = Some(o.requests);
+        if o.input > 0 {
+            v.meta.input_tokens = Some(o.input);
+            v.meta.cached_tokens = o.cached;
+            crate::info!(
+                "{}: {} requests, {} input tokens, {}",
+                pr.key(),
+                o.requests,
+                o.input,
+                match o.cached {
+                    Some(c) => format!(
+                        "{:.1}% read from the prompt cache",
+                        c as f64 * 100.0 / o.input as f64
+                    ),
+                    None => "the endpoint did not say how many came from its cache".into(),
+                }
+            );
+        }
         v.meta.model = if o.model.is_empty() {
             cfg.review.api.model.clone()
         } else {
@@ -1660,6 +1793,71 @@ mod tests {
         assert_eq!(v.meta.turns, Some(6));
     }
 
+    /// A newer commit after a review: the change since goes into the message with the diffs of the files it touches;
+    /// a file it does not touch stays out and counts as seen, unless the last review did not see it either.
+    #[test]
+    fn a_newer_commit_sends_what_changed_since() {
+        for unseen_before in [false, true] {
+            let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 2000);
+            let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+            let (_d, wt, ctx) = setup(&diff);
+            fs::write(ctx.join(crate::review::INCREMENTAL_PATCH), "+SINCE-LINE\n").unwrap();
+            fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "src/main.rs").unwrap();
+            let prev = crate::review::Previous {
+                sha: "c0ffee00".into(),
+                unseen: if unseen_before {
+                    vec!["src/big.rs".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            assert!(prev.write(&ctx));
+            let v = Api
+                .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
+                .unwrap();
+            let user = bodies(&f)[0]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(user.contains("## incremental.patch\n```diff\n+SINCE-LINE\n"));
+            assert!(user.contains("PREVIOUS_REVIEW") && user.contains("+line 2 of src/main.rs"));
+            assert!(!user.contains("+line 0 of src/big.rs"));
+            if unseen_before {
+                assert_eq!(v.meta.unseen, ["src/big.rs"]);
+                assert!(!user.contains("newer commits do not touch"));
+            } else {
+                assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
+                assert!(
+                    user.contains("newer commits do not touch them")
+                        && user.contains("- src/big.rs (")
+                );
+            }
+        }
+    }
+
+    /// The change since does not fit into the message: the whole PR, with the usual prompt.
+    #[test]
+    fn a_change_since_too_big_for_the_message_reviews_the_whole_pr() {
+        let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        fs::write(
+            ctx.join(crate::review::INCREMENTAL_PATCH),
+            "+x\n".repeat(8000),
+        )
+        .unwrap();
+        fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "src/main.rs").unwrap();
+        assert!(crate::review::Previous::default().write(&ctx));
+        Api.ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let user = bodies(&f)[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!user.contains("incremental.patch") && !user.contains("PREVIOUS_REVIEW"));
+        assert!(user.contains("+line 2 of src/main.rs"));
+    }
+
     #[test]
     fn a_diff_the_model_never_fetched_is_recorded_as_unseen() {
         let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 2000);
@@ -1821,28 +2019,27 @@ mod tests {
         assert!(v.approve_recommended);
     }
 
-    /// A small window holds one diff at a time: each fetch takes the one before out of the conversation. A diff the
-    /// model got still counts as seen; one taken out before any answer came does not (see the cut-prompt test).
     /// Once the conversation fills the window, room is made for many turns at once: most requests only add to the end
     /// of the one before, so the endpoint can read them from its prompt cache, and all carry the same cache key.
     #[test]
     fn a_full_conversation_keeps_its_start_for_the_cache() {
         let lines: String = (0..3000).map(|i| format!("let v{i} = {i};\n")).collect();
         let mut seq = vec![];
-        for i in 0..60 {
-            let args = json!({"path": "src/long.rs", "start_line": (i % 7) * 400 + 1, "max_lines": 120 - i});
+        for i in 0..120 {
+            let args = json!({"path": "src/long.rs", "start_line": (i % 7) * 400 + 1, "max_lines": 400 - i});
             seq.push((ROUTE, 200, call(&format!("c{i}"), "read_file", args)));
         }
         seq.push((ROUTE, 200, reply(&verdict(true))));
         let f = fake::serve(seq);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
         fs::write(wt.join("src/long.rs"), lines).unwrap();
+        // about the context of a model that takes 128k tokens
         let v = Api
-            .ask(&config(&f.url, 48), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert!(v.approve_recommended);
         let b = bodies(&f);
-        assert_eq!(b.len(), 61);
+        assert_eq!(b.len(), 121);
         let msgs = |x: &Value| x["messages"].as_array().unwrap().clone();
         let mut cut = 0;
         for w in b.windows(2) {
@@ -1851,12 +2048,129 @@ mod tests {
                 cut += 1;
             }
         }
-        // the window fills several times over; taking out one read per turn would change nearly every request
-        assert!(cut >= 1, "the window never filled");
-        assert!(cut <= 12, "{cut} of 60 requests changed what came before");
+        // the window fills more than once; taking out one read per turn would change nearly every request
+        assert!(cut >= 2, "the window filled {cut} times");
+        assert!(cut <= 6, "{cut} of 120 requests changed what came before");
+        let r = reusable(&b);
+        assert!(r >= 0.9, "only {:.1}% could come from the cache", r * 100.0);
         let key = &b[0]["prompt_cache_key"];
         assert!(key.as_str().is_some_and(|k| k.starts_with("nod-")));
         assert!(b.iter().all(|x| &x["prompt_cache_key"] == key));
+    }
+
+    /// The share of all bytes sent that repeat the start of the request before: what a prompt cache can serve.
+    fn reusable(b: &[Value]) -> f64 {
+        let len = |m: &Value| m.to_string().len();
+        let (mut all, mut same) = (0, 0);
+        for (i, x) in b.iter().enumerate() {
+            let now = x["messages"].as_array().unwrap();
+            all += now.iter().map(len).sum::<usize>();
+            if i > 0 {
+                let before = b[i - 1]["messages"].as_array().unwrap();
+                same += now
+                    .iter()
+                    .zip(before)
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| len(a))
+                    .sum::<usize>();
+            }
+        }
+        same as f64 / all as f64
+    }
+
+    /// A big PR: most of its diffs fetched one by one, with a search now and then. Diffs made way for each other one at
+    /// a time, so the conversation stayed full, and each search then shortened the first message by what it needed:
+    /// the whole conversation changed in nearly every request and nothing could come from the cache.
+    #[test]
+    fn a_long_review_can_be_read_from_the_cache() {
+        let names: Vec<String> = (0..60).map(|i| format!("src/f{i:02}.rs")).collect();
+        let mut seq = vec![];
+        for (i, name) in names.iter().enumerate() {
+            seq.push((
+                ROUTE,
+                200,
+                call(&format!("d{i}"), "get_diff", json!({"path": name})),
+            ));
+            if i % 2 == 1 {
+                let args = json!({"pattern": format!("line {i} of"), "path": "src"});
+                seq.push((ROUTE, 200, call(&format!("s{i}"), "search", args)));
+            }
+        }
+        seq.push((ROUTE, 200, reply(&verdict(true))));
+        let n = seq.len();
+        let f = fake::serve(seq);
+        let diff: String = names.iter().map(|p| diff_of(p, 700)).collect();
+        let (_d, wt, ctx) = setup(&diff);
+        for name in &names {
+            fs::write(wt.join(name), "line 1 of\n".repeat(50)).unwrap();
+        }
+        Api.ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let b = bodies(&f);
+        assert_eq!(b.len(), n);
+        let first = |x: &Value| x["messages"][1].to_string();
+        let changes = b
+            .windows(2)
+            .filter(|w| first(&w[0]) != first(&w[1]))
+            .count();
+        assert!(changes <= 3, "the first message changed {changes} times");
+        let r = reusable(&b);
+        assert!(r >= 0.9, "only {:.1}% could come from the cache", r * 100.0);
+    }
+
+    /// What the endpoint read from its prompt cache is added up over the review, under any of the names it goes by.
+    #[test]
+    fn the_review_records_what_came_from_the_cache() {
+        let with = |body: String, usage: Value| {
+            let mut v: Value = serde_json::from_str(&body).unwrap();
+            v["usage"] = usage;
+            v.to_string()
+        };
+        let read = call("c1", "read_file", json!({"path": "src/main.rs"}));
+        let f = fake::serve(vec![
+            (
+                ROUTE,
+                200,
+                with(read.clone(), json!({"prompt_tokens": 1000})),
+            ),
+            (
+                ROUTE,
+                200,
+                with(
+                    read.replace("c1", "c2").replace("main.rs", "lib.rs"),
+                    json!({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 900}}),
+                ),
+            ),
+            (
+                ROUTE,
+                200,
+                with(
+                    reply(&verdict(true)),
+                    json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 950}),
+                ),
+            ),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert_eq!(
+            (v.meta.input_tokens, v.meta.cached_tokens),
+            (Some(3000), Some(1850))
+        );
+        // an endpoint that never says: not known, rather than none
+        let f = fake::serve(vec![(
+            ROUTE,
+            200,
+            with(reply(&verdict(true)), json!({"prompt_tokens": 10})),
+        )]);
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert_eq!(
+            (v.meta.input_tokens, v.meta.cached_tokens),
+            (Some(10), None)
+        );
     }
 
     #[test]
@@ -1880,6 +2194,8 @@ mod tests {
         assert!(b[1].get("prompt_cache_key").is_none() && b[1]["tools"].is_array());
     }
 
+    /// A small window holds one diff at a time: each fetch takes the one before out of the conversation. A diff the
+    /// model got still counts as seen; one taken out before any answer came does not (see the cut-prompt test).
     #[test]
     fn diffs_taken_out_after_the_model_got_them_still_count_as_seen() {
         let diff = diff_of("src/main.rs", 3)

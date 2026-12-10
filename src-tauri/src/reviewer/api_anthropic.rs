@@ -63,14 +63,19 @@ pub fn request(body: &Value) -> Value {
         );
     }
     // Messages caches only up to the blocks marked for it: the system (with the tools before it) stays the same
-    // through a review, and marking the last block lets the next turn read the conversation so far from the cache
+    // through a review, and marking the last block lets the next turn read the conversation so far from the cache.
+    // A lookup goes back only 20 blocks from a mark, and one turn with many calls adds more: the end of the turn
+    // before (the user turn ahead of the model's latest) is marked too, so it is always found.
     let cache = json!({"type": "ephemeral"});
-    if let Some(b) = msgs
-        .last_mut()
-        .and_then(|m| m["content"].as_array_mut())
-        .and_then(|c| c.last_mut())
-    {
-        b["cache_control"] = cache.clone();
+    let last_model = msgs.iter().rposition(|m| m["role"] == "assistant");
+    let marks = [
+        last_model.and_then(|i| i.checked_sub(1)),
+        msgs.len().checked_sub(1),
+    ];
+    for i in marks.into_iter().flatten() {
+        if let Some(b) = msgs[i]["content"].as_array_mut().and_then(|c| c.last_mut()) {
+            b["cache_control"] = cache.clone();
+        }
     }
     out.insert("model".into(), body["model"].clone());
     if !system.is_empty() {
@@ -160,7 +165,8 @@ pub fn response(res: &Value) -> Value {
     json!({
         "model": res["model"],
         "choices": [{"message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": prompt, "completion_tokens": u["output_tokens"]},
+        "usage": {"prompt_tokens": prompt, "completion_tokens": u["output_tokens"],
+            "prompt_tokens_details": {"cached_tokens": u["cache_read_input_tokens"]}},
     })
 }
 
@@ -223,6 +229,8 @@ mod tests {
         assert_eq!(m[2]["content"][2]["text"], "time is up");
         assert_eq!(m[2]["content"][2]["cache_control"], cache);
         assert!(m[1]["content"][1].get("cache_control").is_none());
+        // the end of the turn before the model's latest: the first user turn here
+        assert_eq!(m[0]["content"][0]["cache_control"], cache);
 
         let back = response(&json!({
             "model": "claude-opus-5-5", "stop_reason": "tool_use",
@@ -242,6 +250,7 @@ mod tests {
             json!({"path": "c.rs"})
         );
         assert_eq!(back["usage"]["prompt_tokens"], 120);
+        assert_eq!(back["usage"]["prompt_tokens_details"]["cached_tokens"], 20);
         assert_eq!(back["choices"][0]["finish_reason"], "tool_calls");
     }
 }
