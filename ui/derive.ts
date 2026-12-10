@@ -98,13 +98,14 @@ export const CAUSES = ["quota", "signin", "missing", "server", "network", "timeo
 export type Cause = (typeof CAUSES)[number];
 
 /** The kind of a failure message. First match wins: a Kimi Code exit that carries the provider's HTTP 503 is the
- *  provider's trouble, not the engine's. */
+ *  provider's trouble, not the engine's, and so is a 503 whose text mentions an API key. */
 export function failureCause(text: string): Cause {
   const s = text.toLowerCase();
   if (/usage limit|hit your .*limit|rate.?limit|quota|insufficient_quota|too many requests|http 429|额度/.test(s)) return "quota";
+  // a provider's 5xx is its trouble even when its text mentions a key
+  if (/http 5\d\d|error: 5\d\d|no available account|all accounts busy|overloaded|server_error|bad gateway|service unavailable|upstream/.test(s)) return "server";
   if (/authenticat|oauth|unauthori[sz]ed|http 40[13]\b|not logged in|log ?in again|invalid api key|api key/.test(s)) return "signin";
   if (/not found on path|no model configured/.test(s)) return "missing";
-  if (/http 5\d\d|error: 5\d\d|no available account|all accounts busy|overloaded|server_error|bad gateway|service unavailable|upstream/.test(s)) return "server";
   if (/cannot reach|connection failed|connect error|connection reset|dns|tls|certificate|os error 100(48|51|53|54|60|61|65)/.test(s)) return "network";
   if (/did not finish within|timed out|timeout/.test(s)) return "timeout";
   if (/verdict|json|no message content|cut off|output limit|structured|malformed|refusal|filtered/.test(s)) return "format";

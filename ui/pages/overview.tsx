@@ -478,8 +478,11 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
 function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
   const [all, setAll] = useState(false);
   const shown = all ? groups : groups.slice(0, 4);
+  // "+N more kinds" goes away once pressed: the keyboard goes on to the first kind it brought in
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (all) (list.current?.querySelectorAll(":scope > ul > li")[4]?.querySelector("button") as HTMLElement | null)?.focus(); }, [all]);
   return (
-    <div class="engine-why">
+    <div class="engine-why" ref={list}>
       <ul>{shown.map((g) => <FailureLine key={g.cause} g={g} onPr={onPr} />)}</ul>
       {shown.length < groups.length &&
         <button class="link small engine-why-rest" onClick={() => setAll(true)}>{t("ov.eng.why_kinds", { n: groups.length - shown.length })}</button>}
