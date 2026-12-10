@@ -53,10 +53,13 @@ const SHORT_ANSWER: usize = 320;
 const ROOM_SLACK: usize = 1024;
 /// The model's names for the files left out of the message are listed up to this many.
 const LIST_MAX: usize = 200;
-/// When the conversation has to make room, it is brought down to this share (of 4) of the room at once. Taking out one
-/// old result per turn changes the start of every request, so the endpoint's prompt cache never hits and each turn is
-/// paid in full; one larger cut leaves the following turns adding at the end only, read from the cache.
-const LOW_WATER: usize = 3;
+/// Room made at once is enough for about this many turns like the ones so far. Taking out one old result per turn
+/// changes the start of every request, so the endpoint's prompt cache never matches and each turn is paid in full;
+/// a cut changes the start once, and the turns after it only add to the end. The share of a review the cache can
+/// serve grows with the turns between two cuts.
+const TURNS_PER_CUT: usize = 30;
+/// A cut keeps at least this share (of 10) of the room, so the model does not lose most of what it read at once.
+const KEEP_MIN: usize = 4;
 const SYSTEM: &str = "You are a meticulous code reviewer. Your final reply is a single JSON object and nothing else.";
 
 #[cfg(test)]
@@ -618,6 +621,9 @@ struct Outcome {
     verdict: Verdict,
     model: String,
     requests: u64,
+    /// Input tokens of the requests, and those the endpoint read from its cache (None: it never said).
+    input: u64,
+    cached: Option<u64>,
     unseen: Vec<String>,
     unseen_minor: Vec<String>,
 }
@@ -669,6 +675,9 @@ struct Talk<'a> {
     with_tools: bool,
     /// The review builds on the last one (see `builds_on_last`).
     incremental: bool,
+    /// Bytes the model's turns added (its message and the results), and how many turns: see `low_water`.
+    grown: usize,
+    turns: usize,
     window: usize,
     narrowed: usize,
     defs: usize,
@@ -706,10 +715,18 @@ impl Talk<'_> {
                 return Ok(());
             }
             // results the model has not got yet go last: taking them out unread makes it ask again and again
-            if self.cut_to(target * LOW_WATER / 4, true) {
+            if self.cut_to(self.low_water(target), true) {
                 continue;
             }
-            if self.shrink_first(total - target) || self.remove_one(usize::MAX, true) {
+            // the first message changing makes the whole conversation new to the cache: once, for many turns. Diffs
+            // the model has not got yet stay unless they must go
+            let got_first = self.inline.iter().all(|f| self.seen_inline.contains(f));
+            let by = if got_first {
+                total - self.low_water(target).min(target)
+            } else {
+                total - target
+            };
+            if self.shrink_first(by) || self.remove_one(usize::MAX, true) {
                 continue;
             }
             bail!(
@@ -718,6 +735,17 @@ impl Talk<'_> {
                 (total + reserve(self.window)).div_ceil(1024)
             );
         }
+    }
+
+    /// The size a cut brings the conversation down to: room for [`TURNS_PER_CUT`] turns as long as the ones so far
+    /// (before the first, as long as a whole tool result), and a quarter of `target` at least.
+    fn low_water(&self, target: usize) -> usize {
+        let turn = self
+            .grown
+            .checked_div(self.turns)
+            .unwrap_or_else(|| result_max(self.window));
+        let free = (target / 4).max(TURNS_PER_CUT * turn);
+        target.saturating_sub(free).max(target * KEEP_MIN / 10)
     }
 
     /// Take out old results the model already got (no diff first; diffs only when `diffs`) until the conversation is
@@ -820,11 +848,15 @@ impl Talk<'_> {
             if fits {
                 break;
             }
-            // room has to be made: make it for many turns at once (see LOW_WATER)
-            let goal =
-                (target * LOW_WATER / 4).saturating_sub(rmax + ROOM_SLACK + after * SHORT_ANSWER);
-            // a diff makes way for another diff; other results only for each other
-            if !(self.cut_to(goal, diff) || got_first && self.shrink_first(need)) {
+            // room has to be made: make it for many turns at once (see TURNS_PER_CUT)
+            let goal = self
+                .low_water(target)
+                .saturating_sub(rmax + ROOM_SLACK + after * SHORT_ANSWER);
+            // a diff makes way for another diff; other results only for each other. The first message gives up its
+            // diffs down to the same mark: shortened by just what this call needs, it would change in every turn and
+            // the endpoint could not read any of the conversation from its cache
+            let by = need.max(self.total().saturating_sub(goal));
+            if !(self.cut_to(goal, diff) || got_first && self.shrink_first(by)) {
                 break;
             }
         }
@@ -995,6 +1027,8 @@ fn converse(
         platform,
         with_tools,
         incremental,
+        grown: 0,
+        turns: 0,
         window,
         narrowed: 0,
         defs,
@@ -1011,6 +1045,7 @@ fn converse(
     };
     t.size_pages();
     let mut requests = 0u64;
+    let (mut input, mut cached) = (0u64, None::<u64>);
     // whether the endpoint has answered at all yet
     let mut answered = false;
     let (mut closing, mut json_mode, mut fixed) = (false, true, false);
@@ -1161,6 +1196,16 @@ fn converse(
         }
         answered = true;
         t.delivered();
+        input += res["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        // OpenAI's field; DeepSeek and Moonshot name it their own way
+        let u = &res["usage"];
+        if let Some(c) = u["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
+            .or_else(|| u["cached_tokens"].as_u64())
+        {
+            *cached.get_or_insert(0) += c;
+        }
         // a server that answers an error with status 200 (some relays do): say what it said
         if res["choices"].as_array().is_none_or(|c| c.is_empty()) && !res["error"].is_null() {
             bail!("the API replied with an error: {}", said(&res["error"]));
@@ -1245,6 +1290,9 @@ fn converse(
                 t.msgs
                     .push(json!({"role": "tool", "tool_call_id": c["id"], "content": out}));
             }
+            // this turn: the model's message and its results (making room only took out older ones)
+            t.grown += t.msgs[t.last_answer()..].iter().map(size).sum::<usize>();
+            t.turns += 1;
             // asking for the same things over and over (what it got does not stay in a small context): no progress
             stale = if fresh { 0 } else { stale + 1 };
             if stale >= STALE_TURNS && !closing {
@@ -1272,6 +1320,8 @@ fn converse(
                     verdict,
                     model: res["model"].as_str().unwrap_or("").to_string(),
                     requests,
+                    input,
+                    cached,
                     unseen,
                     unseen_minor,
                 })));
@@ -1365,6 +1415,23 @@ impl Engine for Api {
         v.meta.unseen_minor = o.unseen_minor;
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.turns = Some(o.requests);
+        if o.input > 0 {
+            v.meta.input_tokens = Some(o.input);
+            v.meta.cached_tokens = o.cached;
+            crate::info!(
+                "{}: {} requests, {} input tokens, {}",
+                pr.key(),
+                o.requests,
+                o.input,
+                match o.cached {
+                    Some(c) => format!(
+                        "{:.1}% read from the prompt cache",
+                        c as f64 * 100.0 / o.input as f64
+                    ),
+                    None => "the endpoint did not say how many came from its cache".into(),
+                }
+            );
+        }
         v.meta.model = if o.model.is_empty() {
             cfg.review.api.model.clone()
         } else {
@@ -1952,28 +2019,27 @@ mod tests {
         assert!(v.approve_recommended);
     }
 
-    /// A small window holds one diff at a time: each fetch takes the one before out of the conversation. A diff the
-    /// model got still counts as seen; one taken out before any answer came does not (see the cut-prompt test).
     /// Once the conversation fills the window, room is made for many turns at once: most requests only add to the end
     /// of the one before, so the endpoint can read them from its prompt cache, and all carry the same cache key.
     #[test]
     fn a_full_conversation_keeps_its_start_for_the_cache() {
         let lines: String = (0..3000).map(|i| format!("let v{i} = {i};\n")).collect();
         let mut seq = vec![];
-        for i in 0..60 {
-            let args = json!({"path": "src/long.rs", "start_line": (i % 7) * 400 + 1, "max_lines": 120 - i});
+        for i in 0..120 {
+            let args = json!({"path": "src/long.rs", "start_line": (i % 7) * 400 + 1, "max_lines": 400 - i});
             seq.push((ROUTE, 200, call(&format!("c{i}"), "read_file", args)));
         }
         seq.push((ROUTE, 200, reply(&verdict(true))));
         let f = fake::serve(seq);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
         fs::write(wt.join("src/long.rs"), lines).unwrap();
+        // about the context of a model that takes 128k tokens
         let v = Api
-            .ask(&config(&f.url, 48), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert!(v.approve_recommended);
         let b = bodies(&f);
-        assert_eq!(b.len(), 61);
+        assert_eq!(b.len(), 121);
         let msgs = |x: &Value| x["messages"].as_array().unwrap().clone();
         let mut cut = 0;
         for w in b.windows(2) {
@@ -1982,12 +2048,129 @@ mod tests {
                 cut += 1;
             }
         }
-        // the window fills several times over; taking out one read per turn would change nearly every request
-        assert!(cut >= 1, "the window never filled");
-        assert!(cut <= 12, "{cut} of 60 requests changed what came before");
+        // the window fills more than once; taking out one read per turn would change nearly every request
+        assert!(cut >= 2, "the window filled {cut} times");
+        assert!(cut <= 6, "{cut} of 120 requests changed what came before");
+        let r = reusable(&b);
+        assert!(r >= 0.9, "only {:.1}% could come from the cache", r * 100.0);
         let key = &b[0]["prompt_cache_key"];
         assert!(key.as_str().is_some_and(|k| k.starts_with("nod-")));
         assert!(b.iter().all(|x| &x["prompt_cache_key"] == key));
+    }
+
+    /// The share of all bytes sent that repeat the start of the request before: what a prompt cache can serve.
+    fn reusable(b: &[Value]) -> f64 {
+        let len = |m: &Value| m.to_string().len();
+        let (mut all, mut same) = (0, 0);
+        for (i, x) in b.iter().enumerate() {
+            let now = x["messages"].as_array().unwrap();
+            all += now.iter().map(len).sum::<usize>();
+            if i > 0 {
+                let before = b[i - 1]["messages"].as_array().unwrap();
+                same += now
+                    .iter()
+                    .zip(before)
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| len(a))
+                    .sum::<usize>();
+            }
+        }
+        same as f64 / all as f64
+    }
+
+    /// A big PR: most of its diffs fetched one by one, with a search now and then. Diffs made way for each other one at
+    /// a time, so the conversation stayed full, and each search then shortened the first message by what it needed:
+    /// the whole conversation changed in nearly every request and nothing could come from the cache.
+    #[test]
+    fn a_long_review_can_be_read_from_the_cache() {
+        let names: Vec<String> = (0..60).map(|i| format!("src/f{i:02}.rs")).collect();
+        let mut seq = vec![];
+        for (i, name) in names.iter().enumerate() {
+            seq.push((
+                ROUTE,
+                200,
+                call(&format!("d{i}"), "get_diff", json!({"path": name})),
+            ));
+            if i % 2 == 1 {
+                let args = json!({"pattern": format!("line {i} of"), "path": "src"});
+                seq.push((ROUTE, 200, call(&format!("s{i}"), "search", args)));
+            }
+        }
+        seq.push((ROUTE, 200, reply(&verdict(true))));
+        let n = seq.len();
+        let f = fake::serve(seq);
+        let diff: String = names.iter().map(|p| diff_of(p, 700)).collect();
+        let (_d, wt, ctx) = setup(&diff);
+        for name in &names {
+            fs::write(wt.join(name), "line 1 of\n".repeat(50)).unwrap();
+        }
+        Api.ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let b = bodies(&f);
+        assert_eq!(b.len(), n);
+        let first = |x: &Value| x["messages"][1].to_string();
+        let changes = b
+            .windows(2)
+            .filter(|w| first(&w[0]) != first(&w[1]))
+            .count();
+        assert!(changes <= 3, "the first message changed {changes} times");
+        let r = reusable(&b);
+        assert!(r >= 0.9, "only {:.1}% could come from the cache", r * 100.0);
+    }
+
+    /// What the endpoint read from its prompt cache is added up over the review, under any of the names it goes by.
+    #[test]
+    fn the_review_records_what_came_from_the_cache() {
+        let with = |body: String, usage: Value| {
+            let mut v: Value = serde_json::from_str(&body).unwrap();
+            v["usage"] = usage;
+            v.to_string()
+        };
+        let read = call("c1", "read_file", json!({"path": "src/main.rs"}));
+        let f = fake::serve(vec![
+            (
+                ROUTE,
+                200,
+                with(read.clone(), json!({"prompt_tokens": 1000})),
+            ),
+            (
+                ROUTE,
+                200,
+                with(
+                    read.replace("c1", "c2").replace("main.rs", "lib.rs"),
+                    json!({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 900}}),
+                ),
+            ),
+            (
+                ROUTE,
+                200,
+                with(
+                    reply(&verdict(true)),
+                    json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 950}),
+                ),
+            ),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert_eq!(
+            (v.meta.input_tokens, v.meta.cached_tokens),
+            (Some(3000), Some(1850))
+        );
+        // an endpoint that never says: not known, rather than none
+        let f = fake::serve(vec![(
+            ROUTE,
+            200,
+            with(reply(&verdict(true)), json!({"prompt_tokens": 10})),
+        )]);
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert_eq!(
+            (v.meta.input_tokens, v.meta.cached_tokens),
+            (Some(10), None)
+        );
     }
 
     #[test]
@@ -2011,6 +2194,8 @@ mod tests {
         assert!(b[1].get("prompt_cache_key").is_none() && b[1]["tools"].is_array());
     }
 
+    /// A small window holds one diff at a time: each fetch takes the one before out of the conversation. A diff the
+    /// model got still counts as seen; one taken out before any answer came does not (see the cut-prompt test).
     #[test]
     fn diffs_taken_out_after_the_model_got_them_still_count_as_seen() {
         let diff = diff_of("src/main.rs", 3)

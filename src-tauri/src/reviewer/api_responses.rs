@@ -113,7 +113,8 @@ pub fn response(res: &Value) -> Value {
     json!({
         "model": res["model"],
         "choices": [{"message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": res["usage"]["input_tokens"], "completion_tokens": res["usage"]["output_tokens"]},
+        "usage": {"prompt_tokens": res["usage"]["input_tokens"], "completion_tokens": res["usage"]["output_tokens"],
+            "prompt_tokens_details": {"cached_tokens": res["usage"]["input_tokens_details"]["cached_tokens"]}},
     })
 }
 

@@ -133,6 +133,13 @@ impl Engine for Claude {
             engine: "claude".into(),
             ..Default::default()
         };
+        let u = &res["usage"];
+        let fresh = u["input_tokens"].as_u64().unwrap_or(0)
+            + u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        if let Some(read) = u["cache_read_input_tokens"].as_u64() {
+            v.meta.input_tokens = Some(fresh + read);
+            v.meta.cached_tokens = Some(read);
+        }
         Ok(v)
     }
 }

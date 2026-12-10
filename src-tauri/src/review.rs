@@ -79,6 +79,12 @@ pub struct Meta {
     /// Low-value changed files (lock files, minified bundles, snapshots) it never saw: listed, not holding approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen_minor: Vec<String>,
+    /// Input tokens of all the engine's requests, and how many of them the endpoint read from its prompt cache (when
+    /// it says).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     /// The review looked at what changed since this commit, the last one reviewed before; empty = the whole PR.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub since: String,
