@@ -117,6 +117,8 @@ export interface FailureGroup {
   cause: Cause;
   count: number;
   last: number;
+  /** The message of the latest failure of this kind, as the engine gave it. */
+  latest: string;
   /** Each distinct message under it (see failureKind), the most frequent first, as the engine last worded it. */
   texts: { text: string; count: number }[];
   /** The PRs it happened on, latest first, each once. */
@@ -151,16 +153,16 @@ export function failureKind(text: string): string {
 export function failureReasons(all: Row[], engine: string, model?: string, since: Since = 0): FailureGroup[] {
   type Pr = FailureGroup["prs"][number] & { at: number };
   type Text = { text: string; count: number; last: number };
-  const groups = new Map<Cause, { count: number; last: number; texts: Map<string, Text>; prs: Map<string, Pr> }>();
+  const groups = new Map<Cause, { count: number; last: number; latest: string; texts: Map<string, Text>; prs: Map<string, Pr> }>();
   for (const r of countedRows(all, since)) {
     for (const f of failuresOf(r)) {
       if (f.engine !== engine || (model !== undefined && f.model !== model)) continue;
       const text = f.error.trim();
       const cause = failureCause(text);
       let g = groups.get(cause);
-      if (!g) groups.set(cause, (g = { count: 0, last: -Infinity, texts: new Map(), prs: new Map() }));
+      if (!g) groups.set(cause, (g = { count: 0, last: -Infinity, latest: "", texts: new Map(), prs: new Map() }));
       g.count++;
-      g.last = Math.max(g.last, f.at);
+      if (f.at >= g.last) { g.last = f.at; g.latest = text; }
       const k = failureKind(text);
       const x = g.texts.get(k);
       if (!x) g.texts.set(k, { text, count: 1, last: f.at });
@@ -172,7 +174,7 @@ export function failureReasons(all: Row[], engine: string, model?: string, since
     }
   }
   return [...groups.entries()]
-    .map(([cause, g]) => ({ cause, count: g.count, last: g.last,
+    .map(([cause, g]) => ({ cause, count: g.count, last: g.last, latest: g.latest,
       texts: [...g.texts.values()].sort((a, b) => b.count - a.count || b.last - a.last).map(({ text, count }) => ({ text, count })),
       prs: [...g.prs.values()].sort((a, b) => b.at - a.at).map(({ account, key, title }) => ({ account, key, title })) }))
     .sort((a, b) => b.count - a.count || b.last - a.last);

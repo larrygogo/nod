@@ -369,12 +369,19 @@ const CONNECT_RETRIES: [Duration; 3] = [
     Duration::from_millis(600),
 ];
 
-/// The request did not reach the server at all; one that broke off later is not asked again here.
+/// The connection failed: never made (refused, no local port free, name not resolved) or reset by the other end before
+/// a reply came. A request cut off by its timeout is not asked again here: that time is the review's.
 fn not_connected(e: &ureq::Transport) -> bool {
-    matches!(
-        e.kind(),
-        ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
-    )
+    match e.kind() {
+        ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => true,
+        ureq::ErrorKind::Io => {
+            let s = e.to_string().to_lowercase();
+            ["reset", "10054", "broken pipe", "aborted", "10053"]
+                .iter()
+                .any(|w| s.contains(w))
+        }
+        _ => false,
+    }
 }
 
 /// One connection pool for every request to an endpoint. A new connection per request (a review makes dozens) leaves
@@ -1369,6 +1376,45 @@ mod tests {
         let waited: Duration = CONNECT_RETRIES.iter().sum();
         // Windows takes about 2 s to report a refused connection on its own
         assert!(t.elapsed() >= waited && t.elapsed() < waited + Duration::from_secs(15));
+    }
+
+    /// A reply without text says what was in it instead; text in parts is read.
+    #[test]
+    fn an_empty_reply_says_what_came_back() {
+        let parts = json!({"content": [{"type": "text", "text": "{\"a\":"}, {"type": "text", "text": "1}"}]});
+        assert_eq!(message_text(&parts), "{\"a\":1}");
+        let thought = json!({"choices": [{"finish_reason": "length", "message": {"content": null, "reasoning_content": "hmm"}}]});
+        assert!(empty_reply(&thought).contains("used up its output limit thinking"));
+        let cut = json!({"choices": [{"finish_reason": "length", "message": {"content": ""}}]});
+        assert!(empty_reply(&cut).contains("cut off at the model's output limit"));
+        let refused = json!({"choices": [{"finish_reason": "content_filter", "message": {"content": "", "refusal": "no"}}]});
+        assert_eq!(
+            empty_reply(&refused),
+            "the API reply has no message content · finish_reason: content_filter · refusal: no"
+        );
+        let bare = json!({"id": "x", "choices": []});
+        assert!(empty_reply(&bare).contains("reply: {"));
+        assert_eq!(
+            said(&json!({"message": "no available account", "type": "server_error"})),
+            "no available account"
+        );
+    }
+
+    /// A relay that answers an error with status 200: its message, not "no message content".
+    #[test]
+    fn an_error_sent_with_status_200_is_reported() {
+        let f = fake::serve(vec![(
+            ROUTE,
+            200,
+            json!({"error": {"message": "all accounts busy", "type": "server_error"}}).to_string(),
+        )]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let cfg = config(&f.url, 0);
+        let err = Api
+            .ask(&cfg, &pr("a"), &wt, &ctx, "", "github")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("all accounts busy"), "{err}");
     }
 
     /// Settings for the fake at `url`; the review starts with a window of `kb` KiB (0 = as in production).

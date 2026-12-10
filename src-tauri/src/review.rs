@@ -52,7 +52,6 @@ fn number_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
             .trim()
             .parse()
             .map_err(|_| D::Error::custom(format!("invalid line {s:?}"))),
-        Value::Null => Ok(0),
         v => Err(D::Error::custom(format!("invalid line {v}"))),
     }
 }
@@ -1091,7 +1090,6 @@ mod lenient_tests {
         let v = json!({"summary": "s", "approve_recommended": false, "unable_reason": "", "findings": [
             {"severity": "High", "path": "a.rs", "line": "176", "title": "t"},
             {"severity": "medium", "path": "b.rs", "line": 12.0, "title": "t", "introduced_by_pr": false},
-            {"severity": "low", "path": "c.rs", "line": null, "title": "t"}
         ]});
         let got = validate_verdict(&v).unwrap();
         let f = &got.findings;
@@ -1100,7 +1098,6 @@ mod lenient_tests {
             ("high", 176, true)
         );
         assert_eq!((f[1].line, f[1].introduced_by_pr), (12, false));
-        assert_eq!(f[2].line, 0);
     }
 
     #[test]
@@ -1110,6 +1107,9 @@ mod lenient_tests {
             json!({"severity": "critical", "path": "a", "line": 1}),
             json!({"severity": "high", "path": "a", "line": "around 12"}),
             json!({"severity": "high", "path": "a", "line": -3}),
+            // no line would read as line 0, outside the diff, and make a high issue pre-existing
+            json!({"severity": "high", "path": "a", "line": null}),
+            json!({"severity": "high", "path": "a"}),
         ] {
             assert!(validate_verdict(&base(f)).is_err());
         }

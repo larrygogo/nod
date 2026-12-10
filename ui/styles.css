@@ -836,6 +836,10 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .engine-why-meta .engine-why-more { color: var(--text-2); font-weight: var(--w-regular); }
 .engine-why-text { margin: 4px 0 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; user-select: text; }
 .engine-why-text.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* the latest message is a button: pressed, it shows all of it */
+.engine-why-latest { display: block; width: 100%; padding: 0; border: 0; border-radius: 4px; background: none; text-align: left; cursor: pointer; }
+.engine-why-latest.clamp { display: -webkit-box; }
+.engine-why-latest:hover { color: var(--text); }
 .engine-why-texts { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .engine-why-texts li { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 6px; align-items: baseline; }
 .engine-why-texts .engine-why-text { margin: 0; }

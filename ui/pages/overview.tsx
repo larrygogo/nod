@@ -474,10 +474,10 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
 }
 
 /** Why one line failed, under it: one row per kind of trouble (a short fixed list, however many messages there were),
- *  the most frequent first; past four, the rest behind "+N more kinds". */
+ *  the most frequent first; four at most, the rest behind "+N more kinds". */
 function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
   const [all, setAll] = useState(false);
-  const shown = all || groups.length <= 4 ? groups : groups.slice(0, 3);
+  const shown = all ? groups : groups.slice(0, 4);
   return (
     <div class="engine-why">
       <ul>{shown.map((g) => <FailureLine key={g.cause} g={g} onPr={onPr} />)}</ul>
@@ -488,15 +488,17 @@ function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: s
 }
 
 /** One kind: what it is, how often and when last, the PRs (three, the rest behind "+N more"), and what the engine
- *  said last, in two lines; every distinct message, when there were several, behind its count. */
+ *  said the last time, in two lines (pressed: all of it); every distinct message, when there were several, behind
+ *  their count. */
 function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void }) {
   const [allPrs, setAllPrs] = useState(false);
   const [texts, setTexts] = useState(false);
+  const [full, setFull] = useState(false);
   const prs = allPrs ? g.prs : g.prs.slice(0, 3);
   // "+N more" goes away once pressed: keep the keyboard where it was, on the first PR it brought in
   const meta = useRef<HTMLParagraphElement>(null);
   useEffect(() => { if (allPrs) (meta.current?.querySelectorAll("button")[3] as HTMLElement | undefined)?.focus(); }, [allPrs]);
-  const latest = g.texts[0]?.text ?? "";
+  const latest = g.latest;
   return (
     <li>
       <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
@@ -512,7 +514,9 @@ function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void 
         </p>
         {texts
           ? <ul class="engine-why-texts">{g.texts.map((x) => <li key={x.text}><span class="engine-why-tn">{t("ov.eng.why_n", { n: x.count })}</span><span class="engine-why-text">{x.text || t("ov.eng.why_none")}</span></li>)}</ul>
-          : <p class="engine-why-text clamp" title={latest}>{latest || t("ov.eng.why_none")}</p>}
+          : <button class={`engine-why-text engine-why-latest${full ? "" : " clamp"}`} aria-expanded={full} onClick={() => setFull((x) => !x)}>
+              {latest || t("ov.eng.why_none")}
+            </button>}
       </div>
     </li>
   );
