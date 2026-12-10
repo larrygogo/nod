@@ -15,6 +15,12 @@ project uses [Semantic Versioning](https://semver.org/).
 - The engine comparison shows each model under its engine when there is more than one, and the stats of one engine
   or one model can be cleared (counted again from now) and restored, apart from the others. No review is deleted.
 
+- A long API review costs far less. Once the conversation filled the model's context, each turn took out one old
+  result near its start, so the endpoint's prompt cache never matched and every turn was paid in full; it now makes
+  room for many turns at once, and the turns in between only add to the end. Requests over the OpenAI protocols carry
+  a `prompt_cache_key` that stays the same through a review (left out when the endpoint refuses it), and requests over
+  the Anthropic protocol mark the system and the end of the conversation for the cache.
+
 ### Storage
 
 - Settings and review records now live in a local database (`nod.db` in the data folder) instead of `config.toml`,

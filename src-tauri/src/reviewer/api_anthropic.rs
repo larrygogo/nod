@@ -62,9 +62,22 @@ pub fn request(body: &Value) -> Value {
             json!({"role": "user", "content": [{"type": "text", "text": "."}]}),
         );
     }
+    // Messages caches only up to the blocks marked for it: the system (with the tools before it) stays the same
+    // through a review, and marking the last block lets the next turn read the conversation so far from the cache
+    let cache = json!({"type": "ephemeral"});
+    if let Some(b) = msgs
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|c| c.last_mut())
+    {
+        b["cache_control"] = cache.clone();
+    }
     out.insert("model".into(), body["model"].clone());
     if !system.is_empty() {
-        out.insert("system".into(), json!(system.join("\n\n")));
+        out.insert(
+            "system".into(),
+            json!([{"type": "text", "text": system.join("\n\n"), "cache_control": cache}]),
+        );
     }
     out.insert("messages".into(), json!(msgs));
     let max = body["max_tokens"]
@@ -188,7 +201,12 @@ mod tests {
             "tool_choice": "none",
         });
         let r = request(&body);
-        assert_eq!(r["system"], "review");
+        // the system and the end of the conversation are marked for the prompt cache
+        let cache = json!({"type": "ephemeral"});
+        assert_eq!(
+            r["system"],
+            json!([{"type": "text", "text": "review", "cache_control": cache}])
+        );
         assert_eq!(r["max_tokens"], DEFAULT_MAX_TOKENS);
         assert_eq!(r["temperature"], 0);
         assert!(r.get("response_format").is_none());
@@ -203,6 +221,8 @@ mod tests {
         assert_eq!(m[1]["content"][1]["input"], json!({"path": "b.rs"}));
         assert_eq!(m[2]["content"][0]["tool_use_id"], "c1");
         assert_eq!(m[2]["content"][2]["text"], "time is up");
+        assert_eq!(m[2]["content"][2]["cache_control"], cache);
+        assert!(m[1]["content"][1].get("cache_control").is_none());
 
         let back = response(&json!({
             "model": "claude-opus-5-5", "stop_reason": "tool_use",

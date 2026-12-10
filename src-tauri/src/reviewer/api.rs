@@ -53,6 +53,10 @@ const SHORT_ANSWER: usize = 320;
 const ROOM_SLACK: usize = 1024;
 /// The model's names for the files left out of the message are listed up to this many.
 const LIST_MAX: usize = 200;
+/// When the conversation has to make room, it is brought down to this share (of 4) of the room at once. Taking out one
+/// old result per turn changes the start of every request, so the endpoint's prompt cache never hits and each turn is
+/// paid in full; one larger cut leaves the following turns adding at the end only, read from the cache.
+const LOW_WATER: usize = 3;
 const SYSTEM: &str = "You are a meticulous code reviewer. Your final reply is a single JSON object and nothing else.";
 
 #[cfg(test)]
@@ -650,12 +654,7 @@ impl Talk<'_> {
                 return Ok(());
             }
             // results the model has not got yet go last: taking them out unread makes it ask again and again
-            let round = self.last_answer();
-            if self.remove_one(round, false)
-                || self.drop_stub_round()
-                || self.remove_one(round, true)
-                || self.drop_stub_round()
-            {
+            if self.cut_to(target * LOW_WATER / 4, true) {
                 continue;
             }
             if self.shrink_first(total - target) || self.remove_one(usize::MAX, true) {
@@ -667,6 +666,25 @@ impl Talk<'_> {
                 (total + reserve(self.window)).div_ceil(1024)
             );
         }
+    }
+
+    /// Take out old results the model already got (no diff first; diffs only when `diffs`) until the conversation is
+    /// at most `goal` bytes. Returns whether anything was taken out.
+    fn cut_to(&mut self, goal: usize, diffs: bool) -> bool {
+        let mut any = false;
+        while self.total() > goal {
+            // dropping a round moves the messages after it: find the latest round again each time
+            let round = self.last_answer();
+            if !(self.remove_one(round, false)
+                || self.drop_stub_round()
+                || diffs && self.remove_one(round, true)
+                || self.drop_stub_round())
+            {
+                break;
+            }
+            any = true;
+        }
+        any
     }
 
     /// Make the first message about `by` bytes shorter by leaving out diffs it holds (listed for get_diff instead).
@@ -740,20 +758,20 @@ impl Talk<'_> {
             result_max(self.window)
         };
         loop {
-            // dropping a round moves the messages after it: find the latest round again each time
-            let round = self.last_answer();
             let fits = self.total() + rmax + ROOM_SLACK + after * SHORT_ANSWER <= target;
             // a get_diff page is never shortened: page numbers must keep their meaning
             let need =
                 (self.total() + rmax + ROOM_SLACK + after * SHORT_ANSWER).saturating_sub(target);
             // diffs of the first message the model already got can go (they stay seen)
             let got_first = self.inline.iter().all(|f| self.seen_inline.contains(f));
-            if fits
-                || !(self.remove_one(round, false)
-                    || self.drop_stub_round()
-                    || diff && self.remove_one(round, true)
-                    || got_first && self.shrink_first(need))
-            {
+            if fits {
+                break;
+            }
+            // room has to be made: make it for many turns at once (see LOW_WATER)
+            let goal =
+                (target * LOW_WATER / 4).saturating_sub(rmax + ROOM_SLACK + after * SHORT_ANSWER);
+            // a diff makes way for another diff; other results only for each other
+            if !(self.cut_to(goal, diff) || got_first && self.shrink_first(need)) {
                 break;
             }
         }
@@ -938,6 +956,13 @@ fn converse(
     let extra = cfg.review.api.extra()?;
     // temperature 0 unless review.api.params says otherwise
     let mut temperature = !extra.contains_key("temperature");
+    // OpenAI routes requests with the same key to the same cache, and relays keep them on the same upstream account:
+    // without it the requests of one review can land where the conversation so far was never cached
+    let mut cache_key = matches!(
+        cfg.review.api.protocol.as_str(),
+        "" | "openai" | "openai-responses"
+    )
+    .then(|| cache_key(pr));
     loop {
         if crate::util::stop_requested(&key) {
             bail!("the review was stopped");
@@ -964,6 +989,9 @@ fn converse(
         });
         if temperature {
             body["temperature"] = json!(0);
+        }
+        if let Some(k) = &cache_key {
+            body["prompt_cache_key"] = json!(k);
         }
         if with_tools && ignored == 0 {
             body["tools"] = Tools::defs();
@@ -1006,6 +1034,13 @@ fn converse(
                             "{key}: the model does not take a temperature; asking again without it"
                         );
                         temperature = false;
+                        late_sent = false;
+                        continue;
+                    }
+                    // a server that does not know the cache key: without it, once
+                    400 | 422 if cache_key.is_some() && text.contains("prompt_cache_key") => {
+                        crate::info!("{key}: the API does not take prompt_cache_key; asking again without it");
+                        cache_key = None;
                         late_sent = false;
                         continue;
                     }
@@ -1193,6 +1228,15 @@ fn converse(
             }
         }
     }
+}
+
+/// The prompt cache key of a review: the same for every request about one commit of one PR, and saying nothing about
+/// the repository to the endpoint.
+fn cache_key(pr: &Pr) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (pr.key(), &pr.head).hash(&mut h);
+    format!("nod-{:016x}", h.finish())
 }
 
 /// One of the extra endpoints (`api:<id>` from `review.apis`): the same engine, on that endpoint's settings.
@@ -1779,6 +1823,63 @@ mod tests {
 
     /// A small window holds one diff at a time: each fetch takes the one before out of the conversation. A diff the
     /// model got still counts as seen; one taken out before any answer came does not (see the cut-prompt test).
+    /// Once the conversation fills the window, room is made for many turns at once: most requests only add to the end
+    /// of the one before, so the endpoint can read them from its prompt cache, and all carry the same cache key.
+    #[test]
+    fn a_full_conversation_keeps_its_start_for_the_cache() {
+        let lines: String = (0..3000).map(|i| format!("let v{i} = {i};\n")).collect();
+        let mut seq = vec![];
+        for i in 0..60 {
+            let args = json!({"path": "src/long.rs", "start_line": (i % 7) * 400 + 1, "max_lines": 120 - i});
+            seq.push((ROUTE, 200, call(&format!("c{i}"), "read_file", args)));
+        }
+        seq.push((ROUTE, 200, reply(&verdict(true))));
+        let f = fake::serve(seq);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        fs::write(wt.join("src/long.rs"), lines).unwrap();
+        let v = Api
+            .ask(&config(&f.url, 48), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        let b = bodies(&f);
+        assert_eq!(b.len(), 61);
+        let msgs = |x: &Value| x["messages"].as_array().unwrap().clone();
+        let mut cut = 0;
+        for w in b.windows(2) {
+            let (before, now) = (msgs(&w[0]), msgs(&w[1]));
+            if now.len() < before.len() || now[..before.len()] != before[..] {
+                cut += 1;
+            }
+        }
+        // the window fills several times over; taking out one read per turn would change nearly every request
+        assert!(cut >= 1, "the window never filled");
+        assert!(cut <= 12, "{cut} of 60 requests changed what came before");
+        let key = &b[0]["prompt_cache_key"];
+        assert!(key.as_str().is_some_and(|k| k.starts_with("nod-")));
+        assert!(b.iter().all(|x| &x["prompt_cache_key"] == key));
+    }
+
+    #[test]
+    fn an_endpoint_without_prompt_cache_key_is_asked_again_without_it() {
+        let f = fake::serve(vec![
+            (
+                ROUTE,
+                400,
+                r#"{"error":{"message":"Unrecognized request argument supplied: prompt_cache_key"}}"#.into(),
+            ),
+            (ROUTE, 200, reply(&verdict(true))),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        let b = bodies(&f);
+        assert_eq!(b.len(), 2);
+        assert!(b[0]["prompt_cache_key"].is_string());
+        assert!(b[1].get("prompt_cache_key").is_none() && b[1]["tools"].is_array());
+    }
+
     #[test]
     fn diffs_taken_out_after_the_model_got_them_still_count_as_seen() {
         let diff = diff_of("src/main.rs", 3)
