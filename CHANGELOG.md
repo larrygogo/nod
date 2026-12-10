@@ -20,6 +20,11 @@ project uses [Semantic Versioning](https://semver.org/).
   room for many turns at once, and the turns in between only add to the end. Requests over the OpenAI protocols carry
   a `prompt_cache_key` that stays the same through a review (left out when the endpoint refuses it), and requests over
   the Anthropic protocol mark the system and the end of the conversation for the cache.
+- A newer commit of a PR reviewed before is reviewed for what changed since that review, not read whole again: the
+  engine gets the change since (in the PR's own files) and the earlier findings, checks each of them against the code
+  now and keeps the ones that still hold. The review says which commit it built on. A change since that is large next
+  to the whole PR (a rebase, a rewrite), an earlier review that could not conclude, or *Review again* on the same
+  commit reviews the whole PR as before. With the API engine, files the newer commits leave alone are not sent again.
 
 ### Storage
 

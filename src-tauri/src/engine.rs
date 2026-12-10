@@ -438,9 +438,30 @@ impl Engine {
         let mut wt = None;
         // Engine runs that gave no verdict (the first engine, when the fallback took over): each leaves a round.
         let mut failed: Vec<crate::reviewer::Failed> = Vec::new();
+        // the commit this review built on, when it looked only at what changed since
+        let mut since: Option<String> = None;
         let result: Result<Verdict> = (|| {
-            let (w, ctx) = self.reviewer.checkout(pr)?;
+            // a newer commit of a PR reviewed before: when the change since then is small, the engine looks at that
+            // and checks the earlier findings, instead of reading the whole PR again
+            let before = self
+                .store
+                .get(&key)
+                .and_then(|e| e.reviewed_before(&pr.head).cloned());
+            let (w, ctx) = self
+                .reviewer
+                .checkout(pr, before.as_ref().map(|r| r.sha.as_str()))?;
             wt = Some(w.clone());
+            since = before
+                .filter(|r| {
+                    review::Previous {
+                        sha: r.sha.clone(),
+                        summary: r.summary.clone(),
+                        findings: r.findings.clone(),
+                        unseen: r.unseen.clone(),
+                    }
+                    .write(&ctx)
+                })
+                .map(|r| r.sha);
             if aborted() {
                 anyhow::bail!("aborted");
             }
@@ -470,6 +491,7 @@ impl Engine {
                 .ask(&cfg, pr, &w, &ctx, &disc, &mut failed, &started);
             self.store.with(&key, |e| e.running = None);
             let mut v = asked?;
+            v.meta.since = since.clone().unwrap_or_default();
             // What the engine called this PR's own but sits outside the diff is pre-existing: corrected before it is
             // stored, so the approval rules, the review, the app and the notifications all see the same thing.
             if let Ok(d) = self.forge.diff_lines(pr) {
@@ -505,6 +527,9 @@ impl Engine {
                         model: v.meta.model.clone(),
                         summary: v.summary.clone(),
                         findings: v.findings.clone(),
+                        unseen: v.meta.unseen.clone(),
+                        unable: !v.unable_reason.trim().is_empty(),
+                        since: v.meta.since.clone(),
                         ..Default::default()
                     });
                     e.verdict = Some(v);

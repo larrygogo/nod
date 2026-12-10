@@ -37,6 +37,8 @@ struct World {
     post_delay_ms: u64,
     post_fail: bool,
     checkout_delay_ms: u64,
+    /// What each checkout was asked to build on (the commit the last review looked at).
+    since: Vec<Option<String>>,
     claude_proc: bool,
     verdict: Option<Verdict>,
     pr_head: String,
@@ -148,7 +150,8 @@ impl Forge for Fake {
 }
 
 impl Reviewer for Fake {
-    fn checkout(&self, _: &Pr) -> Result<(PathBuf, PathBuf)> {
+    fn checkout(&self, _: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+        self.w().since.push(since.map(String::from));
         let d = self.w().checkout_delay_ms;
         thread::sleep(Duration::from_millis(d));
         Ok(("wt".into(), "ctx".into()))
@@ -473,6 +476,8 @@ fn every_review_is_a_round_of_its_own() {
         ("bbbbbbb2", Some("COMMENT"))
     );
     assert!(!r[1].findings.is_empty());
+    // the newer commit was checked out to build on the first review
+    assert_eq!(f.w().since, vec![None, Some(HEAD.to_string())]);
 }
 
 #[test]

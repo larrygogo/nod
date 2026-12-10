@@ -127,7 +127,9 @@ impl Workspace {
         self.root.join("repos").join(self.prefix(pr))
     }
 
-    pub fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)> {
+    /// `since`: the commit the last review looked at; when the change since then is small next to the whole PR, its
+    /// diff goes beside the others (see [`write_incremental`]).
+    pub fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
         fs::create_dir_all(self.root.join("repos"))?;
         fs::create_dir_all(self.root.join("work"))?;
         let mirror = self.mirror(pr);
@@ -233,6 +235,16 @@ impl Workspace {
                 env.as_ref(),
             )?,
         )?;
+        if let Some(prev) = since.filter(|s| *s != pr.head) {
+            match write_incremental(&wt, &ctx, prev, env.as_ref()) {
+                Ok(true) => {
+                    crate::info!("{}: reviewing the change since {}", pr.key(), short(prev))
+                }
+                Ok(false) => {}
+                // the whole change is reviewed as before
+                Err(e) => crate::warn!("{}: no diff since {}: {e:#}", pr.key(), short(prev)),
+            }
+        }
         Ok((wt, ctx))
     }
 
@@ -269,6 +281,55 @@ impl Workspace {
     }
 }
 
+/// A newer commit is reviewed for what changed since the last review only when that change is at most this share
+/// (of 10) of the whole PR's diff; a bigger one (a rebase, a rewrite) is reviewed whole.
+const INCREMENTAL_MAX: usize = 6;
+use crate::review::{INCREMENTAL_FILES, INCREMENTAL_PATCH};
+
+fn short(sha: &str) -> &str {
+    &sha[..8.min(sha.len())]
+}
+
+/// Write the change from `prev` to the checkout's HEAD, in the files the PR changes (a merge of the target branch
+/// brings changes to other files that are not the PR's), as `incremental.patch` with its files listed. Returns false
+/// when `prev` is not known here or the change since it is not small next to the whole diff.
+fn write_incremental(
+    wt: &Path,
+    ctx: &Path,
+    prev: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Result<bool> {
+    // gone after a force push, once git cleaned it up
+    if git(
+        &["cat-file", "-e", &format!("{prev}^{{commit}}")],
+        wt,
+        120,
+        env,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    let whole = fs::read_to_string(ctx.join("diff.patch"))?;
+    let mine: std::collections::HashSet<String> = api_tools::split_diff(&whole)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    let since: Vec<api_tools::FileDiff> =
+        api_tools::split_diff(&git(&["diff", "-U8", prev, "HEAD"], wt, 600, env)?)
+            .into_iter()
+            .filter(|f| mine.contains(&f.path))
+            .collect();
+    let patch: String = since.iter().map(|f| f.text.as_str()).collect();
+    if patch.len() * 10 > whole.len() * INCREMENTAL_MAX {
+        return Ok(false);
+    }
+    let files: Vec<&str> = since.iter().map(|f| f.path.as_str()).collect();
+    fs::write(ctx.join(INCREMENTAL_PATCH), &patch)?;
+    fs::write(ctx.join(INCREMENTAL_FILES), files.join("\n"))?;
+    Ok(true)
+}
+
 /// One engine run that gave no verdict, for the PR's history.
 #[derive(Debug, Clone)]
 pub struct Failed {
@@ -279,8 +340,8 @@ pub struct Failed {
 }
 
 pub trait Reviewer: Send + Sync {
-    /// Returns (checkout, context dir with diff/commit files).
-    fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)>;
+    /// Returns (checkout, context dir with diff/commit files). `since` = the commit the last review looked at.
+    fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)>;
     /// `started(engine, model)` is called as each engine begins, so the window can say which one is at it.
     #[allow(clippy::too_many_arguments)]
     fn ask(
@@ -538,8 +599,8 @@ pub trait Engine {
 }
 
 impl Reviewer for Router {
-    fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)> {
-        self.ws.checkout(pr)
+    fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+        self.ws.checkout(pr, since)
     }
 
     fn ask(
@@ -637,6 +698,81 @@ pub fn verdict_from_text(text: &str) -> Result<Verdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The change since the last reviewed commit is written only for the PR's own files, only when it is small next to
+    /// the whole diff, and not when that commit is gone.
+    #[test]
+    fn the_change_since_the_last_review_is_written_when_small() {
+        let d = tempfile::tempdir().unwrap();
+        let (wt, ctx) = (d.path().join("wt"), d.path().join("ctx"));
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&ctx).unwrap();
+        let g = |args: &[&str]| git(args, &wt, 60, None).unwrap().trim().to_string();
+        let commit = |files: &[(&str, String)], msg: &str| {
+            for (f, text) in files {
+                fs::write(wt.join(f), text).unwrap();
+            }
+            g(&["add", "-A"]);
+            g(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                msg,
+            ]);
+            g(&["rev-parse", "HEAD"])
+        };
+        let lines =
+            |tag: &str, n: usize| (0..n).map(|i| format!("{tag} {i}\n")).collect::<String>();
+        g(&["init", "-q"]);
+        let base = commit(
+            &[
+                ("a.rs", lines("a", 50)),
+                ("b.rs", lines("b", 50)),
+                ("c.rs", lines("c", 5)),
+            ],
+            "base",
+        );
+        // the PR: a.rs and b.rs rewritten
+        let reviewed = commit(&[("a.rs", lines("A", 50)), ("b.rs", lines("B", 50))], "pr");
+        // the newer commit: one line of a.rs
+        let head = commit(
+            &[("a.rs", lines("A", 50).replace("A 7\n", "fixed\n"))],
+            "fix",
+        );
+        let whole = |ctx: &Path| {
+            fs::write(
+                ctx.join("diff.patch"),
+                g(&["diff", "-U8", &base, "HEAD"]) + "\n",
+            )
+            .unwrap()
+        };
+        whole(&ctx);
+        assert!(write_incremental(&wt, &ctx, &reviewed, None).unwrap());
+        assert_eq!(
+            fs::read_to_string(ctx.join(INCREMENTAL_FILES)).unwrap(),
+            "a.rs"
+        );
+        let patch = fs::read_to_string(ctx.join(INCREMENTAL_PATCH)).unwrap();
+        assert!(
+            patch.contains("+fixed") && !patch.contains("b.rs"),
+            "{patch}"
+        );
+        // a commit that is not here: the whole PR
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        assert!(!write_incremental(&wt, &ctx, gone, None).unwrap());
+        // most of the PR rewritten since: the whole PR
+        commit(
+            &[("a.rs", lines("x", 50)), ("b.rs", lines("y", 50))],
+            "rewrite",
+        );
+        whole(&ctx);
+        assert!(!write_incremental(&wt, &ctx, &head, None).unwrap());
+    }
 
     /// Regression (code review): a dry run from the window used the worker's directories, and checking out deleted
     /// the worktree the worker was reviewing in.

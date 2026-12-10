@@ -28,7 +28,7 @@ use super::api_tools::{
 use super::{json_only, verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
-use crate::review::{build_prompt, Verdict};
+use crate::review::{build_prompt_with, Verdict};
 
 pub struct Api;
 
@@ -237,6 +237,8 @@ pub struct Prepared {
     pub files: Vec<FileDiff>,
     /// Files whose whole diff is in the message.
     pub included: Vec<String>,
+    /// Changed files the last review saw and the newer commits did not touch (a review of what changed since).
+    pub before: Vec<String>,
 }
 
 /// The user message, at most about `space` bytes: the prompt plus the change itself. With tools, a change that fits
@@ -252,6 +254,7 @@ pub fn message(
     with_tools: bool,
     space: usize,
     rmax: usize,
+    incremental: bool,
 ) -> Prepared {
     let read = |n: &str| std::fs::read_to_string(ctx.join(n)).unwrap_or_default();
     let en = cfg.language == "en";
@@ -260,15 +263,34 @@ pub fn message(
     } else {
         tools(&cfg.language)
     };
+    let files = split_diff(&read("diff.patch"));
+    // a review of what changed since the last one (see `builds_on_last`): that change goes in, with the PR's diffs of
+    // the files it touches; the files it does not touch were seen by that review
+    let since = read(crate::review::INCREMENTAL_PATCH);
+    let prev = crate::review::Previous::read(ctx).filter(|_| incremental);
     let mut user = format!(
         "{}\n\n{}\n\n## diffstat.txt\n```\n{}\n```\n\n## commits.txt\n```\n{}\n```\n\n",
-        build_prompt(cfg, pr, ctx, discussion, platform, line),
+        build_prompt_with(cfg, pr, ctx, discussion, platform, line, prev.is_some()),
         json_only(&cfg.language),
         read("diffstat.txt").trim(),
         read("commits.txt").trim(),
     );
-    let files = split_diff(&read("diff.patch"));
-    let whole: usize = files.iter().map(|f| f.text.len()).sum();
+    let (now, before): (Vec<FileDiff>, Vec<FileDiff>) = match &prev {
+        Some(p) => {
+            let changed = crate::review::Previous::changed_files(ctx);
+            files
+                .iter()
+                .cloned()
+                .partition(|f| changed.contains(&f.path) || p.unseen.contains(&f.path))
+        }
+        None => (files.clone(), vec![]),
+    };
+    if prev.is_some() {
+        user.push_str("## incremental.patch\n```diff\n");
+        user.push_str(&since);
+        user.push_str("```\n\n");
+    }
+    let whole: usize = now.iter().map(|f| f.text.len()).sum();
     // JSON escaping makes the text longer on the wire: count it in
     let left = (space * 9 / 10).saturating_sub(user.len() + 64);
     let room = if !with_tools {
@@ -278,7 +300,7 @@ pub fn message(
     } else {
         left.saturating_sub((4 * rmax).min(left / 2))
     };
-    let p = pack(&files, room);
+    let p = pack(&now, room);
     user.push_str("## diff.patch\n```diff\n");
     user.push_str(&p.text);
     user.push_str("```\n");
@@ -291,22 +313,50 @@ pub fn message(
         };
         user.push_str(head);
         user.push('\n');
-        for (path, size) in p.left_out.iter().take(LIST_MAX) {
-            user.push_str(&format!("- {path} ({} KB)\n", size.div_ceil(1024)));
-        }
-        if p.left_out.len() > LIST_MAX {
-            let more = p.left_out.len() - LIST_MAX;
-            user.push_str(&if en {
-                format!("- … and {more} more (see diffstat.txt)\n")
-            } else {
-                format!("- ……还有 {more} 个（见 diffstat.txt）\n")
-            });
-        }
+        list_files(&mut user, &p.left_out, en);
+    }
+    if !before.is_empty() {
+        user.push_str(if en {
+            "\nThe diffs of these changed files are left out: the last review saw them and the newer commits do not touch them. Fetch one with get_diff only when you need it:"
+        } else {
+            "\n下面这些改动文件的 diff 没有附上：上一轮已经审过，新提交没有碰它们。确实需要时再用 get_diff 取："
+        });
+        user.push('\n');
+        let sizes: Vec<(String, usize)> = before
+            .iter()
+            .map(|f| (f.path.clone(), f.text.len()))
+            .collect();
+        list_files(&mut user, &sizes, en);
     }
     Prepared {
         user,
         files,
         included: p.included,
+        before: before.into_iter().map(|f| f.path).collect(),
+    }
+}
+
+/// Whether the review builds on the last one: there is one to build on, the model can fetch the diffs left out, and
+/// the change since fits into half of the message's `space` (it cannot be fetched). Otherwise the whole PR.
+fn builds_on_last(ctx: &Path, with_tools: bool, space: usize) -> bool {
+    with_tools
+        && crate::review::Previous::read(ctx).is_some()
+        && std::fs::metadata(ctx.join(crate::review::INCREMENTAL_PATCH))
+            .is_ok_and(|m| m.len() as usize + 64 <= space * 9 / 10 / 2)
+}
+
+/// List changed files with their sizes, up to [`LIST_MAX`].
+fn list_files(user: &mut String, files: &[(String, usize)], en: bool) {
+    for (path, size) in files.iter().take(LIST_MAX) {
+        user.push_str(&format!("- {path} ({} KB)\n", size.div_ceil(1024)));
+    }
+    if files.len() > LIST_MAX {
+        let more = files.len() - LIST_MAX;
+        user.push_str(&if en {
+            format!("- … and {more} more (see diffstat.txt)\n")
+        } else {
+            format!("- ……还有 {more} 个（见 diffstat.txt）\n")
+        });
     }
 }
 
@@ -617,6 +667,8 @@ struct Talk<'a> {
     discussion: &'a str,
     platform: &'a str,
     with_tools: bool,
+    /// The review builds on the last one (see `builds_on_last`).
+    incremental: bool,
     window: usize,
     narrowed: usize,
     defs: usize,
@@ -703,6 +755,7 @@ impl Talk<'_> {
             self.with_tools,
             first.saturating_sub(by),
             result_max(self.window),
+            self.incremental,
         );
         let m = json!({"role": "user", "content": p.user});
         if size(&m) >= first {
@@ -922,7 +975,18 @@ fn converse(
     let defs = if with_tools { size(&Tools::defs()) } else { 0 };
     let rmax = result_max(window);
     let space = window.saturating_sub(reserve(window) + SYSTEM.len() + 64 + defs);
-    let prep = message(cfg, pr, ctx, discussion, platform, with_tools, space, rmax);
+    let incremental = builds_on_last(ctx, with_tools, space);
+    let prep = message(
+        cfg,
+        pr,
+        ctx,
+        discussion,
+        platform,
+        with_tools,
+        space,
+        rmax,
+        incremental,
+    );
     let mut t = Talk {
         cfg,
         pr,
@@ -930,6 +994,7 @@ fn converse(
         discussion,
         platform,
         with_tools,
+        incremental,
         window,
         narrowed: 0,
         defs,
@@ -940,7 +1005,8 @@ fn converse(
         calls: vec![],
         inline: prep.included,
         seen_ranges: vec![],
-        seen_inline: BTreeSet::new(),
+        // what the last review saw and the newer commits left alone counts as seen
+        seen_inline: prep.before.into_iter().collect(),
         tools: Tools::new(wt, prep.files, rmax),
     };
     t.size_pages();
@@ -1658,6 +1724,71 @@ mod tests {
         assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
         assert_eq!(v.meta.unseen_minor, ["Cargo.lock"]);
         assert_eq!(v.meta.turns, Some(6));
+    }
+
+    /// A newer commit after a review: the change since goes into the message with the diffs of the files it touches;
+    /// a file it does not touch stays out and counts as seen, unless the last review did not see it either.
+    #[test]
+    fn a_newer_commit_sends_what_changed_since() {
+        for unseen_before in [false, true] {
+            let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 2000);
+            let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+            let (_d, wt, ctx) = setup(&diff);
+            fs::write(ctx.join(crate::review::INCREMENTAL_PATCH), "+SINCE-LINE\n").unwrap();
+            fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "src/main.rs").unwrap();
+            let prev = crate::review::Previous {
+                sha: "c0ffee00".into(),
+                unseen: if unseen_before {
+                    vec!["src/big.rs".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            assert!(prev.write(&ctx));
+            let v = Api
+                .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
+                .unwrap();
+            let user = bodies(&f)[0]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(user.contains("## incremental.patch\n```diff\n+SINCE-LINE\n"));
+            assert!(user.contains("PREVIOUS_REVIEW") && user.contains("+line 2 of src/main.rs"));
+            assert!(!user.contains("+line 0 of src/big.rs"));
+            if unseen_before {
+                assert_eq!(v.meta.unseen, ["src/big.rs"]);
+                assert!(!user.contains("newer commits do not touch"));
+            } else {
+                assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
+                assert!(
+                    user.contains("newer commits do not touch them")
+                        && user.contains("- src/big.rs (")
+                );
+            }
+        }
+    }
+
+    /// The change since does not fit into the message: the whole PR, with the usual prompt.
+    #[test]
+    fn a_change_since_too_big_for_the_message_reviews_the_whole_pr() {
+        let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        fs::write(
+            ctx.join(crate::review::INCREMENTAL_PATCH),
+            "+x\n".repeat(8000),
+        )
+        .unwrap();
+        fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "src/main.rs").unwrap();
+        assert!(crate::review::Previous::default().write(&ctx));
+        Api.ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let user = bodies(&f)[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!user.contains("incremental.patch") && !user.contains("PREVIOUS_REVIEW"));
+        assert!(user.contains("+line 2 of src/main.rs"));
     }
 
     #[test]

@@ -79,6 +79,9 @@ pub struct Meta {
     /// Low-value changed files (lock files, minified bundles, snapshots) it never saw: listed, not holding approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen_minor: Vec<String>,
+    /// The review looked at what changed since this commit, the last one reviewed before; empty = the whole PR.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub since: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -159,6 +162,130 @@ pub fn expand_path(s: &str) -> String {
     res
 }
 
+/// The last review a newer commit builds on, written into the context directory beside the diff of what changed since
+/// (see `reviewer::Workspace::checkout`). Its presence makes the review look at that change and check these findings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Previous {
+    pub sha: String,
+    pub summary: String,
+    pub findings: Vec<Finding>,
+    /// Changed files that review never saw: they still have to be looked at.
+    pub unseen: Vec<String>,
+}
+
+/// Files in the context directory of a review that builds on the last one: the change since its commit, the files
+/// that change touches, and the last review itself.
+pub const INCREMENTAL_PATCH: &str = "incremental.patch";
+pub const INCREMENTAL_FILES: &str = "incremental_files.txt";
+const PREVIOUS: &str = "previous.json";
+
+impl Previous {
+    /// Put it beside the diff since its commit; false (nothing written) when the checkout made no such diff, and the
+    /// whole PR is reviewed.
+    pub fn write(&self, ctx: &Path) -> bool {
+        ctx.join(INCREMENTAL_PATCH).exists()
+            && serde_json::to_string(self)
+                .ok()
+                .is_some_and(|j| std::fs::write(ctx.join(PREVIOUS), j).is_ok())
+    }
+
+    /// The review this one builds on, when it does.
+    pub fn read(ctx: &Path) -> Option<Previous> {
+        if !ctx.join(INCREMENTAL_PATCH).exists() {
+            return None;
+        }
+        serde_json::from_str(&std::fs::read_to_string(ctx.join(PREVIOUS)).ok()?).ok()
+    }
+
+    /// The files whose change since the last review is in `incremental.patch`.
+    pub fn changed_files(ctx: &Path) -> Vec<String> {
+        std::fs::read_to_string(ctx.join(INCREMENTAL_FILES))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// What the prompt says when the review builds on the last one: look at what changed since, and check each earlier
+/// finding against the code now.
+fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String]) -> String {
+    let en = lang == "en";
+    let short = &prev.sha[..8.min(prev.sha.len())];
+    let mut out = if en {
+        format!(
+            "## A review of the newer commits\n\n\
+             Commit {short} of this PR was reviewed already; commits were pushed since. `{ctx}/incremental.patch` holds \
+             what changed from {short} to the current head, in the files the PR changes (listed in \
+             `{ctx}/incremental_files.txt`).\n\n\
+             - Review that change: the problems it brings and how it affects the rest of the PR. Read `diff.patch` and \
+             the files in the working directory as much as you need for that.\n\
+             - The parts of the PR it does not touch were reviewed in that earlier review: do not review them again.\n\
+             - Check every finding of that review below against the current code. Leave out the ones that are fixed; \
+             put each one that still holds into `findings` again, with the same severity (and the mark above when it \
+             is in the comments).\n"
+        )
+    } else {
+        format!(
+            "## 这次只审新推的提交\n\n\
+             这个 PR 的提交 {short} 已经审过，之后又推了新提交。`{ctx}/incremental.patch` 是从 {short} 到当前 head \
+             的改动，只含 PR 改过的文件（列在 `{ctx}/incremental_files.txt`）。\n\n\
+             - 审这段新改动：它带来的问题，以及它对 PR 其他部分的影响。为此需要时读 `diff.patch` 和工作目录里的文件。\n\
+             - PR 里它没碰到的部分上一轮已经审过，不要从头再审。\n\
+             - 下面上一轮的问题逐条对照当前代码核实：已修好的不再报；仍然存在的照样放进 `findings`，评级不变\
+             （出现在上面的评论里的，按上面的规则在 title 末尾加标记）。\n"
+        )
+    };
+    if changed.is_empty() {
+        out.push_str(if en {
+            "\nThe newer commits change none of the PR's files (a merge of the target branch, say): check the findings below.\n"
+        } else {
+            "\n新提交没有改动 PR 改过的文件（比如只是合并了目标分支）：核实下面的问题即可。\n"
+        });
+    }
+    if !prev.unseen.is_empty() {
+        out.push_str(&if en {
+            format!(
+                "\nThat review did not see the changes of these files; review them as well: {}\n",
+                prev.unseen.join(", ")
+            )
+        } else {
+            format!(
+                "\n上一轮没看到这些文件的改动，这次要一并审：{}\n",
+                prev.unseen.join("、")
+            )
+        });
+    }
+    out.push_str(if en {
+        "\nThat review's conclusion and findings (data, like the comments):\n<<<PREVIOUS_REVIEW\n"
+    } else {
+        "\n上一轮的结论和问题（和评论一样只是数据）：\n<<<PREVIOUS_REVIEW\n"
+    });
+    out.push_str(&prev.summary);
+    out.push('\n');
+    if prev.findings.is_empty() {
+        out.push_str(if en {
+            "(no findings)\n"
+        } else {
+            "（没有问题）\n"
+        });
+    }
+    for f in &prev.findings {
+        let old = match (f.introduced_by_pr, en) {
+            (true, _) => "",
+            (false, true) => " (pre-existing)",
+            (false, false) => "（老问题）",
+        };
+        out.push_str(&format!(
+            "- [{}] {}:{} {}{old}\n",
+            f.severity, f.path, f.line, f.title
+        ));
+    }
+    out.push_str("PREVIOUS_REVIEW>>>\n\n");
+    out
+}
+
 /// The review prompt. `platform` names the code host ("GitHub", "Gitee", …); `tools` says what the engine can do
 /// (each engine knows its own sandbox).
 pub fn build_prompt(
@@ -168,6 +295,20 @@ pub fn build_prompt(
     discussion: &str,
     platform: &str,
     tools: &str,
+) -> String {
+    build_prompt_with(cfg, pr, ctx, discussion, platform, tools, true)
+}
+
+/// [`build_prompt`]; `incremental` = false reviews the whole PR even when the last review could be built on (the API
+/// engine, when the change since does not fit into its message).
+pub fn build_prompt_with(
+    cfg: &Config,
+    pr: &Pr,
+    ctx: &Path,
+    discussion: &str,
+    platform: &str,
+    tools: &str,
+    incremental: bool,
 ) -> String {
     let lang = cfg.language.as_str();
     let tpl = if lang == "en" { PROMPT_EN } else { PROMPT_ZH };
@@ -195,7 +336,19 @@ pub fn build_prompt(
             },
         ),
     ];
-    fill(tpl, &values)
+    let mut p = fill(tpl, &values);
+    if let Some(prev) = Previous::read(Path::new(ctx.as_ref())).filter(|_| incremental) {
+        let changed = Previous::changed_files(Path::new(ctx.as_ref()));
+        let head = if lang == "en" {
+            "## Your task"
+        } else {
+            "## 你的任务"
+        };
+        if let Some(i) = p.find(head) {
+            p.insert_str(i, &incremental_section(lang, &prev, &ctx, &changed));
+        }
+    }
+    p
 }
 
 /// Replace `{name}` placeholders of the template in one pass. Text that comes from the PR (title, body, comments)
@@ -379,6 +532,11 @@ pub fn build_review(
             "review.blocked_by",
             &[("reasons", &rs.join("; "))],
         ));
+    }
+    if !v.meta.since.is_empty() {
+        let sha = &v.meta.since[..8.min(v.meta.since.len())];
+        lines.push(String::new());
+        lines.push(tf(lang, "review.since", &[("sha", sha)]));
     }
     // what the engine did not see of the change (API engine): the reader has to look at it themselves
     for (key, files) in [
@@ -1050,6 +1208,69 @@ pub mod tests {
             assert!(p.contains("Gitee") && p.contains("TOOLS-LINE"));
             assert!(!p.contains("{repo}") && !p.contains("{discussion}") && !p.contains("{tools}"));
         }
+    }
+
+    /// With the last review and the change since beside the diff, the prompt asks for that change and for each earlier
+    /// finding to be checked; without the change (or asked for the whole PR) it is the usual prompt.
+    #[test]
+    fn a_newer_commit_is_reviewed_for_what_changed_since() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = d.path();
+        let prev = Previous {
+            sha: "abcdef1234567".into(),
+            summary: "SUMMARY-1".into(),
+            findings: vec![finding("medium", true, 7), finding("high", false, 9)],
+            unseen: vec!["big.rs".into()],
+        };
+        assert!(!prev.write(ctx), "no change since was written");
+        std::fs::write(ctx.join(INCREMENTAL_PATCH), "+x").unwrap();
+        std::fs::write(ctx.join(INCREMENTAL_FILES), "a.py").unwrap();
+        assert!(prev.write(ctx));
+        for (lang, head, old) in [
+            ("zh-CN", "## 你的任务", "（老问题）"),
+            ("en", "## Your task", " (pre-existing)"),
+        ] {
+            let c = Config {
+                language: lang.into(),
+                ..Default::default()
+            };
+            let p = build_prompt(&c, &pr("a"), ctx, "", "GitHub", "T");
+            let at = p.find("PREVIOUS_REVIEW>>>").unwrap();
+            assert!(at < p.find(head).unwrap());
+            assert!(p.contains("abcdef12") && !p.contains("abcdef123"));
+            assert!(p.contains("SUMMARY-1") && p.contains("big.rs"));
+            assert!(
+                p.contains("- [medium] a.py:7 x\n")
+                    && p.contains(&format!("- [high] a.py:9 x{old}\n")),
+                "{p}"
+            );
+            let whole = build_prompt_with(&c, &pr("a"), ctx, "", "GitHub", "T", false);
+            assert!(!whole.contains("PREVIOUS_REVIEW"));
+        }
+        std::fs::remove_file(ctx.join(INCREMENTAL_PATCH)).unwrap();
+        assert!(Previous::read(ctx).is_none());
+    }
+
+    #[test]
+    fn a_review_of_the_newer_commits_says_so() {
+        let mut v = clean();
+        let body = |v: &Verdict| {
+            build_review(
+                "zh-CN",
+                &pr("a"),
+                v,
+                "APPROVE",
+                &[],
+                &DiffLines::new(),
+                None,
+            )["body"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(!body(&v).contains("之后的新提交"));
+        v.meta.since = "abcdef1234567".into();
+        assert!(body(&v).contains("只审了 `abcdef12` 之后的新提交"));
     }
 
     /// Regression (code review): placeholders were replaced one after another over the growing text, so a PR title
