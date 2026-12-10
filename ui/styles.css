@@ -303,7 +303,7 @@ details code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; m
 .btn.icon-only { width: 28px; padding: 0; }
 
 .icon-btn {
-  display: inline-grid; place-items: center; width: 28px; height: 28px;
+  display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0;
   border: none; border-radius: var(--r-sm); background: transparent; color: var(--text-2); cursor: pointer;
 }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
