@@ -20,12 +20,14 @@ import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, err
 function FieldInput({ f, value, onChange, secretName }: {
   f: Field; value: unknown; onChange: (v: unknown) => void; secretName?: string;
 }) {
-  const { loaded, cleared, setCleared } = useStore();
+  const { loaded, draft, cleared, setCleared } = useStore();
   if (f.kind === "bool") return <Switch on={!!value} onChange={onChange} label={f.label} />;
   if (f.kind === "select") return <Select value={String(value ?? "")} options={f.options} onChange={onChange} />;
-  const saved = !!(f.secret && secretName && loaded.secrets[secretName]);
-  const clearing = !!secretName && cleared.includes(secretName);
-  const placeholder = clearing ? t("pl.will_clear") : saved ? t("pl.saved_secret") : f.placeholder;
+  const state = f.secret && secretName ? secretState(loaded, draft, cleared, secretName) : "none";
+  // a key whose address changed is dropped on save (see `secretTarget`): show it as gone, not as saved
+  const saved = state === "saved" || state === "clearing";
+  const clearing = state === "clearing";
+  const placeholder = clearing ? t("pl.will_clear") : saved ? t("pl.saved_secret") : state === "moved" ? t("pl.secret_moved") : f.placeholder;
   const typed = (v: string) => { if (clearing) setCleared(secretName!, false); onChange(f.kind === "number" ? Number(v) : v); };
   const input = f.kind === "password"
     ? <SecretInput value={String(value ?? "")} placeholder={placeholder} onInput={typed} address={isAddress(f)} />
@@ -183,13 +185,13 @@ function Item({ icon, name, sub, state, selected, onClick }: {
 const On = ({ on }: { on: boolean }) => <span class={`onoff${on ? " on" : ""}`} role="img" aria-label={on ? t("pl.enabled") : t("pl.disabled")} title={on ? t("pl.enabled") : t("pl.disabled")} />;
 
 /** The fields a plugin needs filled in that are still empty (a secret kept in the keychain counts as filled). */
-function missingFields(p: Plugin, get: (k: string) => unknown, secretName: (k: string) => string, secrets: Record<string, boolean>, cleared: string[]): Field[] {
+function missingFields(p: Plugin, get: (k: string) => unknown, secretName: (k: string) => string, kept: (name: string) => boolean): Field[] {
   return p.fields.filter((f) => {
     if (f.optional || f.kind === "bool" || f.kind === "select") return false;
     const v = get(f.key);
     if (v != null && String(v).trim() !== "") return false;
     const sn = secretName(f.key);
-    return !(f.secret && sn && secrets[sn] && !cleared.includes(sn));
+    return !(f.secret && sn && kept(sn));
   });
 }
 
@@ -225,6 +227,32 @@ function Group({ title, help, action, children }: {
  *  (`plugins.<name>.<key>`) are stored as `plugin.<name>.<key>`. */
 const pluginSecretName = (k: string) => (k.startsWith("plugins.") ? "plugin." + k.slice("plugins.".length) : k);
 
+/** What a stored secret belongs to, as the backend decides it (vault.rs `binding`): when this differs between the
+ *  draft and the saved settings, saving does not carry the secret over and deletes it from the keychain. */
+function secretTarget(c: Config, name: string): string {
+  const trim = (u?: string) => (u ?? "").replace(/\/+$/, "");
+  if (name === "review.api.key") return trim(c.review.api?.base_url);
+  const ep = name.match(/^review\.apis\.(.+)\.key$/);
+  if (ep) return trim(((c.review.apis ?? []) as ApiEndpoint[]).find((a) => a.id === ep[1])?.base_url);
+  if (name === "notify.webhook.secret") return c.notify.webhook?.url ?? "";
+  if (name === "notify.feishu.app_secret") return `${c.notify.feishu?.app_id ?? ""}|${c.notify.feishu?.domain ?? ""}`;
+  if (name === "notify.dingtalk.secret") return c.notify.dingtalk?.url ?? "";
+  const forge = name.match(/^forge\.([^.]+)\./);
+  if (forge) {
+    const a = accounts(c).find((x) => x.id === forge[1]);
+    return a ? `${a.kind}|${trim(a.url)}` : "";
+  }
+  return "";
+}
+
+/** A stored secret as the next save will treat it: none stored, kept, deleted on request, or dropped because what it
+ *  belongs to changed. */
+function secretState(loaded: { config: Config; secrets: Record<string, boolean> }, draft: Config, cleared: string[], name: string) {
+  if (!loaded.secrets[name]) return "none";
+  if (cleared.includes(name)) return "clearing";
+  return secretTarget(draft, name) === secretTarget(loaded.config, name) ? "saved" : "moved";
+}
+
 /** Older configurations have no [[forges]] (one implicit GitHub account): make it explicit before editing. */
 function materialize(c: Config) {
   if (!c.forges || c.forges.length === 0) c.forges = accounts(c).map((a) => ({ ...a }));
@@ -251,7 +279,8 @@ export function PluginsPage() {
     return m ? `review.apis.${apis[Number(m[1])]?.id ?? m[1]}.${m[2]}` : pluginSecretName(k);
   };
   const getDraft = (k: string) => getPath(draft, k);
-  const missingOf = (p: Plugin) => missingFields(p, getDraft, secretName, loaded.secrets, cleared);
+  const kept = (name: string) => secretState(loaded, draft, cleared, name) === "saved";
+  const missingOf = (p: Plugin) => missingFields(p, getDraft, secretName, kept);
   const channels = catalog.filter((p) => p.kind === "notify");
   const third = catalog.filter((p) => !p.builtin);
   const list = accounts(draft);
@@ -291,7 +320,7 @@ export function PluginsPage() {
 
   let pane: preact.ComponentChildren = null;
   // a personal access token is in use: typed in, or kept in the keychain and not being cleared
-  const tokenIn = (a: Account) => !!a.token || (!!loaded.secrets[`forge.${a.id}.token`] && !cleared.includes(`forge.${a.id}.token`));
+  const tokenIn = (a: Account) => !!a.token || kept(`forge.${a.id}.token`);
   if (adding) {
     pane = <AddAccount kinds={forgeKinds} taken={list.map((a) => a.id)} onDone={(id) => { setAdding(false); if (id) setSel(`forge:${id}`); }} />;
   } else if (current.startsWith("forge:")) {
