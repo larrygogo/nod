@@ -73,6 +73,71 @@ export interface EngineMetric {
   overridden: number;
 }
 
+/** From when on the comparison counts: one time for everything, or one per engine and model. */
+export type Since = number | ((engine: string, model: string) => number);
+
+/** The rows with only the rounds the comparison counts (`since`); a row left with none drops out, unless it failed
+ *  before failed rounds were recorded and its failure is recent enough. */
+function countedRows(all: Row[], since: Since): Row[] {
+  const from = typeof since === "number" ? () => since : since;
+  return all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= from(x.engine || r.engine, x.model)) }))
+    .filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= from(r.engine, "")));
+}
+
+/** A row's failures: one per failed round (per engine that ran); a record from before failed rounds were kept has
+ *  only its failed status, counted once for its engine's default model. */
+function failuresOf(r: Row): { engine: string; model: string; error: string; at: number }[] {
+  const rounds = r.rounds.filter((x) => x.error && x.engine);
+  if (rounds.length > 0) return rounds.map((x) => ({ engine: x.engine, model: x.model ?? "", error: x.error ?? "", at: x.at }));
+  return r.status === "failed" && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at }] : [];
+}
+
+/** One reason an engine failed for, and every time it did. */
+export interface FailureGroup {
+  /** The latest message of this kind, as the engine gave it. */
+  text: string;
+  count: number;
+  last: number;
+  /** The PRs it happened on, latest first, each once. */
+  prs: { account: string; key: string; title: string }[];
+}
+
+/** What a failure message says once what changes from one time to the next is taken out: ids, addresses, ports,
+ *  columns, times. A number that names the kind of failure stays: an HTTP status, an exit code, an OS error. */
+export function failureKind(text: string): string {
+  const s = text.trim().replace(/\s+/g, " ").toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>")
+    .replace(/\b[0-9a-f]{7,40}\b/g, (m) => (/\d/.test(m) && /[a-f]/.test(m) ? "<id>" : m));
+  return s.replace(/\d+(?:[.:]\d+)*/g, (m, at: number) =>
+    /(?:http |status |code |exited some\(|os error )$/.test(s.slice(Math.max(0, at - 14), at)) ? m : "<n>");
+}
+
+/** Why one engine — or one of its models (`model`: "" = the default) — failed, the same failures the comparison counts
+ *  (`since`), the most frequent reason first. */
+export function failureReasons(all: Row[], engine: string, model?: string, since: Since = 0): FailureGroup[] {
+  type Pr = FailureGroup["prs"][number] & { at: number };
+  const groups = new Map<string, { text: string; count: number; last: number; prs: Map<string, Pr> }>();
+  for (const r of countedRows(all, since)) {
+    for (const f of failuresOf(r)) {
+      if (f.engine !== engine || (model !== undefined && f.model !== model)) continue;
+      const text = f.error.trim();
+      const k = failureKind(text);
+      let g = groups.get(k);
+      if (!g) groups.set(k, (g = { text, count: 0, last: -Infinity, prs: new Map() }));
+      g.count++;
+      if (f.at >= g.last) { g.last = f.at; g.text = text; }
+      const id = `${r.account}/${r.key}`;
+      const pr = g.prs.get(id);
+      if (!pr) g.prs.set(id, { account: r.account, key: r.key, title: r.title, at: f.at });
+      else pr.at = Math.max(pr.at, f.at);
+    }
+  }
+  return [...groups.values()]
+    .map((g) => ({ text: g.text, count: g.count, last: g.last,
+      prs: [...g.prs.values()].sort((a, b) => b.at - a.at).map(({ account, key, title }) => ({ account, key, title })) }))
+    .sort((a, b) => b.count - a.count || b.last - a.last);
+}
+
 /** Per-engine quality metrics computed from recorded review history:
  *  - approve rate: auto-approved rounds / decided rounds
  *  - fix rate: after this engine flagged high/medium PR issues, how often the next reviewed commit had fewer
@@ -82,10 +147,8 @@ export interface EngineMetric {
  *  `since` (epoch seconds, 0 = everything; or one per engine and model): only rounds from then on count, so a reset
  *  starts the comparison afresh — for everything, one engine or one model — without deleting any review.
  *  `byModel`: one line per engine and model instead of per engine. */
-export function engineMetrics(all: Row[], since: number | ((engine: string, model: string) => number) = 0, byModel = false): EngineMetric[] {
-  const from = typeof since === "number" ? () => since : since;
-  const rows = all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= from(x.engine || r.engine, x.model)) }))
-    .filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= from(r.engine, "")));
+export function engineMetrics(all: Row[], since: Since = 0, byModel = false): EngineMetric[] {
+  const rows = countedRows(all, since);
   const map = new Map<string, EngineMetric & { prSet: Set<string> }>();
   const get = (id: string, model = "") => {
     const k = byModel ? `${id}\u0000${model}` : id;
@@ -104,16 +167,8 @@ export function engineMetrics(all: Row[], since: number | ((engine: string, mode
 
   for (const r of rows) {
     const prKey = `${r.account}/${r.key}`;
-    // Failures: one per failed round (per engine that ran); records from
-    // before failed rounds were kept count the PR's failed status instead.
-    const failedRounds = r.rounds.filter((x) => x.error && x.engine);
-    for (const x of failedRounds) {
-      const m = get(x.engine, x.model);
-      m.failed++;
-      m.prSet.add(prKey);
-    }
-    if (failedRounds.length === 0 && r.status === "failed" && r.engine) {
-      const m = get(r.engine);
+    for (const f of failuresOf(r)) {
+      const m = get(f.engine, f.model);
       m.failed++;
       m.prSet.add(prKey);
     }

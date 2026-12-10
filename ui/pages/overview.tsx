@@ -4,11 +4,11 @@ import type { ApiEndpoint, ApiModel, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
-import { lang, t } from "../i18n";
+import { ago, lang, t } from "../i18n";
 import { useEffect, useState } from "preact/hooks";
 import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
-import { SEV, daily, dayStart, engineMetrics, needsYou, type EngineMetric } from "../derive";
+import { SEV, daily, dayStart, engineMetrics, failureReasons, needsYou, type EngineMetric, type FailureGroup } from "../derive";
 import { healthOf, usePluginHealth } from "../health";
 import { needWhy } from "../components/review-row";
 
@@ -247,6 +247,8 @@ function EngineComparison() {
   const { ov, catalog, go } = useStore();
   const [prefs, setPrefs] = useState(loadPrefs);
   const [managing, setManaging] = useState(false);
+  // the line whose failures are shown under it: the engine, or modelKey(engine, model) for one of its models
+  const [why, setWhy] = useState<string | null>(null);
   const everything = engineMetrics(ov.rows);
   const modelName = useModelName(everything.map((m) => m.engine));
   if (everything.length === 0) return null;
@@ -279,7 +281,7 @@ function EngineComparison() {
         <div class="engine-card engine-empty muted small">
           {anyReset && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(Math.max(prefs.since, ...Object.values(prefs.resets))) }) : t("ov.eng.all_hidden", { n: hiddenN })}
         </div>
-      ) : <div class="engine-card">
+      ) : <div class="engine-card" onKeyDown={(e) => { if (e.key === "Escape" && why) { e.preventDefault(); e.stopPropagation(); setWhy(null); } }}>
         <div class="engine-row engine-head">
           <span>{t("ov.eng.col_engine")}</span>
           <span>{t("ov.eng.col_volume")}</span>
@@ -293,13 +295,21 @@ function EngineComparison() {
           const models = allModels.filter((x) => x.engine === m.engine)
             .map((x) => byModel.find((y) => y.engine === x.engine && y.model === x.model) ?? emptyMetric(x.engine, x.model ?? ""));
           const since = Math.max(prefs.since, prefs.resets[m.engine] ?? 0);
+          const reasons = (k: string, model?: string) => why === k &&
+            <FailureReasons groups={failureReasons(ov.rows, m.engine, model, from)} onPr={(pr) => go("reviews", pr)} />;
           return <Fragment key={m.engine}>
-            <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)} />
+            <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)}
+              whyOpen={why === m.engine} onWhy={() => setWhy((w) => (w === m.engine ? null : m.engine))} />
+            {reasons(m.engine)}
             {/* one line per model only when there is more than one to compare */}
             {models.length > 1 && models.map((x) => {
-              const own = prefs.resets[modelKey(x.engine, x.model ?? "")] ?? 0;
-              return <EngineRow key={modelKey(x.engine, x.model ?? "")} m={x} label={modelName(x.engine, x.model ?? "")}
-                since={own > since ? own : 0} onClick={() => go("reviews", `__engine:${m.engine}`)} />;
+              const k = modelKey(x.engine, x.model ?? "");
+              const own = prefs.resets[k] ?? 0;
+              return <Fragment key={k}>
+                <EngineRow m={x} label={modelName(x.engine, x.model ?? "")} since={own > since ? own : 0}
+                  onClick={() => go("reviews", `__engine:${m.engine}`)} whyOpen={why === k} onWhy={() => setWhy((w) => (w === k ? null : k))} />
+                {reasons(k, x.model ?? "")}
+              </Fragment>;
             })}
           </Fragment>;
         })}
@@ -402,7 +412,10 @@ function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
 
 /** One engine — or, with `label`, one of its models, drawn under it. `since`: counted only from then (a reset of this
  *  line alone). */
-function EngineRow({ m, p, label, since, onClick }: { m: EngineMetric; p?: { name: string; icon: string }; label?: string; since?: number; onClick: () => void }) {
+function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
+  m: EngineMetric; p?: { name: string; icon: string }; label?: string; since?: number; onClick: () => void;
+  whyOpen: boolean; onWhy: () => void;
+}) {
   const decided = m.approved + m.commented;
   const avg = m.rounds > 0 ? (m.ownFindings / m.rounds).toFixed(1) : "—";
   const fixRatio = m.followUps > 0 ? m.fixed / m.followUps : null;
@@ -412,13 +425,17 @@ function EngineRow({ m, p, label, since, onClick }: { m: EngineMetric; p?: { nam
   const ovTone = ovRatio === null ? "" : ovRatio >= 0.35 ? " bad" : ovRatio >= 0.15 ? " warn" : " good";
   const totalOwn = Math.max(1, m.ownFindings);
   return (
-    <button class={`engine-row${label !== undefined ? " engine-model" : ""}`} onClick={onClick}>
+    // The whole line opens the engine's reviews; the name is that same action as a real button, for the keyboard, and
+    // the failure count beside it is a button of its own (a button cannot hold another).
+    <div class={`engine-row${label !== undefined ? " engine-model" : ""}${whyOpen ? " why-open" : ""}`} onClick={onClick}>
       <span class="engine-name">
         {label === undefined && <Tile icon={p?.icon ?? "plugin"} size={20} />}
         {/* failures sit under the name like the other cells' second line, so every row has the same shape */}
         <span class="engine-who">
-          <span class="ellipsis" title={label}>{label ?? p?.name ?? m.engine}</span>
-          {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
+          <button class="engine-open ellipsis" title={label} onClick={(e) => { e.stopPropagation(); onClick(); }}>{label ?? p?.name ?? m.engine}</button>
+          {m.failed > 0 && <button class="engine-fail" aria-expanded={whyOpen} onClick={(e) => { e.stopPropagation(); onWhy(); }}>
+            {t("ov.eng.failed", { n: m.failed })}<Icon name="chevron" size={12} />
+          </button>}
           {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
         </span>
       </span>
@@ -446,6 +463,30 @@ function EngineRow({ m, p, label, since, onClick }: { m: EngineMetric; p?: { nam
             : <i class="none" />}
         </span>
       </span>
-    </button>
+    </div>
+  );
+}
+
+/** Why one line failed, under it: each reason once, the most frequent first, with how often, when last, and the PRs
+ *  it happened on (a PR opens its review). */
+function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
+  return (
+    <ul class="engine-why">
+      {groups.map((g) => (
+        <li key={g.text}>
+          <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
+          <div class="engine-why-body">
+            <p class="engine-why-text">{g.text || t("ov.eng.why_none")}</p>
+            <p class="engine-why-meta">
+              <span>{ago(g.last)}</span>
+              {g.prs.slice(0, 3).map((pr) => (
+                <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
+              ))}
+              {g.prs.length > 3 && <span>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</span>}
+            </p>
+          </div>
+        </li>
+      ))}
+    </ul>
   );
 }

@@ -390,11 +390,9 @@ impl Engine {
                     .sum();
                 // an engine picked by hand for this commit runs too, switched on or not, with its whole pool plus the
                 // picked model (which may sit outside the pool); counting it twice only waits a little longer
-                let picked = e
-                    .pick
-                    .as_ref()
-                    .filter(|p| p.sha == pr.head)
-                    .map_or(0, |p| crate::reviewer::draw::pool_of(&self.cfg, &p.engine).len() + 1);
+                let picked = e.pick.as_ref().filter(|p| p.sha == pr.head).map_or(0, |p| {
+                    crate::reviewer::draw::pool_of(&self.cfg, &p.engine).len() + 1
+                });
                 let runs = (units + picked).max(1) as f64;
                 if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
                     continue;

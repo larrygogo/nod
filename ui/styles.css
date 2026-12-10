@@ -810,7 +810,28 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .manage-data-title { font-weight: var(--w-medium); margin-bottom: 2px; }
 .engine-name { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font-weight: var(--w-medium); }
 .engine-who { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.engine-fail { font-size: 11px; font-weight: var(--w-regular); color: var(--bad); }
+.engine-open { padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; max-width: 100%; }
+.engine-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* the failure count opens the reasons under the line: a small link-like button, with a chevron that turns when open */
+.engine-fail {
+  display: inline-flex; align-items: center; gap: 2px; align-self: flex-start; padding: 0 2px; margin: 0 -2px;
+  border: 0; border-radius: 4px; background: none; font: inherit; font-size: 11px; font-weight: var(--w-regular);
+  color: var(--bad); cursor: pointer;
+}
+.engine-fail:hover { background: var(--bad-bg); }
+.engine-fail .icon { transition: transform .12s; }
+.engine-fail[aria-expanded="true"] .icon { transform: rotate(90deg); }
+/* why a line failed, under it: one reason per line, the count first, the message as the engine gave it */
+.engine-why { list-style: none; margin: 0 8px 6px; padding: 4px 0; border-radius: 8px; background: var(--surface-2); }
+.engine-row.engine-model + .engine-why { margin-left: 36px; }
+.engine-why li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; padding: 7px 12px 7px 8px; }
+.engine-why li + li { border-top: 1px solid var(--border); }
+.engine-why-n { font-size: 12.5px; font-weight: var(--w-semibold); color: var(--bad); text-align: right; font-variant-numeric: tabular-nums; }
+.engine-why-body { min-width: 0; }
+.engine-why-text { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; user-select: text; }
+.engine-why-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin: 3px 0 0; font-size: 11px; color: var(--text-3); }
+.engine-why-meta .link { font-size: 11px; padding: 0 2px; margin: 0 -2px; }
+.engine-why + .engine-row::before { display: none; }
 .engine-since { font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); white-space: nowrap; }
 /* a model under its engine: indented to the engine's name, lighter, no divider above it (it belongs to the line before) */
 .engine-row.engine-model { padding-top: 5px; padding-bottom: 5px; }
@@ -1477,3 +1498,4 @@ details.more-opts > .fields { margin-top: 10px; }
 .toolbar-row .btn { flex: none; height: 34px; }
 .row-right .state-label.busy { color: var(--busy); font-weight: var(--w-medium); }
 .detail-top .detail-actions .btn.quiet { color: var(--text-2); }
+
