@@ -19,11 +19,13 @@ pub const SCHEMA: &str = include_str!("../assets/schema.json");
 const PROMPT_ZH: &str = include_str!("../assets/review.zh-CN.md");
 const PROMPT_EN: &str = include_str!("../assets/review.en.md");
 
+/// A field the schema does not have (a model adding "suggestion", say) is left out, not a reason to drop the review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Finding {
     pub severity: String,
     pub path: String,
+    /// A number, or the same number in quotes (Kimi Code wrote `"line": "176"` once, and the whole review was lost).
+    #[serde(deserialize_with = "number_or_text")]
     pub line: u64,
     #[serde(default)]
     pub title: String,
@@ -37,6 +39,21 @@ pub struct Finding {
 
 fn introduced_unless_told() -> bool {
     true
+}
+
+fn number_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .ok_or_else(|| D::Error::custom(format!("invalid line {n}"))),
+        Value::String(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| D::Error::custom(format!("invalid line {s:?}"))),
+        v => Err(D::Error::custom(format!("invalid line {v}"))),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -76,8 +93,12 @@ pub struct Verdict {
 
 /// Model output is untrusted: anything with the wrong shape is a failure, never guessed.
 pub fn validate_verdict(v: &Value) -> Result<Verdict> {
-    let verdict: Verdict =
+    let mut verdict: Verdict =
         serde_json::from_value(v.clone()).map_err(|e| anyhow!("malformed verdict: {e}"))?;
+    for f in &mut verdict.findings {
+        // "High" and " high" mean high; anything else is still refused
+        f.severity = f.severity.trim().to_lowercase();
+    }
     for f in &verdict.findings {
         if !SEVERITIES.contains(&f.severity.as_str()) {
             bail!("malformed finding: severity {:?}", f.severity);
@@ -938,8 +959,12 @@ pub mod tests {
             .remove("introduced_by_pr");
         // left out: the PR's own until the diff says otherwise (`scope`)
         assert!(validate_verdict(&bad).unwrap().findings[0].introduced_by_pr);
+        // the same number in quotes is that number (Kimi Code wrote every line so once); a guess is still refused
+        let mut quoted = ok.clone();
+        quoted["findings"][0]["line"] = json!("12");
+        assert_eq!(validate_verdict(&quoted).unwrap().findings[0].line, 12);
         let mut bad = ok;
-        bad["findings"][0]["line"] = json!("12");
+        bad["findings"][0]["line"] = json!("near 12");
         assert!(validate_verdict(&bad).is_err());
     }
 
@@ -1052,5 +1077,42 @@ pub mod tests {
             out.matches("/secret/ctx").count(),
             PROMPT_ZH.matches("{ctx}").count()
         );
+    }
+}
+
+#[cfg(test)]
+mod lenient_tests {
+    use super::*;
+
+    /// Shapes engines were seen to send: a line number in quotes, a severity in capitals, no `introduced_by_pr`.
+    #[test]
+    fn small_slips_in_a_verdict_are_taken() {
+        let v = json!({"summary": "s", "approve_recommended": false, "unable_reason": "", "findings": [
+            {"severity": "High", "path": "a.rs", "line": "176", "title": "t"},
+            {"severity": "medium", "path": "b.rs", "line": 12.0, "title": "t", "introduced_by_pr": false},
+        ]});
+        let got = validate_verdict(&v).unwrap();
+        let f = &got.findings;
+        assert_eq!(
+            (f[0].severity.as_str(), f[0].line, f[0].introduced_by_pr),
+            ("high", 176, true)
+        );
+        assert_eq!((f[1].line, f[1].introduced_by_pr), (12, false));
+    }
+
+    #[test]
+    fn a_verdict_that_is_really_wrong_is_still_refused() {
+        let base = |f: Value| json!({"summary": "s", "approve_recommended": true, "unable_reason": "", "findings": [f]});
+        for f in [
+            json!({"severity": "critical", "path": "a", "line": 1}),
+            json!({"severity": "high", "path": "a", "line": "around 12"}),
+            json!({"severity": "high", "path": "a", "line": -3}),
+            // no line would read as line 0, outside the diff, and make a high issue pre-existing
+            json!({"severity": "high", "path": "a", "line": null}),
+            json!({"severity": "high", "path": "a"}),
+        ] {
+            assert!(validate_verdict(&base(f)).is_err());
+        }
+        assert!(validate_verdict(&json!({"summary": "s", "findings": []})).is_err());
     }
 }

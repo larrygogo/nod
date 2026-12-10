@@ -103,10 +103,16 @@ impl Engine for Claude {
             )
         })?;
         if res["is_error"].as_bool() == Some(true) {
-            bail!(
-                "Claude returned an error: {}",
-                crate::util::truncate(&res["result"].to_string(), 500)
-            );
+            let why = error_text(&res);
+            // what it printed besides, when the result says little (its own errors go to stderr)
+            let said = o.stderr.trim();
+            if !said.is_empty() && !res["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+                bail!(
+                    "Claude returned an error: {why} · {}",
+                    crate::util::truncate(said, 300)
+                );
+            }
+            bail!("Claude returned an error: {why}");
         }
         let so = &res["structured_output"];
         if so.is_null() {
@@ -129,6 +135,44 @@ impl Engine for Claude {
         };
         Ok(v)
     }
+}
+
+/// Why Claude Code gave up, from its `--output-format json` result. A failure with a message has it in `result` (kept
+/// quoted, as the quota and sign-in checks read it); one that stopped on the way — too many turns, an error while
+/// running — has no `result`, only `subtype` and `errors` (seen 2026-12: every such failure was recorded as `null`).
+fn error_text(res: &Value) -> String {
+    if res["result"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        return crate::util::truncate(&res["result"].to_string(), 500);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = res["subtype"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(s.to_string());
+    }
+    let errors: Vec<&str> = res["errors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !errors.is_empty() {
+        parts.push(errors.join("; "));
+    }
+    if let Some(r) = res["terminal_reason"]
+        .as_str()
+        .filter(|r| !r.is_empty() && !parts.iter().any(|p| p.contains(r)))
+    {
+        parts.push(format!("stopped: {r}"));
+    }
+    if parts.is_empty() {
+        return "no reason given".into();
+    }
+    if let Some(n) = res["num_turns"].as_u64() {
+        parts.push(format!("after {n} turns"));
+    }
+    crate::util::truncate(&parts.join(" · "), 500)
 }
 
 pub fn claude_args(cfg: &Config, exe: &str, ctx: &Path) -> Vec<String> {
@@ -202,4 +246,47 @@ pub fn claude_env(cfg: &Config) -> HashMap<String, String> {
         );
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Claude Code 2.1 printed when it ran out of turns (ids and usage left out): no `result` at all.
+    const MAX_TURNS: &str = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":2,
+        "stop_reason":"tool_use","terminal_reason":"max_turns","errors":["Reached maximum number of turns (1)"]}"#;
+
+    #[test]
+    fn a_failure_without_a_message_still_says_why() {
+        let res: Value = serde_json::from_str(MAX_TURNS).unwrap();
+        assert_eq!(
+            error_text(&res),
+            "error_max_turns · Reached maximum number of turns (1) · after 2 turns"
+        );
+        let res = json!({"is_error": true, "subtype": "error_during_execution", "result": null});
+        assert_eq!(error_text(&res), "error_during_execution");
+        let res = json!({"is_error": true, "terminal_reason": "aborted", "errors": []});
+        assert_eq!(error_text(&res), "stopped: aborted");
+        assert_eq!(error_text(&json!({"is_error": true})), "no reason given");
+        assert_eq!(
+            error_text(&json!({"is_error": true, "result": "  "})),
+            "no reason given"
+        );
+    }
+
+    /// A message stays quoted as before: the quota and sign-in checks read it that way.
+    #[test]
+    fn a_failure_with_a_message_reads_as_before() {
+        let res = json!({"is_error": true, "subtype": "success",
+            "result": "You've hit your 5-hour limit · resets 4pm (Asia/Singapore)"});
+        let text = format!("Claude returned an error: {}", error_text(&res));
+        assert_eq!(
+            text,
+            "Claude returned an error: \"You've hit your 5-hour limit · resets 4pm (Asia/Singapore)\""
+        );
+        assert!(matches!(
+            super::super::classify(&text, 1_000_000.0),
+            super::super::Trouble::Quota { until: Some(_) }
+        ));
+    }
 }

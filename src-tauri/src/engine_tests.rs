@@ -161,7 +161,7 @@ impl Reviewer for Fake {
         _: &Path,
         _: &str,
         _: &mut Vec<crate::reviewer::Failed>,
-        _: &dyn Fn(&str),
+        _: &dyn Fn(&str, &str),
     ) -> Result<Verdict> {
         let (proc_, fail, msg) = {
             let w = self.w();

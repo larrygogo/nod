@@ -4,7 +4,7 @@ import { useContext, useEffect, useState } from "preact/hooks";
 import { api, type Config, type LoadedConfig, type Overview, type Plugin, type Status, type UpdateState } from "./api";
 import { t, type Key } from "./i18n";
 
-export type Page = "overview" | "reviews" | "plugins" | "settings";
+export type Page = "reviews" | "plugins" | "settings";
 
 export interface Store {
   ov: Overview;

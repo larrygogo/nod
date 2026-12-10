@@ -1,7 +1,18 @@
 // One review in a list, and the labels and tones it is drawn with: used by the overview and the reviews page.
 import { type Row } from "../api";
 import { ago, has, t, type Key as TKey } from "../i18n";
-import { isApproved, isOpen } from "../derive";
+import { isApproved, isOpen, needsYou } from "../derive";
+
+/** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
+ *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
+export function needWhy(r: Row): { text: string; hint: string } {
+  if (r.status === "failed") return { text: t("ov.need_failed"), hint: t("ov.need_failed_hint") };
+  if (r.earlier_approved) return { text: t("ov.need_stale"), hint: t("ov.need_stale_hint") + " " + r.reasons.join("；") };
+  return {
+    text: r.reasons[0] ?? t("ov.need_comment"),
+    hint: r.reasons.length ? t("ov.need_comment_hint") + " " + r.reasons.join("；") : t("ov.need_comment_hint"),
+  };
+}
 
 /** Nod's review result. The PR's own state (merged, closed) is shown apart, by prState. */
 export function statusLabel(r: Row): string {
@@ -60,21 +71,32 @@ export function findingsText(r: Row): { text: string; short: string; tone: strin
   return { text: [count, worst, oldText].filter(Boolean).join(" · "), short: worst || count, tone: high ? "bad" : medium ? "warn" : "" };
 }
 
-export function ReviewRow({ r, onClick, selected, flag }: { r: Row; onClick: () => void; selected?: boolean; flag?: { text: string; hint: string } }) {
+/** One review in the list: a dot (a turning ring while Nod is at it), the title, "repo#12 · author", and on the right
+ *  the time, or the verdict in its colour when the review needs you (a failure, the worst issue). The full status is in
+ *  the tooltip. */
+export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => void; selected?: boolean }) {
   const f = findingsText(r);
+  const tn = tone(r);
   const doneUnapproved = !isOpen(r) && !isApproved(r);
-  // open is the usual case; skip repeating merged/closed in the subtitle when it is already the right-hand status
-  const pr = r.pr_state !== "open" && !doneUnapproved ? prState(r) : null;
+  const pr = r.pr_state !== "open" ? prState(r) : null;
+  // flagged in place (product rule): every row that waits on you says so on the right, the same as the overview's chip
+  const needs = needsYou(r);
+  const loud = needs || tn === "warn" || tn === "bad";
+  // in progress (reviewing, waiting for CI, queued) says which, in words: a turning ring alone does not tell them apart
+  const right = !loud ? (tn === "busy" ? { text: rowStatusLabel(r), tone: "busy" } : null)
+    : r.earlier_approved && needs ? { text: needWhy(r).text, tone: "warn" }
+    : f && f.tone && r.status !== "failed" ? { text: f.short, tone: f.tone }
+    : { text: rowStatusLabel(r), tone: tn === "bad" ? "bad" : "warn" };
+  const tip = [needs ? needWhy(r).hint : rowStatusLabel(r), f?.text, pr && !doneUnapproved ? pr.text : ""].filter(Boolean).join(" · ");
   return (
-    <button class={`review-row${selected ? " selected" : ""}${flag ? " flagged" : ""}${doneUnapproved ? " settled" : ""}`} onClick={onClick}>
-      <span class={`state-dot ${tone(r)}`} />
+    <button class={`review-row${selected ? " selected" : ""}${doneUnapproved ? " settled" : ""}`} onClick={onClick} title={tip}>
+      <span class={`state-dot ${needs && tn === "good" ? "warn" : tn}`} aria-label={rowStatusLabel(r)} />
       <span class="grow">
         <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis">{flag && <span class="row-flag" title={flag.hint}>{flag.text}</span>}<Key k={r.key} /> · {r.author} · {ago(r.at)}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
+        <span class="row-sub ellipsis"><Key k={r.key} /> · {r.author}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
       </span>
       <span class="row-right">
-        <span class={`state-label ${tone(r)}`}>{rowStatusLabel(r)}</span>
-        {f && <span class={`find ${doneUnapproved ? "" : f.tone}`} title={f.text}><span class="find-full">{f.text}</span><span class="find-short">{f.short}</span></span>}
+        {right ? <span class={`state-label ${right.tone}`}>{right.text}</span> : <span class="row-time">{ago(r.at)}</span>}
       </span>
     </button>
   );

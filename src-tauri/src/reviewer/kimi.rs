@@ -133,6 +133,57 @@ pub fn error_line(stderr: &str) -> String {
         .unwrap_or_else(|| crate::util::cli_error(&plain, 300))
 }
 
+/// Why a run failed, from the session Kimi Code left under `home` (`~/.kimi-code`): in print mode it only says
+/// "Prompt turn ended with reason: failed", and the reason (the provider's "all accounts busy", HTTP 503, say) is in
+/// the session's event log. The session is the one the output names, or else the newest one for this checkout; one
+/// last written before this run began is an earlier run's and says nothing about this one.
+fn session_error(
+    home: &Path,
+    wt: &Path,
+    stdout: &str,
+    started: std::time::SystemTime,
+) -> Option<String> {
+    let named = stdout.lines().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        v["session_id"].as_str().map(str::to_string)
+    });
+    let index = std::fs::read_to_string(home.join("session_index.jsonl")).ok()?;
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let here = norm(&wt.to_string_lossy());
+    // the newest entry is the last line
+    let dir = index
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| match &named {
+            Some(id) => v["sessionId"].as_str() == Some(id),
+            None => v["workDir"].as_str().is_some_and(|w| norm(w) == here),
+        })
+        .find_map(|v| v["sessionDir"].as_str().map(PathBuf::from))?;
+    let wire = dir.join("agents").join("main").join("wire.jsonl");
+    if std::fs::metadata(&wire).and_then(|m| m.modified()).ok()? < started - Duration::from_secs(2)
+    {
+        return None;
+    }
+    let ended = std::fs::read_to_string(&wire)
+        .ok()?
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "turn.ended")?;
+    let e = &ended["error"];
+    let message = e["message"].as_str().filter(|m| !m.trim().is_empty())?;
+    Some(
+        match e["details"]["statusCode"].as_u64() {
+            Some(code) => format!("provider error: {message} (HTTP {code})"),
+            None => format!("provider error: {message}"),
+        }
+        .chars()
+        .take(300)
+        .collect(),
+    )
+}
+
 fn agent_file(ctx: &Path) -> Result<PathBuf> {
     let p = ctx.join("nod-reviewer.md");
     std::fs::write(&p, AGENT)?;
@@ -169,6 +220,7 @@ impl Engine for Kimi {
             "exit".into(),
         );
         let start = Instant::now();
+        let started = std::time::SystemTime::now();
         let key = pr.key();
         let o = run_raw(
             &argv,
@@ -187,7 +239,15 @@ impl Engine for Kimi {
             );
         }
         if o.status != Some(0) {
-            bail!("Kimi Code exited {:?}: {}", o.status, error_line(&o.stderr));
+            let home = crate::paths::home_dir().join(".kimi-code");
+            match session_error(&home, wt, &o.stdout, started) {
+                Some(why) => bail!(
+                    "Kimi Code exited {:?}: {} · {why}",
+                    o.status,
+                    error_line(&o.stderr)
+                ),
+                None => bail!("Kimi Code exited {:?}: {}", o.status, error_line(&o.stderr)),
+            }
         }
         let text = final_text(&o.stdout).ok_or_else(|| {
             anyhow!(
@@ -206,6 +266,47 @@ impl Engine for Kimi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a failed run left behind (shape of Kimi Code 0.x): the reason is read back, and a session from an
+    /// earlier run of the same checkout is not taken for this one.
+    #[test]
+    fn a_failed_run_says_why_from_its_session() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join(".kimi-code");
+        let wt = d.path().join("work").join("acme__app-7");
+        let dir = home.join("sessions").join("wd_app").join("session_1");
+        std::fs::create_dir_all(dir.join("agents/main")).unwrap();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"sessionId": "session_1", "sessionDir": dir.to_string_lossy(),
+                    "workDir": wt.to_string_lossy().replace('/', "\\")})
+            ),
+        )
+        .unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(1);
+        std::fs::write(
+            dir.join("agents/main/wire.jsonl"),
+            concat!(
+                r#"{"type":"step.begin"}"#, "\n",
+                r#"{"type":"turn.ended","reason":"failed","error":{"code":"provider.api_error","message":"all accounts busy","details":{"statusCode":503},"retryable":true}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            session_error(&home, &wt, "", before).as_deref(),
+            Some("provider error: all accounts busy (HTTP 503)")
+        );
+        // named in the output
+        let out = r#"{"role":"meta","type":"session.resume_hint","session_id":"session_1"}"#;
+        assert!(session_error(&home, Path::new("elsewhere"), out, before).is_some());
+        // written before this run started: an earlier run's
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(session_error(&home, &wt, "", later), None);
+        // no session at all
+        assert_eq!(session_error(&d.path().join("none"), &wt, "", before), None);
+    }
 
     #[test]
     fn only_read_only_tools() {

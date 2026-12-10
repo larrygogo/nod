@@ -262,4 +262,32 @@ params: string,
 /**
  * The endpoint's models as listed in the window; `model` is the one that reviews.
  */
-models?: Array<ApiModel>, };
+models?: Array<ApiModel>, 
+/**
+ * How the window draws it; none = its initial (or the plug, unnamed).
+ */
+avatar?: Avatar | null, };
+
+export type Avatar = { 
+/**
+ * Up to two characters; empty = the engine's initial.
+ */
+text?: string, 
+/**
+ * "solid" (white text on the colour) or "outline" (coloured text and ring).
+ */
+style?: string, 
+/**
+ * A colour of the window's palette, by name ("blue", "g-ocean", …).
+ */
+color?: string, 
+/**
+ * A small picture (a data: URL, at most 96 px), drawn instead of the text.
+ */
+image?: string, };
+
+export type PoolModel = { 
+/**
+ * Empty = the engine's own default model.
+ */
+model: string, weight: number, };

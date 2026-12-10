@@ -5,10 +5,11 @@ import { api, type Config, type Row } from "../api";
 import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
 import { ago, t, type Key } from "../i18n";
-import { Badge, Button, Dialog, Empty, Note, Segmented, TextInput, errText } from "../ui";
+import { Button, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
+import { OverviewPane, dayLabel } from "./overview";
 
 /** "15:30" today, "11-20 15:30" another day. */
 export function clock(ts: number): string {
@@ -46,7 +47,7 @@ const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved",
   failed: "rv.f.failed", needs: "rv.f.needs" } as const)[f]);
 
 export function ReviewsPage() {
-  const { ov, review, go, catalog } = useStore();
+  const { ov, review, go, catalog, refresh } = useStore();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [engineFilter, setEngineFilter] = useState<string | null>(null);
@@ -81,36 +82,68 @@ export function ReviewsPage() {
       && (!needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle))));
   }, [ov.rows, q, filter, engineFilter]);
   const id = (r: Row) => `${r.account}/${r.key}`;
-  // wide windows always show a review on the right (the first one until another is picked)
-  const wide = typeof window !== "undefined" && window.innerWidth > 760;
+  // nothing picked: the right side is home (what waits on you, the week, the engines), not the first review
   const picked = ov.rows.find((r) => id(r) === review) ?? null;
-  const selected = picked ?? (wide ? rows[0] ?? null : null);
+  const selected = picked;
+  // narrow windows have no room beside the list: the overview opens like a review, with the same way back
+  const home = review === "__home";
+  // Esc goes back home, unless a field, menu or dialog has it. Whether one was open is read before any handler runs
+  // (capture): the menu's own Esc handler re-renders it away before this listener would look.
+  useEffect(() => {
+    if (!picked && !home) return;
+    let taken = false;
+    const before = (e: KeyboardEvent) => {
+      taken = e.key === "Escape" && !!document.querySelector(".dialog, .more-menu, .select-menu, .model-menu, .tags-menu, .info-tip.open");
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || taken) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select")) return;
+      go("reviews", null as unknown as string);
+    };
+    window.addEventListener("keydown", before, true);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("keydown", before, true); window.removeEventListener("keydown", onKey); };
+  }, [picked, home]);
 
   const listW = useListWidth();
+  const filters: [Filter, Key][] = [["all", "rv.all"], ["needs", "rv.f.needs"], ["commented", "rv.f.commented"], ["active", "rv.f.active"],
+    ["failed", "rv.f.failed"], ["approved", "rv.f.approved"]];
+  // newest first, by day; rows that need you are flagged in place, never pinned
+  const groups: { label: string; rows: Row[] }[] = [];
+  for (const r of rows) {
+    const label = dayLabel(r.at);
+    if (groups[groups.length - 1]?.label === label) groups[groups.length - 1].rows.push(r);
+    else groups.push({ label, rows: [r] });
+  }
 
   return (
-    <div class={`split reviews-split${picked ? " has-sel" : ""}`} style={{ "--list-w": `${listW.w}px` }}>
+    <div class={`split reviews-split${picked || home ? " has-sel" : ""}`} style={{ "--list-w": `${listW.w}px` }}>
       <div class="split-list">
         <Sash {...listW} />
-        <header class="page-head"><h1>{t("rv.title")}</h1>
-          <Button icon="pr-add" small onClick={() => setHand(true)}>{t("btn.by_hand")}</Button></header>
         <div class="toolbar">
-          {/* Esc or the × clears it, like a system search field */}
-          <div class="search" onKeyDown={(e) => { if (e.key === "Escape" && q) { e.stopPropagation(); setQ(""); } }}>
-            <Icon name="search" size={14} /><TextInput value={q} onInput={setQ} placeholder={t("rv.search")} />
-            {q && <button class="search-clear" aria-label={t("rv.clear_search")} title={t("rv.clear_search")}
-              onClick={(e) => { setQ(""); (e.currentTarget.parentElement?.querySelector("input") as HTMLInputElement | null)?.focus(); }}><Icon name="x" size={12} /></button>}
+          <div class="toolbar-row">
+            {/* Esc or the × clears it, like a system search field */}
+            <div class="search" onKeyDown={(e) => { if (e.key === "Escape" && q) { e.stopPropagation(); setQ(""); } }}>
+              <Icon name="search" size={14} /><TextInput value={q} onInput={setQ} placeholder={t("rv.search")} />
+              {q && <button class="search-clear" aria-label={t("rv.clear_search")} title={t("rv.clear_search")}
+                onClick={(e) => { setQ(""); (e.currentTarget.closest(".search")?.querySelector("input") as HTMLInputElement | null)?.focus(); }}><Icon name="x" size={12} /></button>}
+              <PopMenu label={t("rv.filter")} triggerClass={`icon-btn filter-btn${filter !== "all" ? " on" : ""}`} trigger={<Icon name="filter" size={15} />}
+                items={filters.map(([f, k]) => ({ label: t(k), icon: filter === f ? "check" : "blank", onClick: () => setFilter(f) }))} />
+            </div>
+            <button class="icon-btn new-review home-btn" aria-label={t("rv.home")} title={t("rv.home")} onClick={() => go("reviews", "__home")}><Icon name="home" size={17} /></button>
+            <Button icon="pr-add" onClick={() => setHand(true)}>{t("btn.by_hand")}</Button>
           </div>
-          <Segmented value={filter} onChange={(v) => setFilter(v as Filter)} options={[
-            ["all", t("rv.all")], ["approved", t("rv.f.approved")], ["commented", t("rv.f.commented")],
-            ["active", t("rv.f.active")], ["failed", t("rv.f.failed")],
-          ]} />
+          {/* paused is something to know before trusting the list: said in words, with the way back (I14) */}
+          {ov.status.state === "paused" && (
+            <div class="filter-bar paused-bar"><Icon name="pause" size={14} /><span class="grow">{t("state.paused")}</span>
+              <Button small kind="quiet" icon="play" onClick={async () => { await api.pause(false); setTimeout(refresh, 500); }}>{t("btn.resume")}</Button></div>
+          )}
           {want && (
             <div class="filter-bar"><Icon name="refresh" size={14} /><span class="grow">{t(ov.status.state === "paused" ? "rv.want_paused" : "rv.want", { k: want })}</span>
               <button class="icon-btn" aria-label={t("btn.cancel")} title={t("btn.cancel")} onClick={() => setWant(null)}><Icon name="x" size={14} /></button></div>
           )}
-          {filter === "needs" && (
-            <div class="filter-bar"><Icon name="inbox" size={14} /><span class="grow">{t("rv.f.needs_n", { n: ov.rows.filter(needsYou).length })}</span>
+          {filter !== "all" && (
+            <div class="filter-bar"><Icon name="filter" size={14} /><span class="grow">{filter === "needs" ? t("rv.f.needs_n", { n: ov.rows.filter(needsYou).length }) : filterName(filter)}</span>
               <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setFilter("all")}><Icon name="x" size={14} /></button></div>
           )}
           {engineFilter && (
@@ -121,11 +154,14 @@ export function ReviewsPage() {
         </div>
         <div class="list scroll">
           {rows.length === 0 ? <NoRows q={q.trim()} filter={filter} anything={ov.rows.length > 0} onClear={() => setQ("")} onAll={() => setFilter("all")} />
-            : rows.map((r) => <ReviewRow key={id(r)} r={r} selected={!!selected && id(r) === id(selected)} onClick={() => go("reviews", id(r))} />)}
+            : groups.map((g) => <section class="day-group" key={g.label}>
+              <h3 class="day-head">{g.label}</h3>
+              {g.rows.map((r) => <ReviewRow key={id(r)} r={r} selected={!!selected && id(r) === id(selected)} onClick={() => go("reviews", id(r))} />)}
+            </section>)}
         </div>
       </div>
       <div class="split-detail detail-surface">
-        {selected ? <><button class="link back" onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={14} /> {t("rv.title")}</button><Detail r={selected} /></> : (wide && rows.length === 0) ? null : <Empty icon="pr">{t("rv.pick")}</Empty>}
+        {selected ? <><button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button><Detail r={selected} /></> : <>{home && <button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button>}<OverviewPane /></>}
       </div>
       {hand && <HandDialog onClose={(k) => { setHand(false); if (typeof k === "string" && k) setWant(k); }} />}
     </div>
@@ -152,7 +188,7 @@ function FindingList({ findings }: { findings: Row["findings"] }) {
           tagged, so none reads as the author's */}
       {old.length > 0 && (
         <div class="old-group">
-          <h4 class="old-head">{t("rv.old")} <span class="muted">{old.length}</span><span class="old-note">{t("rv.old_note")}</span></h4>
+          <h4 class="old-head title-line">{t("rv.old")}&nbsp;<span class="muted">{old.length}</span><InfoTip text={t("rv.old_note")} /></h4>
           <FindingItems findings={old} />
         </div>
       )}
@@ -167,8 +203,7 @@ function FindingItems({ findings }: { findings: Row["findings"] }) {
         <li class={f.introduced_by_pr ? "" : "old"}>
           <span class={`sev ${f.severity}`}>{t(`sev.${f.severity}` as Key)}</span>
           <div class="grow">
-            <div>{!f.introduced_by_pr && <span class="old-tag">{t("rv.old")}</span>}
-              {splitRaised(f.title)[0]}{splitRaised(f.title)[1] && <span class="raised">{t("rv.raised")}</span>}</div>
+            <div>{splitRaised(f.title)[0]}{splitRaised(f.title)[1] && <span class="raised">{t("rv.raised")}</span>}</div>
             {/* a long path is cut from the left, so the file name and line stay in view */}
             {f.path && <div class="find-path mono small muted" title={`${f.path}${f.line ? `:${f.line}` : ""}`}>
               <bdi>{f.path}{f.line ? `:${f.line}` : ""}</bdi></div>}
@@ -229,7 +264,9 @@ function roundOutcome(x: Round): { text: string; tone: string } {
 }
 
 const LIST_W = { def: 376, min: 340, store: "reviews.listW" };
-const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6)));
+// the right side keeps at least 420 px: the overview (week chart, engine cards) is drawn for that
+const HOME_MIN = 420;
+const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6), window.innerWidth - HOME_MIN));
 const clampW = (w: number) => Math.round(Math.min(maxListW(), Math.max(LIST_W.min, w)));
 
 /** The review list's width: dragged by the sash, kept between visits. */
@@ -280,7 +317,8 @@ function MoreMenu({ items }: { items: MenuItem[] }) {
   return <PopMenu items={items} label={t("btn.more")} trigger={<Icon name="more" />} triggerClass="btn ghost small icon-only" />;
 }
 
-/** A button that opens a short menu of actions; "-" draws a line between groups. */
+/** A button that opens a short menu of actions; "-" draws a line between groups. Keyboard: opening puts focus on the
+ *  first item, arrows move, Enter or Space picks, Esc closes and returns to the button. */
 function PopMenu({ items, label, trigger, triggerClass, left }: {
   items: MenuItem[]; label: string; trigger: ComponentChildren; triggerClass: string; left?: boolean;
 }) {
@@ -290,18 +328,35 @@ function PopMenu({ items, label, trigger, triggerClass, left }: {
     if (!open) return;
     const away = (e: Event) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("mousedown", away, true);
+    wrap.current?.querySelector<HTMLElement>(".more-menu button")?.focus();
     return () => document.removeEventListener("mousedown", away, true);
   }, [open]);
   if (items.length === 0) return null;
+  const close = () => { setOpen(false); wrap.current?.querySelector<HTMLElement>(":scope > button")?.focus(); };
+  const onMenuKey = (e: KeyboardEvent) => {
+    const all = [...(wrap.current?.querySelectorAll<HTMLElement>(".more-menu button") ?? [])];
+    const i = all.indexOf(document.activeElement as HTMLElement);
+    if (e.key === "Escape") { e.preventDefault(); close(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); all[(i + 1) % all.length]?.focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); all[(i - 1 + all.length) % all.length]?.focus(); }
+    else if (e.key === "Home") { e.preventDefault(); all[0]?.focus(); }
+    else if (e.key === "End") { e.preventDefault(); all[all.length - 1]?.focus(); }
+    else if (e.key === "Tab") setOpen(false);
+  };
   return (
     <div class="more" ref={wrap}>
       <button class={triggerClass} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
-        onClick={() => setOpen(!open)} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>{trigger}</button>
+        onClick={() => setOpen(!open)} onKeyDown={(e) => {
+          if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); }
+          if (e.key === "ArrowDown" && !open) { e.preventDefault(); setOpen(true); }
+        }}>{trigger}</button>
       {open && (
-        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu">
+        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu" onKeyDown={onMenuKey}>
           {items.map((it, i) => it === "-" ? <li key={i} class="menu-line" role="separator" /> : (
-            <li key={i} role="menuitem" class={it.danger ? "danger" : ""} onMouseDown={(e) => e.preventDefault()}
-              onClick={() => { setOpen(false); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></li>
+            <li key={i} role="none" class={it.danger ? "danger" : ""}>
+              <button role="menuitem" class="menu-item" onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { close(); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></button>
+            </li>
           ))}
         </ul>
       )}
@@ -447,32 +502,30 @@ export function Detail({ r }: { r: Row }) {
   return (
     <article class="detail">
       <header>
-        <div class="badges">
-          <Badge tone={tone(r)}>{statusLabel(r)}</Badge>
-          {prState(r) && <Badge tone={prState(r)!.tone}>{prState(r)!.text}</Badge>}
-        </div>
-        <h2>{r.title || r.key}</h2>
-        <div class="muted small detail-sub">
-          <span class="detail-who"><RepoMenu r={r} /> · <AuthorMenu r={r} /> · <span class="nowrap">{ago(r.at)}</span></span>
-          {/* the two links wrap together: one left alone on the next line reads like a stray */}
-          <span class="detail-links">
-            {r.url && <button class="link small" onClick={() => api.url(r.url)}>{t("btn.open_pr")} <Icon name="external" size={12} /></button>}
-            {r.review_url && <button class="link small" onClick={() => api.url(r.review_url!)}>
-              {t(r.status === "closed" && !r.event ? "btn.open_last_review" : "btn.open_review")} <Icon name="external" size={12} /></button>}
-          </span>
-        </div>
-        <div class="detail-bar">
-          <div class="detail-meta">
-            <span><Tile icon={catalog.find((p) => p.id === r.platform)?.icon ?? "plugin"} size={18} /> {pname(r.platform)}{r.account.toLowerCase() !== r.platform.toLowerCase() && pname(r.platform).toLowerCase() !== r.account.toLowerCase() ? ` · ${r.account}` : ""}</span>
-            {r.engine && <span><Tile icon={engineIcon} size={18} /> {pname(r.engine)}</span>}
-          </div>
+        <div class="detail-top">
+          <h2>{r.title || r.key}</h2>
           <div class="detail-actions">
+            {r.url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.url)}>{t("btn.open_pr")}</Button>}
+            {r.review_url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.review_url!)}>
+              {t(r.status === "closed" && !r.event ? "btn.open_last_review" : "btn.open_review")}</Button>}
             {canApprove && !againFirst && (
-              <Button small icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
+              <Button small kind="primary" icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
             )}
             {(againFirst || !canApprove) && canAgain && <Button small icon="refresh" onClick={again}>{t("rv.again")}</Button>}
             <MoreMenu items={more} />
           </div>
+        </div>
+        <div class="muted small detail-sub">
+          {/* where it comes from first (I13): the code host's mark, then the PR, its author, when, and the engine */}
+          <span class="detail-src" title={`${pname(r.platform)}${r.account.toLowerCase() !== r.platform.toLowerCase() && pname(r.platform).toLowerCase() !== r.account.toLowerCase() ? ` · ${r.account}` : ""}`}>
+            <Tile icon={catalog.find((p) => p.id === r.platform)?.icon ?? "plugin"} size={16} /></span>
+          <RepoMenu r={r} />
+          {/* each later item carries its own "·", so a wrapped line never ends on a lone dot */}
+          <span class="meta-item"><span class="sep">·</span><AuthorMenu r={r} /></span>
+          <span class="meta-item"><span class="sep">·</span>{ago(r.at)}</span>
+          {r.engine && <span class="meta-item detail-src" title={pname(r.engine)}><span class="sep">·</span><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span>}
+          <span class="meta-item"><span class="sep">·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span></span>
+          {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
         </div>
       </header>
       {picking && <AgainWithDialog r={r} onClose={(sent) => { setPicking(false); if (sent) later(); }} />}
@@ -505,8 +558,7 @@ export function Detail({ r }: { r: Row }) {
 
       {(r.summary || r.findings.length > 0 || tone(r) === "busy") && (
         <section class="round current">
-          <h3>
-            {t("rd.latest")}
+          <h3 class="round-meta">
             {latest && latest.sha === r.sha && <span class="muted small round-head">
               <span class="mono">{latest.sha}</span> · {ago(latest.at)}{who(latest) && <> · {who(latest)}</>} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
             </span>}
@@ -518,10 +570,10 @@ export function Detail({ r }: { r: Row }) {
           ) : !r.summary && !r.error && tone(r) === "busy" && <p class="muted">{t("rv.waiting")}</p>}
           {r.summary && r.status !== "reviewing" && <p class="summary">{r.summary}</p>}
           {r.reasons.length > 0 && !(r.status === "closed" && !r.event && r.summary) && (
-            <div class="sub"><h4>{t(r.direct ? "rv.direct_why" : r.status === "closed" ? "rv.closed_note" : "rv.blocked")}</h4><ul class="reasons">{r.reasons.map((x) => <li>{x}</li>)}</ul></div>
+            <div class={`reasons-box${r.direct ? " muted" : ""}`}><Icon name="alert" size={15} /><span><b>{t(r.direct ? "rv.direct_why" : r.status === "closed" ? "rv.closed_note" : "rv.blocked")}</b>{r.reasons.join(" · ")}</span></div>
           )}
           {(r.summary || r.findings.length > 0) && (
-            <div class="sub"><h4>{t("rv.findings")} <span class="muted">{r.findings.filter((f) => f.introduced_by_pr).length || ""}</span></h4><FindingList findings={r.findings} /></div>
+            <div class="sub"><FindingList findings={r.findings} /></div>
           )}
         </section>
       )}

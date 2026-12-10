@@ -190,7 +190,7 @@ export function SettingsPage() {
 
         {tab === "review" && <Section title={t("set.approve")}>
           <Card>
-            <Row label={t("set.approve.on")} help={t("set.approve.on_help")}>
+            <Row label={t("set.approve.on")} tip={t("set.approve.on_help")}>
               <Switch on={draft.approve.mode !== "never"} label={t("set.approve.on")}
                 onChange={(v) => edit((c) => { c.approve.mode = v ? "auto" : "never"; })} />
             </Row>
@@ -204,7 +204,7 @@ export function SettingsPage() {
           </Card>
         </Section>}
 
-        {tab === "review" && <Section title={t("set.always")} help={t("set.always_help")}>
+        {tab === "review" && <Section title={t("set.always")} tip={t("set.always_help")}>
           <Card>
             {/* what "always" gives up, one per line, in the same shape as the approval rules above */}
             <div class="approve-rules always-note">
@@ -226,7 +226,7 @@ export function SettingsPage() {
                 onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />
             </Row>
             {draft.review.footer_enabled !== false && (
-              <Row label={t("set.footer_text")} help={t("set.footer_text_help")} wide>
+              <Row label={t("set.footer_text")} tip={t("set.footer_text_help")} wide>
                 <TextInput value={draft.review.footer ?? ""} placeholder={t("set.footer_default")}
                   onInput={(v) => edit((c) => { c.review.footer = v; })} />
               </Row>
@@ -236,7 +236,7 @@ export function SettingsPage() {
 
         {/* rarely touched: folded, so the page is about what gets reviewed and approved */}
         {tab === "review" && <details class="section advanced">
-          <summary><Icon name="chevron" size={14} /><h2>{t("set.review_run")}</h2><span class="muted">{t("set.review_run_hint")}</span></summary>
+          <summary><Icon name="chevron" size={14} /><h2>{t("set.review_run")}</h2></summary>
           <Card>
             <Row label={t("set.timeout")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
             <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
@@ -307,7 +307,8 @@ function Lists({ verb, value, onChange, repoHints, loginHints }: {
   );
   return (
     <div class="lists">
-      <div class="title-line"><p class="lists-sum">{line}</p><InfoTip text={t("set.list_help")} /></div>
+      {/* the sentence only once a list is filled in: four empty fields already read "any" from their placeholders */}
+      {(what || skip) && <div class="title-line"><p class="lists-sum">{line}</p><InfoTip text={t("set.list_help")} /></div>}
       <div class="lists-grid">
         <span /><span class="muted small">{t("set.list.repo")}</span><span class="muted small">{t("set.list.author")}</span>
         <span class="lists-label">{t(`set.list.only_${verb}`)}</span>

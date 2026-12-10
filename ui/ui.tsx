@@ -118,6 +118,7 @@ export function Row({ label, help, tip, children, wide }: {
 
 export function TextInput(p: {
   value: string | number; onInput: (v: string) => void; placeholder?: string; type?: string; mono?: boolean; autoFocus?: boolean;
+  disabled?: boolean; "aria-label"?: string; maxLength?: number;
 }) {
   // the autofocus attribute only counts when the page loads; an input that appears later (a dialog, a rule just
   // added) is focused here
@@ -125,7 +126,7 @@ export function TextInput(p: {
   useEffect(() => { if (p.autoFocus) ref.current?.focus(); }, []);
   return (
     <input ref={ref} class={`input${p.mono ? " mono" : ""}`} type={p.type ?? "text"} value={p.value} placeholder={p.placeholder}
-      spellcheck={false}
+      spellcheck={false} disabled={p.disabled} aria-label={p["aria-label"]} maxLength={p.maxLength}
       onInput={(e) => p.onInput((e.target as HTMLInputElement).value)} />
   );
 }

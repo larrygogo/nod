@@ -12,6 +12,7 @@ pub mod api_responses;
 pub mod api_tools;
 pub mod claude;
 pub mod codex;
+pub mod draw;
 pub mod external;
 pub mod kimi;
 pub mod models;
@@ -25,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::config::Config;
+use crate::config::{Config, Pick};
 use crate::forge::{Forge, Pr, Remote};
 use crate::paths;
 use crate::review::Verdict;
@@ -280,7 +281,7 @@ pub struct Failed {
 pub trait Reviewer: Send + Sync {
     /// Returns (checkout, context dir with diff/commit files).
     fn checkout(&self, pr: &Pr) -> Result<(PathBuf, PathBuf)>;
-    /// `started(engine)` is called as each engine begins, so the window can say which one is at it.
+    /// `started(engine, model)` is called as each engine begins, so the window can say which one is at it.
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
@@ -290,17 +291,20 @@ pub trait Reviewer: Send + Sync {
         ctx: &Path,
         discussion: &str,
         failed: &mut Vec<Failed>,
-        started: &dyn Fn(&str),
+        started: &dyn Fn(&str, &str),
     ) -> Result<Verdict>;
     fn cleanup(&self, pr: &Pr, wt: &Path);
-    /// The engine that reviews `pr` first; empty = not known.
-    fn primary(&self, _cfg: &Config, _pr: &Pr) -> String {
-        String::new()
+    /// The engine (and model) that reviews `pr` first; an empty engine = not known.
+    fn primary(&self, _cfg: &Config, _pr: &Pr) -> Pick {
+        Pick {
+            engine: String::new(),
+            model: String::new(),
+        }
     }
 }
 
 pub use crate::util::safe_env;
-pub use registry::{configured_model, engine_named};
+pub use registry::engine_named;
 
 /// Display name of the code host, for the prompt.
 pub fn platform(kind: &str) -> &'static str {
@@ -315,44 +319,55 @@ pub struct Router {
     pub me: String,
 }
 
-/// Run the engines in `order` until one gives a verdict: when one fails for any reason (out of quota, signed out, a
-/// timeout, an answer that is not a verdict) the next takes over, since a review that gets done beats one that waits.
-/// Not when the review was stopped on purpose (a direct approval, the worker exiting). When all fail, the error
-/// carries every message, in the order they ran. Every engine that ran and failed is added to `failed`.
+/// Run the (engine, model) pairs in `order` until one gives a verdict: when one fails for any reason (out of quota,
+/// signed out, a timeout, an answer that is not a verdict) the next takes over, since a review that gets done beats one
+/// that waits. Not when the review was stopped on purpose (a direct approval, the worker exiting). When all fail, the
+/// error carries every message, in the order they ran. Every run that failed is added to `failed`.
 pub fn with_failover(
-    cfg: &Config,
     key: &str,
-    order: &[String],
+    order: &[Pick],
     failed: &mut Vec<Failed>,
-    started: &dyn Fn(&str),
-    run: impl Fn(&str) -> Result<Verdict>,
+    started: &dyn Fn(&str, &str),
+    run: impl Fn(&Pick) -> Result<Verdict>,
 ) -> Result<Verdict> {
     crate::util::clear_aborted(key);
     if order.is_empty() {
         bail!("no review engine is switched on");
     }
     let mut errors: Vec<String> = vec![];
-    for (i, name) in order.iter().enumerate() {
-        started(name);
-        let err = match run(name) {
+    for (i, p) in order.iter().enumerate() {
+        let name = &p.engine;
+        started(name, &p.model);
+        let err = match run(p) {
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
         failed.push(Failed {
             engine: name.clone(),
-            model: configured_model(cfg, name),
+            model: p.model.clone(),
             error: format!("{err:#}"),
         });
+        // two models of one engine: say which
+        let label = if order.iter().filter(|o| o.engine == *name).count() > 1 && !p.model.is_empty()
+        {
+            format!("{name} ({})", p.model)
+        } else {
+            name.clone()
+        };
         errors.push(if i == 0 {
             format!("{err:#}")
         } else {
-            format!("{name}: {err:#}")
+            format!("{label}: {err:#}")
         });
         if crate::util::take_aborted(key) {
             break;
         }
         if let Some(next) = order.get(i + 1) {
-            crate::warn!("{key}: {name} failed ({err:#}); trying {next}");
+            crate::warn!(
+                "{key}: {label} failed ({err:#}); trying {} {}",
+                next.engine,
+                next.model
+            );
         }
     }
     Err(anyhow!(
@@ -535,19 +550,23 @@ impl Reviewer for Router {
         ctx: &Path,
         discussion: &str,
         failed: &mut Vec<Failed>,
-        started: &dyn Fn(&str),
+        started: &dyn Fn(&str, &str),
     ) -> Result<Verdict> {
-        let order = cfg.engine_order(&pr.repo, &self.me);
-        with_failover(cfg, &pr.key(), &order, failed, started, |name| {
-            engine_named(cfg, name)?.ask(cfg, pr, wt, ctx, discussion, self.platform)
+        let order = draw::review_order(cfg, &pr.repo, &self.me);
+        with_failover(&pr.key(), &order, failed, started, |p| {
+            let c = registry::with_exact_model(cfg, &p.engine, &p.model);
+            engine_named(&c, &p.engine)?.ask(&c, pr, wt, ctx, discussion, self.platform)
         })
     }
 
-    fn primary(&self, cfg: &Config, pr: &Pr) -> String {
-        cfg.engine_order(&pr.repo, &self.me)
+    fn primary(&self, cfg: &Config, pr: &Pr) -> Pick {
+        draw::review_order(cfg, &pr.repo, &self.me)
             .into_iter()
             .next()
-            .unwrap_or_default()
+            .unwrap_or(Pick {
+                engine: String::new(),
+                model: String::new(),
+            })
     }
 
     fn cleanup(&self, pr: &Pr, wt: &Path) {
@@ -582,23 +601,37 @@ pub fn json_only(lang: &str) -> String {
     )
 }
 
-/// Read a verdict an engine wrote as JSON text (possibly wrapped in a ```json fence or surrounded by prose).
+/// Read a verdict an engine wrote as JSON text: alone, in a ```json fence, or with prose around it. Prose can hold
+/// braces of its own (Kimi Code once opened with `` `bp_pass:{pass_id}` `` and the verdict came after it in a fence),
+/// so the verdict is the last fenced JSON object, or else the last object in the text that has a verdict's fields.
 pub fn verdict_from_text(text: &str) -> Result<Verdict> {
-    let t = text.trim();
-    let t = t
-        .strip_prefix("```json")
-        .or_else(|| t.strip_prefix("```"))
-        .map(|x| x.trim_end().trim_end_matches("```"))
-        .unwrap_or(t);
-    let start = t
-        .find('{')
-        .ok_or_else(|| anyhow!("no JSON verdict in the reply"))?;
-    let end = t
-        .rfind('}')
-        .ok_or_else(|| anyhow!("no JSON verdict in the reply"))?;
-    let v: serde_json::Value = serde_json::from_str(&t[start..=end])
-        .map_err(|e| anyhow!("the verdict is not valid JSON: {e}"))?;
-    crate::review::validate_verdict(&v)
+    let looks_like =
+        |v: &serde_json::Value| v.get("summary").is_some() || v.get("findings").is_some();
+    // ``` blocks: every other piece between fences, without its language tag
+    let fenced = text.split("```").skip(1).step_by(2).filter_map(|b| {
+        let body = b.strip_prefix("json").unwrap_or(b);
+        serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+    });
+    let mut found: Option<serde_json::Value> = fenced.filter(looks_like).last();
+    let mut first_err = None;
+    if found.is_none() {
+        for (i, _) in text.match_indices('{') {
+            // the first value from here on; what follows it is not read
+            match serde_json::Deserializer::from_str(&text[i..])
+                .into_iter::<serde_json::Value>()
+                .next()
+            {
+                Some(Ok(v)) if looks_like(&v) => found = Some(v),
+                Some(Err(e)) if first_err.is_none() => first_err = Some(e),
+                _ => {}
+            }
+        }
+    }
+    match (found, first_err) {
+        (Some(v), _) => crate::review::validate_verdict(&v),
+        (None, Some(e)) => Err(anyhow!("the verdict is not valid JSON: {e}")),
+        (None, None) => Err(anyhow!("no JSON verdict in the reply")),
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +665,30 @@ mod tests {
         assert!(v.approve_recommended);
         assert!(verdict_from_text("no json").is_err());
         assert!(verdict_from_text("{\"summary\": 1}").is_err());
+    }
+
+    /// Seen from Kimi Code: prose with braces of its own before the fenced verdict; and prose after it ending in `}`.
+    #[test]
+    fn braces_in_the_prose_around_a_verdict_are_skipped() {
+        let verdict = r#"{"summary":"ok","findings":[{"severity":"low","path":"a.rs","line":3,"title":"t"}],"approve_recommended":true,"unable_reason":""}"#;
+        let before = format!("Checked the cookie path `bp_pass:{{pass_id}}` and `{{a: 1}}`.\n\n```json\n{verdict}\n```\n");
+        assert_eq!(verdict_from_text(&before).unwrap().findings.len(), 1);
+        let after = format!("{verdict}\n\nNote: the map is `{{k}}`");
+        assert!(verdict_from_text(&after).unwrap().approve_recommended);
+        let bare = format!("Here: {verdict} done }}");
+        assert!(verdict_from_text(&bare).is_ok());
+        // two verdicts: the last one counts
+        let two = format!(
+            "{}\n```json\n{verdict}\n```",
+            verdict.replace("true", "false")
+        );
+        assert!(verdict_from_text(&two).unwrap().approve_recommended);
+        // a verdict cut off midway still says so
+        let cut = &verdict[..60];
+        assert!(verdict_from_text(cut)
+            .unwrap_err()
+            .to_string()
+            .contains("EOF while parsing"));
     }
 
     #[test]
@@ -763,11 +820,11 @@ mod tests {
     #[test]
     fn the_next_engine_steps_in_when_one_cannot_run() {
         use std::cell::RefCell;
-        let cfg = Config::default();
         let ran = RefCell::new(vec![]);
         let run = |fail: &'static str, bad: &'static [&'static str]| {
             let ran = &ran;
-            move |name: &str| -> Result<Verdict> {
+            move |p: &Pick| -> Result<Verdict> {
+                let name = p.engine.as_str();
                 ran.borrow_mut().push(name.to_string());
                 if bad.contains(&name) {
                     anyhow::bail!("{fail}")
@@ -775,14 +832,20 @@ mod tests {
                 Ok(crate::review::tests::clean())
             }
         };
-        let order = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let order = |v: &[&str]| {
+            v.iter()
+                .map(|s| Pick {
+                    engine: s.to_string(),
+                    model: String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
         // one engine only: its error stands
         assert!(with_failover(
-            &cfg,
             "k",
             &order(&["claude"]),
             &mut vec![],
-            &|_| {},
+            &|_, _| {},
             run("usage limit reached", &["claude"])
         )
         .is_err());
@@ -797,7 +860,7 @@ mod tests {
         ] {
             ran.borrow_mut().clear();
             let mut failed = vec![];
-            assert!(with_failover(&cfg, "k", &order(&["claude", "codex", "kimi"]), &mut failed, &|_| {}, run(msg, &["claude"])).is_ok());
+            assert!(with_failover("k", &order(&["claude", "codex", "kimi"]), &mut failed, &|_, _| {}, run(msg, &["claude"])).is_ok());
             assert_eq!(*ran.borrow(), ["claude", "codex"]);
             // the failure is kept for the history
             assert_eq!(failed.iter().map(|f| (f.engine.as_str(), f.error.as_str())).collect::<Vec<_>>(), [("claude", msg)]);
@@ -806,11 +869,10 @@ mod tests {
         ran.borrow_mut().clear();
         let mut failed = vec![];
         let e = with_failover(
-            &cfg,
             "k",
             &order(&["claude", "codex"]),
             &mut failed,
-            &|_| {},
+            &|_, _| {},
             run("broke", &["claude", "codex"]),
         )
         .unwrap_err();
@@ -823,18 +885,17 @@ codex: broke"
         assert_eq!(failed.len(), 2);
         // stopped on purpose (a direct approval) while it ran: no other engine
         ran.borrow_mut().clear();
-        let stopped = |name: &str| -> Result<Verdict> {
-            ran.borrow_mut().push(name.to_string());
+        let stopped = |p: &Pick| -> Result<Verdict> {
+            ran.borrow_mut().push(p.engine.clone());
             let _running = crate::util::track_in_process("k-stopped");
             assert!(crate::util::abort("k-stopped"));
             anyhow::bail!("the review was stopped")
         };
         assert!(with_failover(
-            &cfg,
             "k-stopped",
             &order(&["claude", "codex"]),
             &mut vec![],
-            &|_| {},
+            &|_, _| {},
             stopped
         )
         .is_err());
@@ -842,17 +903,16 @@ codex: broke"
         // the next review of that PR is not held back by the old stop
         ran.borrow_mut().clear();
         assert!(with_failover(
-            &cfg,
             "k-stopped",
             &order(&["claude", "codex"]),
             &mut vec![],
-            &|_| {},
+            &|_, _| {},
             run("usage limit reached", &["claude"])
         )
         .is_ok());
         assert_eq!(*ran.borrow(), ["claude", "codex"]);
         // none switched on
-        assert!(with_failover(&cfg, "k", &[], &mut vec![], &|_| {}, run("x", &[])).is_err());
+        assert!(with_failover("k", &[], &mut vec![], &|_, _| {}, run("x", &[])).is_err());
     }
 
     /// Codex prints a banner, echoes the whole prompt (the PR text, which may hold error lines of its own), retries,

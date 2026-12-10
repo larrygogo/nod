@@ -1,26 +1,16 @@
-// Overview: is it working (and the fix if not); one sentence on whether anything waits on you and what Nod did this
-// week, with the week drawn next to it; then the latest reviews by day, newest first, flagged in place.
-import type { Row } from "../api";
+// The home pane (right of the review list while nothing is picked): is it working (and the fix if not), what waits on
+// you, the week, the engines compared, and the chain a review runs through.
+import type { ApiEndpoint, ApiModel, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, lang, t, type Key } from "../i18n";
-import { useState } from "preact/hooks";
+import { ago, lang, t } from "../i18n";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
-import { SEV, daily, dayStart, engineMetrics, needsYou, week, type EngineMetric } from "../derive";
-import { ReviewRow } from "../components/review-row";
+import { SEV, daily, dayStart, engineMetrics, failureReasons, needsYou, type EngineMetric, type FailureGroup } from "../derive";
 import { healthOf, usePluginHealth } from "../health";
-
-/** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
- *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
-export function needWhy(r: Row): { text: string; hint: string } {
-  if (r.status === "failed") return { text: t("ov.need_failed"), hint: t("ov.need_failed_hint") };
-  if (r.earlier_approved) return { text: t("ov.need_stale"), hint: t("ov.need_stale_hint") + " " + r.reasons.join("；") };
-  return {
-    text: r.reasons[0] ?? t("ov.need_comment"),
-    hint: r.reasons.length ? t("ov.need_comment_hint") + " " + r.reasons.join("；") : t("ov.need_comment_hint"),
-  };
-}
+import { needWhy } from "../components/review-row";
 
 const id = (r: Row) => `${r.account}/${r.key}`;
 /** "owner/repo#12" → "repo#12": enough to recognise a PR in a short line. */
@@ -33,7 +23,9 @@ export function dayLabel(ts: number): string {
   return new Date(ts * 1000).toLocaleDateString(lang(), { month: "short", day: "numeric" });
 }
 
-export function OverviewPage() {
+/** The right side of the review list while no review is picked: what is wrong (with the fix), what waits on you,
+ *  the week, the engines side by side, and the chain a review runs through. */
+export function OverviewPane() {
   const { ov, draft, catalog, go, refresh, loaded } = useStore();
   const engineKey = (pid: string) => `engine:${pid}`;
   const s = ov.status;
@@ -58,169 +50,114 @@ export function OverviewPage() {
   });
   const brokenTone = broken.some((b) => b.tone === "bad") ? "bad" : "warn";
   const channels = activeChannels(draft);
-  const problem = s.state === "error" || s.state === "paused";
-
-  // One list, newest first, by day: rows that need you are flagged in place, never pinned above newer reviews.
-  const latest = ov.rows.slice(0, 12);
-  const groups: { label: string; rows: Row[] }[] = [];
-  for (const r of latest) {
-    const label = dayLabel(r.at);
-    if (groups[groups.length - 1]?.label === label) groups[groups.length - 1].rows.push(r);
-    else groups.push({ label, rows: [r] });
-  }
-
   const activeForges = accounts(draft).filter((a) => a.enabled);
+  const chainItem = (key: string, icon: string, name: string, h?: string) => (
+    <span class={`chain-item${h ? " " + h : ""}`} key={key} title={h ? `${name} · ${t(h === "bad" ? "pl.broken" : "pl.attention")}` : name}>
+      <Tile icon={icon} size={16} /><span class="chain-name">{name}</span>{h && <Icon name="alert" size={12} />}</span>
+  );
 
   return (
-    <div class="page overview-page">
-      <div class="page-inner">
-        <header class="page-head">
-          <div>
-            <h1>{t("ov.title")}</h1>
-            <div class={`status-line ${s.state}`}>
-              <span class="dot" /><span>{problem ? t(`state.${s.state}` as Key) : stateLabel(s)}</span>
-              {s.state !== "error" && <span class="muted">· {t("status.last_poll", { t: ago(s.last_poll) })}</span>}
-            </div>
+    <div class="home scroll">
+      {/* Paused needs no banner: the title bar's dot says so and its button resumes. */}
+      {s.state === "error" && (
+        <div class="banner bad">
+          <Icon name="alert" />
+          <div class="grow">
+            <div class="banner-title">{stateLabel(s)}</div>
+            {s.error && <details><summary>{t("status.detail")}</summary><code class="small">{s.error}</code></details>}
           </div>
-          <Button icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("btn.by_hand")}</Button>
-        </header>
-
-        {/* Paused needs no banner: the status line says so, and the title bar's status button resumes. */}
-        {s.state === "error" && (
-          <div class="banner bad">
-            <Icon name="alert" />
-            <div class="grow">
-              <div class="banner-title">{stateLabel(s)}</div>
-              {s.error && <details><summary>{t("status.detail")}</summary><code class="small">{s.error}</code></details>}
-            </div>
-            {s.action && <Button kind="primary" small onClick={() => s.action === "settings" || s.action === "plugins" ? go(s.action === "plugins" ? "plugins" : "settings") : api.fix(s.action!)}>{t("btn.fix")}</Button>}
-            <Button small icon="refresh" onClick={async () => { await api.restart(); setTimeout(refresh, 600); }}>{t("btn.retry")}</Button>
-          </div>
-        )}
-
-        {broken.length > 0 && (
-          <div class={`banner ${brokenTone}`}>
-            <Icon name="alert" />
-            <div class="grow">
-              <div class="banner-title">{broken.map((b) => b.title).join(t("ov.broken_join"))}</div>
-              <div class="small">{broken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
-            </div>
-            <Button kind="primary" small onClick={() => go("plugins", `__plugin:${broken[0].k}`)}>{t("ov.broken_go")}</Button>
-          </div>
-        )}
-
-        {ov.legacy.length > 0 && <Note>{t("ov.legacy")} {ov.legacy.join("；")}</Note>}
-
-        <Digest />
-
-        <div class="chain">
-          <div class="chain-stages">
-            <div class="chain-stage">
-              {activeForges.map((a, i) => {
-                const p = plugin(a.kind);
-                const h = healthOf(health[`forge:${a.id}`]);
-                return <span class={`chain-item${h ? " " + h : ""}`} key={`${a.id}-${i}`} title={h ? t(h === "bad" ? "pl.broken" : "pl.attention") : undefined}>
-                  <Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? a.kind}</span>{h && <Icon name="alert" size={12} />}</span>;
-              })}
-            </div>
-            <Icon name="arrow-right" size={12} />
-            <div class="chain-stage">
-              {/* every engine switched on: each review draws one, the next takes over when it fails */}
-              {enabledEngines(draft).map((pid) => {
-                const p = plugin(pid);
-                const h = healthOf(health[engineKey(pid)]);
-                return <span class={`chain-item${h ? " " + h : ""}`} key={pid} title={h ? t(h === "bad" ? "pl.broken" : "pl.attention") : undefined}>
-                  <Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? pid}</span>{h && <Icon name="alert" size={12} />}</span>;
-              })}
-            </div>
-            <Icon name="arrow-right" size={12} />
-            <div class="chain-stage">
-              {channels.length > 0 ? channels.map((c, i) => {
-                const p = plugin(c);
-                return <span class="chain-item" key={`${c}-${i}`}><Tile icon={p?.icon ?? "plugin"} size={16} /><span>{p?.name ?? c}</span></span>;
-              }) : <span class="chain-item muted">{t("ov.no_channel")}</span>}
-            </div>
-          </div>
-          <button class="link small chain-edit" onClick={() => go("plugins")}>{t("ov.change")}<Icon name="chevron" size={13} /></button>
+          {s.action && <Button kind="primary" small onClick={() => s.action === "settings" || s.action === "plugins" ? go(s.action === "plugins" ? "plugins" : "settings") : api.fix(s.action!)}>{t("btn.fix")}</Button>}
+          <Button small icon="refresh" onClick={async () => { await api.restart(); setTimeout(refresh, 600); }}>{t("btn.retry")}</Button>
         </div>
+      )}
 
-        <EngineComparison />
+      {broken.length > 0 && (
+        <div class={`banner ${brokenTone}`}>
+          <Icon name="alert" />
+          <div class="grow">
+            <div class="banner-title">{broken.map((b) => b.title).join(t("ov.broken_join"))}</div>
+            <div class="small">{broken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
+          </div>
+          <Button kind="primary" small onClick={() => go("plugins", `__plugin:${broken[0].k}`)}>{t("ov.broken_go")}</Button>
+        </div>
+      )}
 
-        {groups.map((g, i) => (
-          <section class="block" key={g.label}>
-            <header class="block-head">
-              <div class="block-title-row">
-                <h2 class="block-title">{g.label}</h2>
-                <span class="block-count">{g.rows.length}</span>
-              </div>
-              {i === 0 && <button class="link small" onClick={() => go("reviews")}>{t("btn.all_reviews")} <Icon name="chevron" size={13} /></button>}
-            </header>
-            <div class="list-card">{g.rows.map((r) => <ReviewRow key={id(r)} r={r} flag={needsYou(r) ? needWhy(r) : undefined} onClick={() => go("reviews", id(r))} />)}</div>
-          </section>
-        ))}
-      </div>
+      {ov.legacy.length > 0 && <Note>{t("ov.legacy")} {ov.legacy.join("；")}</Note>}
+
+      <Digest />
+
+      <EngineComparison />
+
+      {/* the chain a review runs through, as marks: code hosts → engines (the next takes over when one fails) → channels.
+          Titled like the blocks above, so the row of marks reads as "the plugins in use" without hovering. */}
+      <section class="block chain-block">
+      <header class="block-head"><div class="block-title-row"><h2 class="block-title">{t("ov.chain_title")}</h2></div></header>
+      <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
+        {/* three stages; each arrow opens the stage after it, so a wrapped line never ends on a lone arrow */}
+        <span class="chain-stage"><span class="chain-group">
+          {activeForges.map((a, i) => { const p = plugin(a.kind); return chainItem(`${a.id}-${i}`, p?.icon ?? "plugin", p?.name ?? a.kind, healthOf(health[`forge:${a.id}`]) || undefined); })}
+        </span></span>
+        <span class="chain-stage">
+          <Icon name="arrow-right" size={12} />
+          <span class="chain-group">
+            {enabledEngines(draft).map((pid) => { const p = plugin(pid); return chainItem(pid, p?.icon ?? "plugin", p?.name ?? pid, healthOf(health[engineKey(pid)]) || undefined); })}
+          </span>
+        </span>
+        <span class="chain-stage">
+          <Icon name="arrow-right" size={12} />
+          <span class="chain-group">
+            {channels.length > 0 ? channels.map((c, i) => { const p = plugin(c); return chainItem(`${c}-${i}`, p?.icon ?? "plugin", p?.name ?? c); })
+              : <span class="chain-item muted" title={t("ov.no_channel")}><Icon name="bell" size={16} /></span>}
+          </span>
+        </span>
+      </button>
+      </section>
     </div>
   );
 }
 
-/** The first thing on the page: does anything wait on you (and which), what is happening now, and the week in one
- *  sentence with the days drawn next to it. */
+/** What waits on you, large, with each one as a chip that opens it; and the last seven days drawn. Reviews in progress
+ *  are not repeated here: the list on the left shows them turning. */
 function Digest() {
   const { ov, go } = useStore();
   const needs = ov.rows.filter(needsYou);
-  const reviewing = ov.rows.filter((r) => r.status === "reviewing" || r.status === "queued");
   // after an error the rows may be stale: do not claim that nothing waits on you
   const stale = ov.status.state === "error";
-  const ci = ov.rows.filter((r) => r.status === "awaiting_ci");
-  const w = week(ov.rows);
-  // English needs the singular for one; Chinese counts the same either way
-  const n = (k: number, one: string, many: string) => (lang() === "en" ? `${k} ${k === 1 ? one : many}` : String(k));
-  // two clauses that wrap between each other, never leaving two characters alone on the last line
-  const sentence = !w.prs ? t("ov.week_none") : <>
-    <span class="clause">{t("ov.week", { prs: n(w.prs, "PR", "PRs"), rounds: n(w.rounds, "round", "rounds") })}</span>
-    <span class="clause">{t("ov.week_ok", { ok: w.approved }) + (w.held ? t("ov.week_held", { n: w.held }) : "") + t("ov.week_end")}</span>
-  </>;
-  const lead = !ov.rows.length ? t("ov.lead_new") : needs.length ? t(needs.length === 1 ? "ov.lead_need_one" : "ov.lead_need", { n: needs.length })
-    : stale ? t("ov.lead_stale") : t("ov.lead_clear");
-  const tone = !ov.rows.length || (stale && !needs.length) ? "" : needs.length ? "warn" : "good";
+  if (!ov.rows.length) return (
+    <section class="digest empty">
+      <Icon name="pr" size={28} />
+      <div class="digest-lead">{t("ov.lead_new")}</div>
+      <Button kind="primary" icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("ov.first_review")}</Button>
+    </section>
+  );
+  const tone = needs.length ? "warn" : stale ? "" : "good";
   return (
     <section class="digest">
-      <div class="digest-main grow">
-        <div class={`digest-lead ${tone}`}>
-          <span class={`digest-icon ${tone || "neutral"}`}>
-            <Icon name={!ov.rows.length ? "pr" : needs.length ? "inbox" : stale ? "alert" : "check-circle"} size={16} />
-          </span>
-          <span>{lead}</span>
-        </div>
-        <p class="digest-sub">{ov.rows.length ? sentence : t("ov.lead_new_sub")}</p>
-        {!ov.rows.length && <div class="digest-chips"><Button small kind="primary" icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("ov.first_review")}</Button></div>}
-        {(needs.length > 0 || reviewing.length > 0 || ci.length > 0) && (
-          <div class="digest-chips">
-            {needs.slice(0, 3).map((r) => (
-              <button key={id(r)} class="chip warn" title={needWhy(r).hint} onClick={() => go("reviews", id(r))}>
-                <b class="mono">{short(r.key)}</b><span class="ellipsis">{needWhy(r).text}</span>
-              </button>
-            ))}
-            {needs.length > 3 && <button class="chip" onClick={() => go("reviews", "__filter:needs")}>{t("ov.more_needs", { n: needs.length - 3 })}</button>}
-            {reviewing.slice(0, 2).map((r) => (
-              <button key={id(r)} class="chip busy" onClick={() => go("reviews", id(r))}><span class="spinner" />
-                <span class="ellipsis">{t(r.status === "queued" ? "ov.now_queued" : "ov.now_reviewing", { k: short(r.key) })}</span></button>
-            ))}
-            {reviewing.length > 2 && <button class="chip busy" onClick={() => go("reviews", "__filter:active")}><span class="ellipsis">{t("ov.more_active", { n: reviewing.length - 2 })}</span></button>}
-            {ci.length > 0 && <button class="chip busy" onClick={() => go("reviews", id(ci[0]))}><Icon name="check" size={12} />
-              <span class="ellipsis">{t("ov.now_ci", { n: ci.length })}</span></button>}
-          </div>
-        )}
+      <div class={`digest-lead ${tone}`}>
+        {needs.length > 0 ? <><b class="digest-n">{needs.length}</b><span>{t(needs.length === 1 ? "ov.lead_need_one_unit" : "ov.lead_need_unit")}</span></>
+          : <><Icon name={stale ? "alert" : "check-circle"} size={22} /><span>{t(stale ? "ov.lead_stale" : "ov.lead_clear")}</span></>}
       </div>
-      {ov.rows.length > 0 && <WeekBars rows={ov.rows} />}
+      {needs.length > 0 && (
+        <div class="digest-chips">
+          {needs.slice(0, 4).map((r) => (
+            <button key={id(r)} class="chip warn" title={needWhy(r).hint} onClick={() => go("reviews", id(r))}>
+              <span class={`state-dot ${r.status === "failed" ? "bad" : "warn"}`} /><b class="mono">{short(r.key)}</b><span class="ellipsis">{needWhy(r).text}</span>
+            </button>
+          ))}
+          {needs.length > 4 && <button class="chip" onClick={() => go("reviews", "__filter:needs")}>{t("ov.more_needs", { n: needs.length - 4 })}</button>}
+        </div>
+      )}
+      <WeekBars rows={ov.rows} />
     </section>
   );
 }
 
-/** Seven columns, one per day: reviews Nod approved (green) under the ones it only commented on (amber). */
+/** Seven columns, one per day: reviews Nod approved (green) under the ones it only commented on (amber); the legend
+ *  carries the week's totals. */
 function WeekBars({ rows }: { rows: Row[] }) {
   const d = daily(rows, 7);
   const max = Math.max(1, ...d.map((x) => x.approved + x.commented));
+  const ok = d.reduce((a, x) => a + x.approved, 0), no = d.reduce((a, x) => a + x.commented, 0);
   // "周一" / "Mon", not the one-letter form: a lone "一" reads as a dash
   const wd = (ts: number) => new Date(ts * 1000).toLocaleDateString(lang(), { weekday: "short" });
   return (
@@ -233,12 +170,13 @@ function WeekBars({ rows }: { rows: Row[] }) {
               {x.approved > 0 && <span class="seg good" style={{ height: `${(x.approved / max) * 100}%` }} />}
               {x.approved + x.commented === 0 && <span class="seg none" />}
             </div>
-            <span class={`week-day${i === d.length - 1 ? " today" : ""}`}>{wd(x.day)}</span>
+            <span class={`week-day${i === d.length - 1 ? " today" : ""}`}>{i === d.length - 1 ? t("day.today") : wd(x.day)}</span>
           </div>
         ))}
       </div>
       <figcaption class="week-legend">
-        <span><i class="good" />{t("ov.legend_ok")}</span><span><i class="warn" />{t("ov.legend_no")}</span>
+        <span title={t("ov.legend_ok")}><i class="good" />{t("ov.legend_ok_n", { n: ok })}</span>
+        <span title={t("ov.legend_no")}><i class="warn" />{t("ov.legend_no_n", { n: no })}</span>
       </figcaption>
     </figure>
   );
@@ -247,18 +185,27 @@ function WeekBars({ rows }: { rows: Row[] }) {
 const pct = (a: number, b: number) => (b > 0 ? `${Math.round((a / b) * 100)}%` : "—");
 
 /** How the engine comparison is shown, kept on this computer: which engines, in what order, and from when on the
- *  reviews count (0 = all of them; a reset only moves this, no review is deleted). */
-interface ComparePrefs { order: string[]; hidden: string[]; since: number }
+ *  reviews count — for all of them (`since`), one engine (`resets[engine]`) or one model (`resets[engine|model]`);
+ *  0 / missing = all reviews. A reset only moves these, no review is deleted. */
+interface ComparePrefs { order: string[]; hidden: string[]; since: number; resets: Record<string, number> }
 const PREFS_KEY = "nod.engineCompare";
 function loadPrefs(): ComparePrefs {
   try {
     const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
-    return { order: Array.isArray(p.order) ? p.order : [], hidden: Array.isArray(p.hidden) ? p.hidden : [], since: Number(p.since) || 0 };
-  } catch { return { order: [], hidden: [], since: 0 }; }
+    const resets = p.resets && typeof p.resets === "object" ? Object.fromEntries(Object.entries(p.resets).filter(([, v]) => Number(v) > 0).map(([k, v]) => [k, Number(v)])) : {};
+    return { order: Array.isArray(p.order) ? p.order : [], hidden: Array.isArray(p.hidden) ? p.hidden : [], since: Number(p.since) || 0, resets };
+  } catch { return { order: [], hidden: [], since: 0, resets: {} }; }
 }
 function savePrefs(p: ComparePrefs) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* not kept */ }
 }
+const modelKey = (engine: string, model: string) => `${engine}|${model}`;
+/** From when on the reviews of `engine` with `model` count: the latest of the resets that cover it. */
+const cutoff = (p: ComparePrefs) => (engine: string, model: string) =>
+  Math.max(p.since, p.resets[engine] ?? 0, p.resets[modelKey(engine, model)] ?? 0);
+/** Whether the stats of `engine`, or of any of its models, were cleared after the last reset of everything. */
+const wasCleared = (p: ComparePrefs, engine: string) =>
+  Object.entries(p.resets).some(([k, at]) => (k === engine || k.startsWith(`${engine}|`)) && at > p.since);
 /** Engines in the order picked; ones not placed yet keep their own order after them. */
 function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
   const at = (x: T) => { const i = order.indexOf(id(x)); return i < 0 ? order.length + items.indexOf(x) : i; };
@@ -266,36 +213,81 @@ function ordered<T>(items: T[], id: (x: T) => string, order: string[]): T[] {
 }
 const dateOf = (ts: number) => new Date(ts * 1000).toLocaleDateString(lang(), { month: "long", day: "numeric" });
 
-/** Side-by-side quality comparison across AI engines based on historical review outcomes. */
+/** A model as people know it: the name its engine's model list gives it (an API engine's table, or the list last
+ *  synced from the engine), or its id; "" = the engine's default. */
+function useModelName(engines: string[]) {
+  const { draft } = useStore();
+  const [listed, setListed] = useState<Record<string, ApiModel[]>>({});
+  const want = engines.filter((e) => !(e in listed)).join(",");
+  useEffect(() => {
+    if (!want) return;
+    let live = true;
+    Promise.all(want.split(",").map((e) => api.engineModelsCached(e).then((l) => [e, l?.models ?? []] as const).catch(() => [e, []] as const)))
+      .then((got) => { if (live) setListed((x) => ({ ...x, ...Object.fromEntries(got) })); });
+    return () => { live = false; };
+  }, [want]);
+  const names = new Map<string, string>();
+  for (const [e, ms] of Object.entries(listed)) for (const m of ms) if (m.name) names.set(modelKey(e, m.id), m.name);
+  for (const a of [draft.review.api, ...((draft.review.apis ?? []) as ApiEndpoint[])] as (ApiEndpoint | undefined)[]) {
+    const engine = !a ? "" : a === draft.review.api ? "api" : `api:${a.id}`;
+    for (const m of a?.models ?? []) if (m.name) names.set(modelKey(engine, m.id), m.name);
+  }
+  return (engine: string, model: string) => (model ? names.get(modelKey(engine, model)) ?? model : t("ov.eng.default_model"));
+}
+
+/** A line with nothing counted yet (a model whose stats were just cleared). */
+const emptyMetric = (engine: string, model: string): EngineMetric => ({
+  engine, model, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0, sev: { high: 0, medium: 0, low: 0, nit: 0 },
+  ownFindings: 0, oldFindings: 0, followUps: 0, fixed: 0, heldSettled: 0, overridden: 0,
+});
+
+/** Side-by-side quality comparison across AI engines based on historical review outcomes; an engine that reviewed
+ *  with more than one model also shows each model under it. */
 function EngineComparison() {
   const { ov, catalog, go } = useStore();
   const [prefs, setPrefs] = useState(loadPrefs);
   const [managing, setManaging] = useState(false);
+  // the line whose failures are shown under it: the engine, or modelKey(engine, model) for one of its models
+  const [why, setWhy] = useState<string | null>(null);
   const everything = engineMetrics(ov.rows);
+  const modelName = useModelName(everything.map((m) => m.engine));
   if (everything.length === 0) return null;
-  const counted = prefs.since ? engineMetrics(ov.rows, prefs.since) : everything;
-  const metrics = ordered(counted, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
+  const from = cutoff(prefs);
+  const counted = engineMetrics(ov.rows, from);
+  const byModel = engineMetrics(ov.rows, from, true);
+  const allModels = engineMetrics(ov.rows, 0, true);
+  // an engine whose stats were cleared (as a whole or model by model) keeps its line (empty, with the date) until new reviews come in; only "hide"
+  // takes a line away
+  const kept = everything.map((m) => counted.find((x) => x.engine === m.engine) ?? (wasCleared(prefs, m.engine) ? emptyMetric(m.engine, "") : null))
+    .filter((m): m is EngineMetric => !!m);
+  const metrics = ordered(kept, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
   const plugin = (pid: string) => catalog.find((p) => p.id === pid);
   const hiddenN = everything.filter((m) => prefs.hidden.includes(m.engine)).length;
+  const anyReset = prefs.since > 0 || Object.keys(prefs.resets).length > 0;
   return (
     <section class="block">
       <header class="block-head">
         <div class="block-title-row">
           <h2 class="block-title">{t("ov.engines_title")}</h2>
-          <span class="block-count">{metrics.length}</span>
         </div>
         <span class="engine-tools">
-          <span class="muted small">{prefs.since ? t("ov.eng.since", { d: dateOf(prefs.since) }) : t("ov.engines_sub")}</span>
-          <button class="link small" onClick={() => setManaging(true)}>{t("ov.eng.manage")}</button>
+          {prefs.since > 0 && <span class="muted small">{t("ov.eng.since_short", { d: dateOf(prefs.since) })}</span>}
+          <button class="icon-btn" aria-label={t("ov.eng.manage_title")} title={t("ov.eng.manage_title")} onClick={() => setManaging(true)}><Icon name="settings" size={15} /></button>
         </span>
       </header>
-      {managing && <ManageEngines all={everything.map((m) => m.engine)} prefs={prefs} plugin={plugin}
+      {managing && <ManageEngines all={everything.map((m) => m.engine)} models={allModels} modelName={modelName} prefs={prefs} plugin={plugin}
         onClose={(p) => { setManaging(false); if (p) { setPrefs(p); savePrefs(p); } }} />}
       {metrics.length === 0 ? (
         <div class="engine-card engine-empty muted small">
-          {prefs.since && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(prefs.since) }) : t("ov.eng.all_hidden", { n: hiddenN })}
+          {anyReset && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(Math.max(prefs.since, ...Object.values(prefs.resets))) }) : t("ov.eng.all_hidden", { n: hiddenN })}
         </div>
-      ) : <div class="engine-card">
+      ) : <div class="engine-card" onKeyDown={(e) => {
+        if (e.key !== "Escape" || !why) return;
+        e.preventDefault(); e.stopPropagation();
+        // focus may sit in the list that is about to go: hand it back to the button that opened it
+        (e.currentTarget.querySelector('.engine-fail[aria-expanded="true"]') as HTMLElement | null)?.focus();
+        setWhy(null);
+      }}>
         <div class="engine-row engine-head">
           <span>{t("ov.eng.col_engine")}</span>
           <span>{t("ov.eng.col_volume")}</span>
@@ -304,21 +296,45 @@ function EngineComparison() {
           <span title={t("ov.eng.tip_override")}>{t("ov.eng.col_override")}</span>
           <span title={t("ov.eng.tip_findings")}>{t("ov.eng.col_findings")}</span>
         </div>
-        {metrics.map((m) => <EngineRow key={m.engine} m={m} p={plugin(m.engine)} onClick={() => go("reviews", `__engine:${m.engine}`)} />)}
+        {metrics.map((m) => {
+          // every model the engine reviewed with, also one whose stats were just cleared (shown empty, with the date)
+          const models = allModels.filter((x) => x.engine === m.engine)
+            .map((x) => byModel.find((y) => y.engine === x.engine && y.model === x.model) ?? emptyMetric(x.engine, x.model ?? ""));
+          const since = Math.max(prefs.since, prefs.resets[m.engine] ?? 0);
+          const reasons = (k: string, model?: string) => why === k &&
+            <FailureReasons groups={failureReasons(ov.rows, m.engine, model, from)} onPr={(pr) => go("reviews", pr)} />;
+          return <Fragment key={m.engine}>
+            <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)}
+              whyOpen={why === m.engine} onWhy={() => setWhy((w) => (w === m.engine ? null : m.engine))} />
+            {reasons(m.engine)}
+            {/* one line per model only when there is more than one to compare */}
+            {models.length > 1 && models.map((x) => {
+              const k = modelKey(x.engine, x.model ?? "");
+              const own = prefs.resets[k] ?? 0;
+              return <Fragment key={k}>
+                <EngineRow m={x} label={modelName(x.engine, x.model ?? "")} since={own > since ? own : 0}
+                  onClick={() => go("reviews", `__engine:${m.engine}`)} whyOpen={why === k} onWhy={() => setWhy((w) => (w === k ? null : k))} />
+                {reasons(k, x.model ?? "")}
+              </Fragment>;
+            })}
+          </Fragment>;
+        })}
       </div>}
     </section>
   );
 }
 
 /** Which engines the comparison shows and in what order (drag, or the arrow keys on the handle), and from when on it
- *  counts. Nothing changes until it is saved. */
-function ManageEngines({ all, prefs, plugin, onClose }: {
-  all: string[]; prefs: ComparePrefs; plugin: (id: string) => { name: string; icon: string } | undefined;
+ *  counts: for everything, one engine or one model. Nothing changes until it is saved. */
+function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
+  all: string[]; models: EngineMetric[]; modelName: (engine: string, model: string) => string;
+  prefs: ComparePrefs; plugin: (id: string) => { name: string; icon: string } | undefined;
   onClose: (p: ComparePrefs | null) => void;
 }) {
   const [order, setOrder] = useState(() => ordered(all, (x) => x, prefs.order));
   const [hidden, setHidden] = useState(prefs.hidden.filter((x) => all.includes(x)));
   const [since, setSince] = useState(prefs.since);
+  const [resets, setResets] = useState(prefs.resets);
   const [dragging, setDragging] = useState<string | null>(null);
   const move = (id: string, to: number) => setOrder((o) => {
     const from = o.indexOf(id);
@@ -326,16 +342,30 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
     const n = [...o]; n.splice(from, 1); n.splice(to, 0, id); return n;
   });
   const name = (id: string) => plugin(id)?.name ?? id;
+  const now = () => Math.floor(Date.now() / 1000);
+  const toggle = (key: string) => setResets((r) => {
+    const n = { ...r };
+    if (n[key]) delete n[key]; else n[key] = now();
+    return n;
+  });
+  /** "Clear stats", or when cleared, from when on it counts and "Restore". */
+  const reset = (k: string, x: string) => resets[k]
+    ? <span class="manage-reset"><span class="muted small">{t("ov.eng.cleared", { d: dateOf(resets[k]) })}</span>
+        <button class="link small" onClick={() => toggle(k)}>{t("ov.eng.undo")}</button></span>
+    : <button class="link small manage-clear" aria-label={t("ov.eng.clear_x", { x })} onClick={() => toggle(k)}>{t("ov.eng.clear")}</button>;
   return (
     <Dialog title={t("ov.eng.manage_title")} onClose={() => onClose(null)}
       footer={<>
         <Button kind="quiet" onClick={() => onClose(null)}>{t("btn.cancel")}</Button>
-        <Button kind="primary" onClick={() => onClose({ order, hidden, since })}>{t("btn.save")}</Button>
+        <Button kind="primary" onClick={() => onClose({ order, hidden, since, resets })}>{t("btn.save")}</Button>
       </>}>
       <p class="muted small manage-help">{t("ov.eng.manage_help")}</p>
       <ol class="manage-list">
-        {order.map((id, i) => (
+        {order.map((id, i) => {
+          const own = models.filter((m) => m.engine === id);
+          return (
           <li key={id} data-id={id} class={`manage-item${dragging === id ? " dragging" : ""}${hidden.includes(id) ? " off" : ""}`}>
+            <div class="manage-main">
             {/* pointer events, not HTML drag and drop: the webview's own file drop handling swallows the latter on Windows */}
             <button class="manage-grip" aria-label={t("ov.eng.move", { x: name(id) })} title={t("ov.eng.move_tip")}
               onPointerDown={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); setDragging(id); }}
@@ -356,10 +386,20 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
               }}><Icon name="grip" size={16} /></button>
             <Tile icon={plugin(id)?.icon ?? "plugin"} size={20} />
             <span class="grow ellipsis">{name(id)}</span>
+            {reset(id, name(id))}
             <Switch on={!hidden.includes(id)} label={t("ov.eng.show", { x: name(id) })}
               onChange={(on) => setHidden((h) => on ? h.filter((x) => x !== id) : [...h, id])} />
+            </div>
+            {own.length > 1 && <ul class="manage-models">
+              {own.map((m) => {
+                const k = modelKey(id, m.model ?? "");
+                const label = modelName(id, m.model ?? "");
+                return <li key={k}><span class="grow ellipsis">{label}</span><span class="muted small">{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>{reset(k, `${name(id)} · ${label}`)}</li>;
+              })}
+            </ul>}
           </li>
-        ))}
+          );
+        })}
       </ol>
       <div class="manage-data">
         <div class="grow">
@@ -370,13 +410,18 @@ function ManageEngines({ all, prefs, plugin, onClose }: {
         </div>
         {since
           ? <Button small onClick={() => setSince(0)}>{t("ov.eng.restore")}</Button>
-          : <Button small kind="danger" icon="refresh" onClick={() => setSince(Math.floor(Date.now() / 1000))}>{t("ov.eng.reset")}</Button>}
+          : <Button small kind="danger" icon="refresh" onClick={() => setSince(now())}>{t("ov.eng.reset")}</Button>}
       </div>
     </Dialog>
   );
 }
 
-function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; icon: string }; onClick: () => void }) {
+/** One engine — or, with `label`, one of its models, drawn under it. `since`: counted only from then (a reset of this
+ *  line alone). */
+function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
+  m: EngineMetric; p?: { name: string; icon: string }; label?: string; since?: number; onClick: () => void;
+  whyOpen: boolean; onWhy: () => void;
+}) {
   const decided = m.approved + m.commented;
   const avg = m.rounds > 0 ? (m.ownFindings / m.rounds).toFixed(1) : "—";
   const fixRatio = m.followUps > 0 ? m.fixed / m.followUps : null;
@@ -386,26 +431,34 @@ function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; ico
   const ovTone = ovRatio === null ? "" : ovRatio >= 0.35 ? " bad" : ovRatio >= 0.15 ? " warn" : " good";
   const totalOwn = Math.max(1, m.ownFindings);
   return (
-    <button class="engine-row" onClick={onClick}>
+    // The whole line opens the engine's reviews; the name is that same action as a real button, for the keyboard, and
+    // the failure count beside it is a button of its own (a button cannot hold another).
+    <div class={`engine-row${label !== undefined ? " engine-model" : ""}${whyOpen ? " why-open" : ""}`} onClick={onClick}>
       <span class="engine-name">
-        <Tile icon={p?.icon ?? "plugin"} size={20} />
-        <span class="ellipsis">{p?.name ?? m.engine}</span>
-        {m.failed > 0 && <span class="engine-fail">{t("ov.eng.failed", { n: m.failed })}</span>}
+        {label === undefined && <Tile icon={p?.icon ?? "plugin"} size={20} />}
+        {/* failures sit under the name like the other cells' second line, so every row has the same shape */}
+        <span class="engine-who">
+          <button class="engine-open ellipsis" title={label} onClick={(e) => { e.stopPropagation(); onClick(); }}>{label ?? p?.name ?? m.engine}</button>
+          {m.failed > 0 && <button class="engine-fail" aria-expanded={whyOpen} onClick={(e) => { e.stopPropagation(); onWhy(); }}>
+            {t("ov.eng.failed", { n: m.failed })}<Icon name="chevron" size={12} />
+          </button>}
+          {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
+        </span>
       </span>
-      <span class="engine-cell muted">{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
-      <span class="engine-cell" title={t("ov.eng.tip_approve")}>
+      <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
+      <span class="engine-cell" data-label={t("ov.eng.col_approve")} title={t("ov.eng.tip_approve")}>
         <b>{pct(m.approved, decided)}</b>
         {decided > 0 && <span class="engine-sub">{m.approved}/{decided}</span>}
       </span>
-      <span class={`engine-cell${fixTone}`} title={t("ov.eng.tip_fix")}>
+      <span class={`engine-cell${fixTone}`} data-label={t("ov.eng.col_fix")} title={t("ov.eng.tip_fix")}>
         <b>{pct(m.fixed, m.followUps)}</b>
         {m.followUps > 0 && <span class="engine-sub">{m.fixed}/{m.followUps}</span>}
       </span>
-      <span class={`engine-cell${ovTone}`} title={t("ov.eng.tip_override")}>
+      <span class={`engine-cell${ovTone}`} data-label={t("ov.eng.col_override")} title={t("ov.eng.tip_override")}>
         <b>{pct(overridden, m.heldSettled)}</b>
         {m.heldSettled > 0 && <span class="engine-sub">{t("ov.eng.by_direct", { n: overridden, of: m.heldSettled })}</span>}
       </span>
-      <span class="engine-cell engine-find" title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? ` · ${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
+      <span class="engine-cell engine-find" data-label={t("ov.eng.col_findings")} title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? ` · ${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
         <span class="engine-find-top">
           <b>{avg}</b>
           {m.oldFindings > 0 && <span class="engine-sub">{t("ov.eng.old_noise", { n: m.oldFindings })}</span>}
@@ -416,6 +469,58 @@ function EngineRow({ m, p, onClick }: { m: EngineMetric; p?: { name: string; ico
             : <i class="none" />}
         </span>
       </span>
-    </button>
+    </div>
+  );
+}
+
+/** Why one line failed, under it: one row per kind of trouble (a short fixed list, however many messages there were),
+ *  the most frequent first; four at most, the rest behind "+N more kinds". */
+function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? groups : groups.slice(0, 4);
+  // "+N more kinds" goes away once pressed: the keyboard goes on to the first kind it brought in
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (all) (list.current?.querySelectorAll(":scope > ul > li")[4]?.querySelector("button") as HTMLElement | null)?.focus(); }, [all]);
+  return (
+    <div class="engine-why" ref={list}>
+      <ul>{shown.map((g) => <FailureLine key={g.cause} g={g} onPr={onPr} />)}</ul>
+      {shown.length < groups.length &&
+        <button class="link small engine-why-rest" onClick={() => setAll(true)}>{t("ov.eng.why_kinds", { n: groups.length - shown.length })}</button>}
+    </div>
+  );
+}
+
+/** One kind: what it is, how often and when last, the PRs (three, the rest behind "+N more"), and what the engine
+ *  said the last time, in two lines (pressed: all of it); every distinct message, when there were several, behind
+ *  their count. */
+function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void }) {
+  const [allPrs, setAllPrs] = useState(false);
+  const [texts, setTexts] = useState(false);
+  const [full, setFull] = useState(false);
+  const prs = allPrs ? g.prs : g.prs.slice(0, 3);
+  // "+N more" goes away once pressed: keep the keyboard where it was, on the first PR it brought in
+  const meta = useRef<HTMLParagraphElement>(null);
+  useEffect(() => { if (allPrs) (meta.current?.querySelectorAll("button")[3] as HTMLElement | undefined)?.focus(); }, [allPrs]);
+  const latest = g.latest;
+  return (
+    <li>
+      <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
+      <div class="engine-why-body">
+        <p class="engine-why-cause">{t(`ov.eng.cause.${g.cause}` as "ov.eng.cause.other")}</p>
+        <p class="engine-why-meta" ref={meta}>
+          <span>{ago(g.last)}</span>
+          {prs.map((pr) => (
+            <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
+          ))}
+          {!allPrs && g.prs.length > 3 && <button class="link small engine-why-more" onClick={() => setAllPrs(true)}>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</button>}
+          {g.texts.length > 1 && <button class="link small engine-why-more" aria-expanded={texts} onClick={() => setTexts((x) => !x)}>{t("ov.eng.why_texts", { n: g.texts.length })}</button>}
+        </p>
+        {texts
+          ? <ul class="engine-why-texts">{g.texts.map((x) => <li key={x.text}><span class="engine-why-tn">{t("ov.eng.why_n", { n: x.count })}</span><span class="engine-why-text">{x.text || t("ov.eng.why_none")}</span></li>)}</ul>
+          : <button class={`engine-why-text engine-why-latest${full ? "" : " clamp"}`} aria-expanded={full} onClick={() => setFull((x) => !x)}>
+              {latest || t("ov.eng.why_none")}
+            </button>}
+      </div>
+    </li>
   );
 }

@@ -7,7 +7,7 @@ with a detail pane). What we took and why:
 
 | Reference | Taken | Why |
 |---|---|---|
-| Linear | 13 px base text, neutral greys, colour only for state, list + detail split | Review history is scanned, not read |
+| Linear | 13 px base text (shown at 115 %), neutral greys, colour only for state, list + detail split | Review history is scanned, not read |
 | Raycast | Grouped settings with one-line descriptions, toggles on the right | Plugin settings are many small choices |
 | Tailscale | Home screen answers "is it working?" first, with the fix next to the problem | That is the first question every time |
 | GitHub Desktop | Sidebar of places, detail pane, platform-native window chrome | Familiar to the audience |
@@ -68,45 +68,9 @@ with a detail pane). What we took and why:
 
 ## Tokens
 
-Defined once in `ui/styles.css` as CSS variables, with light and dark values; the user can follow the system or force a
-theme. The look: quiet, modern and soft — close to the AI clients people use daily (ChatGPT, Doubao) — with no hard
-lines and no pure black.
-
-| Token | Light | Dark | Use |
-|---|---|---|---|
-| `--surface` | `#ffffff` | `#1d1f22` | cards, panes, inputs |
-| `--bg` | `#fafbfc` | `#141517` | content |
-| `--sidebar` | `#f6f7f9` | `#191a1d` | sidebar |
-| `--surface-2` / `-3` | `#f1f3f6` / `#ebedf2` | `#222328` / `#27282d` | hover / pressed, segmented track |
-| `--raised` | `#ffffff` | `#2d2f34` | selected and current items, lifted by a shadow |
-| `--border` / `-strong` | 6 % / 12 % of the text colour | 6 % / 12 % white | hairline dividers / the ring of inputs |
-| `--text` / `-2` / `-3` | `#1d2129` / `#4e5969` / `#5f6673` | `#e8e9ed` / `#a9aeb8` / `#8f949e` | all ≥ 4.5:1 |
-| `--accent` | `#165dff` (hover `#4080ff`, pressed `#0e42d2`, as text `#0e42d2`) | `#165dff` (as text `#6aa1ff`) | primary action, links |
-| `--good` `--warn` `--bad` | `#007a33` `#a34700` `#cb2634` on light tints | `#3dd68c` `#ffb65d` `#ff8a8a` | state only |
-| `--good-fill` `--warn-fill` `--bad-fill` | `#23c16b` `#ff9a2e` `#f2555a` | same as the text shades | chart bars and legends (the text shades are too dark for a shape) |
-
-- **Neutrals**: one cool grey (HSL 222°); neighbouring layers differ by 1.5–2 % lightness, so surfaces separate by
-  tone and shadow rather than by lines.
-- **Elevation instead of borders and highlights**: cards, lists and choices float on `--shadow-card` (a 4 % ring plus
-  a soft drop); the selected or current item (sidebar, plugin list, review list, setup step, segmented control) is
-  lifted on `--raised` with `--shadow-raise` instead of being tinted. Inputs have a 12 % ring and a blue focus halo.
-- **Type**: [Inter](https://rsms.me/inter/) for Latin letters and digits and Source Han Sans (as Noto Sans SC) for
-  Chinese, both variable and bundled with the app (Chinese is split by character ranges and only the ranges in use are
-  loaded). 13 px base, 12 px secondary, 15/20 px headings. Weights 400/500/600; in dark mode every weight is one step
-  lighter (350/400/500), since light text on dark reads heavier. Digits that count or change are tabular (not the whole
-  page: Inter's tabular figures also widen the hyphen). Icons inside running text sit 1/8 em lower. Paragraphs use
-  `text-wrap: pretty` and headings `balance`, so no line ends with a lone character.
-- **Spacing**: 4 px grid — 4, 8, 12, 16, 20, 24, 32.
-- **Radius**: 6 px controls and badges, 8 px tiles and segmented tracks, 10 px cards, 999 px pills.
-- **Icons**: 16 px line icons, 1.75 px stroke, `currentColor`. Plugin tiles are the product's initial in its brand
-  colour on a light tint of it (12 % in light, 20 % in dark) with a thin ring; near-black brands (GitHub, Webhook) use
-  the neutral surface. No third-party logos are bundled.
-- **Motion**: 120 ms ease-out for hover and expand, 200 ms for panes and dialogs. Buttons, switches and choices
-  shrink slightly when pressed and spring back (an overshooting curve); success messages leave after 2.5 s. None of it
-  when the system asks for reduced motion.
-- **States**: every async action shows progress in place (button label → spinner), success briefly, errors inline next
-  to the control with the fix.
-- **Density**: list rows 52 px, controls 30 px, the window works from 760 × 520.
+Colours, type, spacing, radius, elevation and motion are in [`DESIGN.md`](../DESIGN.md) at the repository root (the
+[DESIGN.md format](https://github.com/google-labs-code/design.md), which design tools and coding agents read); the values
+themselves live in `ui/styles.css`.
 
 ## Writing
 

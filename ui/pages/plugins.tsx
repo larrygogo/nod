@@ -3,10 +3,12 @@
 // (catalog), so a third-party plugin gets the same settings UI as a built-in one.
 import { Fragment, type JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { accounts, activeChannels, api, apiNamePath, enabledEngines, engineOn, getPath, setEngineOn, setPath, type Account, type ApiEndpoint, type ApiModel, type Check, type Config, type FeishuWho, type Field, type Plugin } from "../api";
+import { accounts, activeChannels, api, apiNamePath, enabledEngines, engineOn, getPath, hasAvatar, poolOf, setEngineOn, setPath, type Account, type ApiEndpoint, type ApiModel, type Avatar, type Check, type Config, type FeishuWho, type Field, type Plugin } from "../api";
 import { healthOf, recordHealth, usePluginHealth } from "../health";
 import { useStore } from "../store";
 import { MODEL_FIELDS, ModelPicker } from "../components/engine-choice";
+import { ModelPool, WeightInput, chanceOf, savePool } from "../components/model-pool";
+import { AvatarEditor } from "../components/avatar-editor";
 import { GithubSignIn } from "../components/github-signin";
 import { Icon, Tile } from "../icons";
 import { t } from "../i18n";
@@ -18,12 +20,14 @@ import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, err
 function FieldInput({ f, value, onChange, secretName }: {
   f: Field; value: unknown; onChange: (v: unknown) => void; secretName?: string;
 }) {
-  const { loaded, cleared, setCleared } = useStore();
+  const { loaded, draft, cleared, setCleared } = useStore();
   if (f.kind === "bool") return <Switch on={!!value} onChange={onChange} label={f.label} />;
   if (f.kind === "select") return <Select value={String(value ?? "")} options={f.options} onChange={onChange} />;
-  const saved = !!(f.secret && secretName && loaded.secrets[secretName]);
-  const clearing = !!secretName && cleared.includes(secretName);
-  const placeholder = clearing ? t("pl.will_clear") : saved ? t("pl.saved_secret") : f.placeholder;
+  const state = f.secret && secretName ? secretState(loaded, draft, cleared, secretName) : "none";
+  // a key whose address changed is dropped on save (see `secretTarget`): show it as gone, not as saved
+  const saved = state === "saved" || state === "clearing";
+  const clearing = state === "clearing";
+  const placeholder = clearing ? t("pl.will_clear") : saved ? t("pl.saved_secret") : state === "moved" ? t("pl.secret_moved") : f.placeholder;
   const typed = (v: string) => { if (clearing) setCleared(secretName!, false); onChange(f.kind === "number" ? Number(v) : v); };
   const input = f.kind === "password"
     ? <SecretInput value={String(value ?? "")} placeholder={placeholder} onInput={typed} address={isAddress(f)} />
@@ -54,8 +58,7 @@ function Fields({ fields, get, set, secretName, fold, custom }: {
       {fs.map((f) => custom?.(f) ?? (f.kind === "bool" ? (
         <div key={f.key} class="field-switch">
           <div class="field-switch-text">
-            <span class="field-label">{f.label}</span>
-            {f.help && <span class="muted small">{f.help}</span>}
+            <span class="field-label title-line">{f.label}{f.help && <InfoTip text={f.help} />}</span>
           </div>
           <FieldInput f={f} value={get(f.key)} onChange={(v) => set(f.key, v)} secretName={secretName(f.key)} />
         </div>
@@ -63,7 +66,8 @@ function Fields({ fields, get, set, secretName, fold, custom }: {
         <label key={f.key} class="field">
           <span class="field-label">{f.label}</span>
           <FieldInput f={f} value={get(f.key)} onChange={(v) => set(f.key, v)} secretName={secretName(f.key)} />
-          {f.help && <span class="muted small">{f.help}</span>}
+          {/* after the input: a label's click goes to its first control, which must stay the input */}
+          {f.help && <InfoTip text={f.help} />}
         </label>
       )))}
     </div>
@@ -102,8 +106,10 @@ function Checks({ checks }: { checks: Check[] }) {
 }
 
 /** The right-hand pane for one plugin: what it is, what it can do, its settings and its self-test. */
-function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, account, accountTitle, health, namesUser }: {
-  p: Plugin; sub?: string; status?: preact.ComponentChildren; control?: preact.ComponentChildren; children?: preact.ComponentChildren; account?: preact.ComponentChildren; accountTitle?: string;
+function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, account, accountTitle, health, namesUser, onAvatar }: {
+  p: Plugin;
+  /** the picture can be changed (an API engine): clicking it opens the picture editor */
+  onAvatar?: () => void; sub?: string; status?: preact.ComponentChildren; control?: preact.ComponentChildren; children?: preact.ComponentChildren; account?: preact.ComponentChildren; accountTitle?: string;
   onCheck?: () => Promise<Check[] | string>; testLabel?: string; extra?: preact.ComponentChildren;
   /** what the page found when it opened (saved settings, no model call), shown until the user runs a check */
   health?: Check[];
@@ -119,7 +125,10 @@ function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, ac
     <article class="pane">
       <div class="pane-hero">
         <header class="pane-head">
-          <Tile icon={p.icon} size={40} />
+          {onAvatar
+            ? <button class="avatar-btn" aria-label={t("av.edit")} title={t("av.edit")} onClick={() => onAvatar()}>
+                <Tile icon={p.icon} size={40} /><span class="avatar-badge"><Icon name="camera" size={12} /></span></button>
+            : <Tile icon={p.icon} size={40} />}
           <div class="grow">
             <h2>{p.name} {!p.builtin && <Badge tone="info">{t("pl.third")}</Badge>}</h2>
             {status && <div class="pane-status">{status}</div>}
@@ -133,7 +142,6 @@ function Pane({ p, sub, status, control, children, onCheck, testLabel, extra, ac
       {trouble && <section class="pane-card pane-trouble"><Checks checks={result as Check[]} /></section>}
       {account && <section class="pane-card"><h3>{accountTitle ?? t("gh.account")}</h3>{account}</section>}
       <section class="pane-card">
-        <h3>{t("pl.settings")}</h3>
         {children || <p class="muted">{t("pl.no_settings")}</p>}
       </section>
       {(onCheck || p.help_url) && (
@@ -173,16 +181,17 @@ function Item({ icon, name, sub, state, selected, onClick }: {
   );
 }
 
-const On = ({ on }: { on: boolean }) => <span class={`onoff${on ? " on" : ""}`}>{on ? t("pl.enabled") : t("pl.disabled")}</span>;
+/** Switched on: a green dot (the words are its name for screen readers and the tooltip); off: nothing. */
+const On = ({ on }: { on: boolean }) => <span class={`onoff${on ? " on" : ""}`} role="img" aria-label={on ? t("pl.enabled") : t("pl.disabled")} title={on ? t("pl.enabled") : t("pl.disabled")} />;
 
 /** The fields a plugin needs filled in that are still empty (a secret kept in the keychain counts as filled). */
-function missingFields(p: Plugin, get: (k: string) => unknown, secretName: (k: string) => string, secrets: Record<string, boolean>, cleared: string[]): Field[] {
+function missingFields(p: Plugin, get: (k: string) => unknown, secretName: (k: string) => string, kept: (name: string) => boolean): Field[] {
   return p.fields.filter((f) => {
     if (f.optional || f.kind === "bool" || f.kind === "select") return false;
     const v = get(f.key);
     if (v != null && String(v).trim() !== "") return false;
     const sn = secretName(f.key);
-    return !(f.secret && sn && secrets[sn] && !cleared.includes(sn));
+    return !(f.secret && sn && kept(sn));
   });
 }
 
@@ -192,7 +201,7 @@ function SetupState({ missing, health }: { missing: Field[]; health: "bad" | "wa
   if (health) return <span class={`setup-state ${health}`}>{t(health === "bad" ? "pl.broken" : "pl.attention")}</span>;
   return missing.length
     ? <span class="setup-state warn" title={t("pl.missing", { f: missing.map((f) => f.label).join(t("ov.broken_join")) })}>{t("pl.unset")}</span>
-    : <span class="setup-state">{t("pl.set_up")}</span>;
+    : null;
 }
 
 /** A new extra API endpoint's id: api2, api3, … not taken yet. */
@@ -208,7 +217,7 @@ function Group({ title, help, action, children }: {
 }) {
   return (
     <section class="pl-group">
-      <header title={help}><span>{title}</span>{action}</header>
+      {(title || action) && <header title={help}><span>{title}</span>{action}</header>}
       {children}
     </section>
   );
@@ -217,6 +226,32 @@ function Group({ title, help, action, children }: {
 /** Keychain name of a field: built-in fields use their config path; third-party plugin fields
  *  (`plugins.<name>.<key>`) are stored as `plugin.<name>.<key>`. */
 const pluginSecretName = (k: string) => (k.startsWith("plugins.") ? "plugin." + k.slice("plugins.".length) : k);
+
+/** What a stored secret belongs to, as the backend decides it (vault.rs `binding`): when this differs between the
+ *  draft and the saved settings, saving does not carry the secret over and deletes it from the keychain. */
+function secretTarget(c: Config, name: string): string {
+  const trim = (u?: string) => (u ?? "").replace(/\/+$/, "");
+  if (name === "review.api.key") return trim(c.review.api?.base_url);
+  const ep = name.match(/^review\.apis\.(.+)\.key$/);
+  if (ep) return trim(((c.review.apis ?? []) as ApiEndpoint[]).find((a) => a.id === ep[1])?.base_url);
+  if (name === "notify.webhook.secret") return c.notify.webhook?.url ?? "";
+  if (name === "notify.feishu.app_secret") return `${c.notify.feishu?.app_id ?? ""}|${c.notify.feishu?.domain ?? ""}`;
+  if (name === "notify.dingtalk.secret") return c.notify.dingtalk?.url ?? "";
+  const forge = name.match(/^forge\.([^.]+)\./);
+  if (forge) {
+    const a = accounts(c).find((x) => x.id === forge[1]);
+    return a ? `${a.kind}|${trim(a.url)}` : "";
+  }
+  return "";
+}
+
+/** A stored secret as the next save will treat it: none stored, kept, deleted on request, or dropped because what it
+ *  belongs to changed. */
+function secretState(loaded: { config: Config; secrets: Record<string, boolean> }, draft: Config, cleared: string[], name: string) {
+  if (!loaded.secrets[name]) return "none";
+  if (cleared.includes(name)) return "clearing";
+  return secretTarget(draft, name) === secretTarget(loaded.config, name) ? "saved" : "moved";
+}
 
 /** Older configurations have no [[forges]] (one implicit GitHub account): make it explicit before editing. */
 function materialize(c: Config) {
@@ -244,7 +279,8 @@ export function PluginsPage() {
     return m ? `review.apis.${apis[Number(m[1])]?.id ?? m[1]}.${m[2]}` : pluginSecretName(k);
   };
   const getDraft = (k: string) => getPath(draft, k);
-  const missingOf = (p: Plugin) => missingFields(p, getDraft, secretName, loaded.secrets, cleared);
+  const kept = (name: string) => secretState(loaded, draft, cleared, name) === "saved";
+  const missingOf = (p: Plugin) => missingFields(p, getDraft, secretName, kept);
   const channels = catalog.filter((p) => p.kind === "notify");
   const third = catalog.filter((p) => !p.builtin);
   const list = accounts(draft);
@@ -252,6 +288,7 @@ export function PluginsPage() {
   const rules = draft.review.per_repo ?? [];
   const [sel, setSel] = useState<string>(() => `forge:${list[0]?.id ?? ""}`);
   const [adding, setAdding] = useState(false);
+  const [editingAvatar, setEditingAvatar] = useState<string | null>(null);
   // narrow windows show either the list or the pane
   const [showPane, setShowPane] = useState(false);
   const pick = (id: string) => { setAdding(false); setSel(id); setShowPane(true); };
@@ -283,7 +320,7 @@ export function PluginsPage() {
 
   let pane: preact.ComponentChildren = null;
   // a personal access token is in use: typed in, or kept in the keychain and not being cleared
-  const tokenIn = (a: Account) => !!a.token || (!!loaded.secrets[`forge.${a.id}.token`] && !cleared.includes(`forge.${a.id}.token`));
+  const tokenIn = (a: Account) => !!a.token || kept(`forge.${a.id}.token`);
   if (adding) {
     pane = <AddAccount kinds={forgeKinds} taken={list.map((a) => a.id)} onDone={(id) => { setAdding(false); if (id) setSel(`forge:${id}`); }} />;
   } else if (current.startsWith("forge:")) {
@@ -314,10 +351,11 @@ export function PluginsPage() {
     const baseName = catalog.find((x) => x.id === "api")?.name ?? "";
     const prefix = namePath?.replace(/\.name$/, "");
     pane = p && (
-      <Pane key={p.id} p={p} sub={enabled ? t("pl.random_help") : undefined}
+      <Pane key={p.id} p={p} onAvatar={prefix ? () => setEditingAvatar(p.id) : undefined}
         status={<SetupState missing={missingOf(p)} health={healthOf(health[`engine:${p.id}`])} />}
         control={<>
-          {/* switched on apart from its settings: every engine that is on takes reviews, in random order */}
+          {/* switched on apart from its settings: every engine that is on takes reviews, drawn by weight */}
+          <InfoTip text={t("pl.random_help")} />
           <span title={isLast ? t("pl.last_engine") : undefined}>
             <Switch on={enabled} label={t("pl.enabled")} disabled={isLast} onChange={(v) => edit((c) => setEngineOn(c, p.id, v))} />
           </span>
@@ -333,12 +371,12 @@ export function PluginsPage() {
           : p.fields.length > 0 && <Fields fields={p.fields} get={getDraft} set={(k, v) => edit((c) => setPath(c, k, v))} secretName={secretName}
             custom={(f) => MODEL_FIELDS[f.key] ? (
               // a div, not a label: a label passes every click inside it (picking a model) on to its button
-              <div key={f.key} class="field">
-                <span class="field-label">{f.label}</span>
-                <ModelPicker engine={MODEL_FIELDS[f.key]} engineName={p.name} value={String(getDraft(f.key) ?? "")} onChange={(v) => edit((c) => setPath(c, f.key, v))} />
-              </div>) : undefined} />}
+              <ModelPool key={f.key} engine={MODEL_FIELDS[f.key]} engineName={p.name} />) : undefined} />}
       </Pane>
     );
+    if (p && prefix && editingAvatar === p.id) pane = <>{pane}
+      <AvatarEditor name={p.name} value={getPath(draft, `${prefix}.avatar`) as Avatar | undefined}
+        onClose={(a) => { setEditingAvatar(null); if (a !== undefined) edit((c) => setPath(c, `${prefix}.avatar`, a && hasAvatar(a) ? a : undefined)); }} /></>;
   } else if (current === "rules") {
     pane = <Rules engines={engines} />;
   } else if (current.startsWith("notify:")) {
@@ -365,12 +403,11 @@ export function PluginsPage() {
   return (
     <div class={`split plugins${showPane ? " has-sel" : ""}`}>
       <div class="split-list pl-list">
-        <header class="page-head"><h1>{t("pl.title")}</h1></header>
         <div class="scroll">
           <Group title={t("pl.forges")} action={<button class="icon-btn" title={t("pl.add_account")} aria-label={t("pl.add_account")} onClick={() => { setAdding(true); setShowPane(true); }}><Icon name="plus" /></button>}>
             {list.map((a) => {
               const p = forgeKinds.find((k) => k.id === a.kind);
-              return <Item key={`${a.id}|${a.kind}`} icon={p?.icon ?? "plugin"} name={p?.name ?? a.kind} sub={`${a.id}${hostOf(a) ? " · " + hostOf(a) : ""}`}
+              return <Item key={`${a.id}|${a.kind}`} icon={p?.icon ?? "plugin"} name={p?.name ?? a.kind} sub={list.length > 1 ? `${a.id}${hostOf(a) ? " · " + hostOf(a) : ""}` : hostOf(a)}
                 state={a.enabled ? flag(`forge:${a.id}`, <On on />) : <On on={false} />} selected={isSel(`forge:${a.id}`)} onClick={() => pick(`forge:${a.id}`)} />;
             })}
             {adding && <div class="pl-item selected"><span class="tile-icon small"><Icon name="plus" size={14} /></span><span class="pl-name">{t("pl.add_account")}</span></div>}
@@ -392,15 +429,15 @@ export function PluginsPage() {
                 selected={isSel(`engine:${p.id}`)} onClick={() => pick(`engine:${p.id}`)} />;
             })}
             <Item icon="rules" name={t("pl.per_repo")}
-              sub={rules.length ? rules.map((r) => `${r.repo || "…"} → ${name(r.engine)}`).join(", ") : t("pl.rules_none")}
+              sub={rules.length ? rules.map((r) => `${r.repo || "…"} → ${name(r.engine)}`).join(", ") : undefined}
               selected={isSel("rules")} onClick={() => pick("rules")} />
           </Group>
           <Group title={t("pl.channels")}>
-            {channels.map((p) => <Item key={p.id} icon={p.icon} name={p.name} sub={<SetupState missing={missingOf(p)} health={null} />} state={<On on={on.includes(p.id)} />}
+            {channels.map((p) => <Item key={p.id} icon={p.icon} name={p.name} sub={on.includes(p.id) ? <SetupState missing={missingOf(p)} health={null} /> : undefined} state={<On on={on.includes(p.id)} />}
               selected={isSel(`notify:${p.id}`)} onClick={() => pick(`notify:${p.id}`)} />)}
           </Group>
-          <Group title={t("pl.third")}>
-            <Item icon="plugin" name={t("pl.third")} sub={third.length ? third.map((p) => p.name).join(", ") : t("pl.no_third")}
+          <Group title="">
+            <Item icon="plugin" name={t("pl.third")} sub={third.length ? third.map((p) => p.name).join(", ") : undefined}
               state={third.some((p) => p.kind === "invalid") ? <span class="onoff bad">{t("pl.invalid_short")}</span> : undefined}
               selected={isSel("third")} onClick={() => pick("third")} />
           </Group>
@@ -538,7 +575,7 @@ function FeishuConnectApp({ fields }: { fields: Field[] }) {
               <span class="field-label">{f.label}</span>
               <FieldInput f={f} value={getPath(draft, f.key)} secretName={pluginSecretName(f.key)}
                 onChange={(v) => edit((c) => { setPath(c, f.key, v); setPath(c, "notify.feishu.app_name", ""); })} />
-              {f.help && <span class="muted small">{f.help}</span>}
+              {f.help && <InfoTip text={f.help} />}
             </label>
           ))}
         </div>
@@ -615,10 +652,9 @@ function FeishuRecipient({ f }: { f: Field }) {
       <>
         <div class="gh-signed">
           <span class="state-dot good" />
-          <span class="grow">{t("fs.sends_to")} <b>{name === ME ? t("fs.you") : name || shortRecipient(recipient)}</b></span>
+          <span class="grow">{t("fs.sends_to")} <b>{name === ME ? t("fs.you") : name || shortRecipient(recipient)}</b>{!name && <InfoTip text={t("fs.no_name")} />}</span>
           <Button small onClick={start} busy={busy} disabled={!ready}>{name ? t("fs.again") : t("fs.sign_in")}</Button>
         </div>
-        {!name && <span class="muted small">{t("fs.no_name")}</span>}
         <button class="link small stack-link" onClick={() => setManual(true)}>{t("fs.type_it")}</button>
       </>
     );
@@ -709,16 +745,24 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
   const listed = (get("models") as ApiModel[] | undefined) ?? [];
   // a model set before the list existed shows as its first row
   const rows: ApiModel[] = listed.length ? listed : model ? [{ id: model }] : [];
-  const setRows = (list: ApiModel[], use?: string) => edit((c) => {
+  // the models in the draw and their weights: the pool, or else the one model set
+  const pool = poolOf(draft, engine);
+  const weightOf = (id: string) => pool.length ? pool.find((x) => x.model === id)?.weight ?? 0 : id === model && !!id ? 1 : 0;
+  const drawn = rows.filter((r) => r.id && weightOf(r.id) > 0).map((r) => ({ model: r.id, weight: weightOf(r.id) }));
+  const off = !engineOn(draft, engine);
+  /** Write the table and the draw together: `draw` lists the models taking part (none left = the first row). */
+  const save = (list: ApiModel[], draw: { model: string; weight: number }[]) => edit((c) => {
     setPath(c, `${prefix}.models`, list);
-    if (use !== undefined) setPath(c, `${prefix}.model`, use);
+    const kept = draw.filter((d) => d.model && list.some((r) => r.id === d.model));
+    savePool(c, engine, kept.length ? kept : list[0]?.id ? [{ model: list[0].id, weight: 1 }] : []);
+    if (!kept.length && !list[0]?.id) setPath(c, `${prefix}.model`, "");
   });
-  // a model picked from the endpoint's list goes into the table too, with its context length and name
+  // a model picked from the endpoint's list goes into the table too, with its context length and name, and takes part
   const choose = (id: string, m?: ApiModel) => {
     const has = rows.some((r) => r.id === id);
     const list = has ? rows.map((r) => (r.id === id && m ? { ...r, context: r.context || m.context || 0, name: r.name || m.name || "" } : r))
       : [...rows, { id, context: m?.context || 0, name: m?.name || "" }];
-    setRows(list, id);
+    save(list, drawn.some((d) => d.model === id) ? drawn : [...drawn, { model: id, weight: 1 }]);
   };
   const key = field("key"), params = field("params");
   return (
@@ -746,45 +790,51 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
         <FieldInput f={key} value={get("key")} onChange={(v) => set("key", v)} secretName={secretName(key.key)} />
       </label>}
 
-      <label class="field">
-        <span class="field-label">{t("api.review_model")}<i class="req">*</i></span>
-        <ModelPicker engine={engine} engineName={p.name} required value={model} onChange={choose} />
-      </label>
-
       <div class="api-models">
         <div class="api-models-head">
-          <span class="field-label">{t("api.models")} <span class="muted">{t("api.n_models", { n: rows.length })}</span></span>
+          <span class="field-label">{t("pool.title")}<i class="req">*</i> <span class="muted">{t("api.n_models", { n: rows.length })}</span></span>
+          <InfoTip text={t("pool.help")} />
         </div>
         {rows.length > 0 && <div class="api-model-grid">
-          <span class="muted small" title={t("api.use_help")}>{t("api.use")}</span>
+          <span class="muted small" title={t("pool.help")}>{t("pool.join")}</span>
           <span class="muted small">{t("api.model_id")}<i class="req">*</i></span>
           <span class="muted small" title={t("api.context_help")}>{t("api.context")}</span>
           <span class="muted small">{t("api.display")}</span>
+          <span class="muted small">{t("pool.weight")}</span>
+          <span class="muted small" title={t("pool.chance_help")}>{t("pool.chance")}</span>
           <span />
           {rows.map((r, i) => {
+            const w = r.id ? weightOf(r.id) : 0;
+            const on = w > 0;
             const put = (patch: Partial<ApiModel>) => {
               const list = rows.map((x, j) => (j === i ? { ...x, ...patch } : x));
-              setRows(list, patch.id !== undefined && r.id === model ? patch.id : undefined);
+              // a renamed model keeps its place in the draw
+              save(list, patch.id !== undefined ? drawn.map((d) => (d.model === r.id ? { ...d, model: patch.id! } : d)) : drawn);
             };
+            const weigh = (n: number) => save(rows, on ? drawn.map((d) => (d.model === r.id ? { ...d, weight: n } : d)).filter((d) => d.weight > 0) : [...drawn, { model: r.id, weight: n }]);
             return <Fragment key={i}>
-              <input type="radio" name={`use-${engine}`} checked={!!r.id && r.id === model} aria-label={t("api.use")} onChange={() => setRows(rows, r.id)} />
+              <input type="checkbox" checked={on} disabled={!r.id || (on && drawn.length === 1)} aria-label={t("pool.join")}
+                title={on && drawn.length === 1 ? t("pool.last") : undefined}
+                onChange={() => save(rows, on ? drawn.filter((d) => d.model !== r.id) : [...drawn, { model: r.id, weight: 1 }])} />
               <TextInput mono value={r.id} placeholder="model-id" onInput={(v) => put({ id: v })} />
               <TextInput type="number" value={r.context || ""} placeholder={t("api.auto")} onInput={(v) => put({ context: Number(v) || 0 })} />
               <TextInput value={r.name ?? ""} placeholder={r.id} onInput={(v) => put({ name: v })} />
-              <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => {
-                const list = rows.filter((_, j) => j !== i);
-                setRows(list, r.id === model ? list[0]?.id ?? "" : undefined);
-              }}><Icon name="trash" /></button>
+              <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
+              <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
+              <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
             </Fragment>;
           })}
         </div>}
-        <button class="link small api-add-model" onClick={() => setRows([...rows, { id: "" }], rows.length ? undefined : "")}><Icon name="plus" size={13} />{t("api.add_model")}</button>
+        <div class="api-models-add">
+          <button class="link small api-add-model" onClick={() => edit((c) => setPath(c, `${prefix}.models`, [...rows, { id: "" }]))}><Icon name="plus" size={13} />{t("api.add_model")}</button>
+          <div class="api-models-pick"><ModelPicker engine={engine} engineName={p.name} required value="" quiet onChange={choose} /></div>
+        </div>
       </div>
 
       {params && <label class="field">
         <span class="field-label">{params.label}</span>
         <FieldInput f={params} value={get("params")} onChange={(v) => set("params", v)} />
-        {params.help && <span class="muted small">{params.help}</span>}
+        {params.help && <InfoTip text={params.help} />}
       </label>}
     </div>
   );
