@@ -5,7 +5,7 @@ import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
 import { ago, lang, t } from "../i18n";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
 import { SEV, daily, dayStart, engineMetrics, failureReasons, needsYou, type EngineMetric, type FailureGroup } from "../derive";
@@ -483,12 +483,15 @@ function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: s
 function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void }) {
   const [all, setAll] = useState(false);
   const prs = all ? g.prs : g.prs.slice(0, 3);
+  // "+N more" goes away once pressed: keep the keyboard where it was, on the first PR it brought in
+  const meta = useRef<HTMLParagraphElement>(null);
+  useEffect(() => { if (all) (meta.current?.querySelectorAll("button")[3] as HTMLElement | undefined)?.focus(); }, [all]);
   return (
     <li>
       <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
       <div class="engine-why-body">
         <p class="engine-why-text">{g.text || t("ov.eng.why_none")}</p>
-        <p class="engine-why-meta">
+        <p class="engine-why-meta" ref={meta}>
           <span>{ago(g.last)}</span>
           {prs.map((pr) => (
             <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
