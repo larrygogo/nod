@@ -601,23 +601,37 @@ pub fn json_only(lang: &str) -> String {
     )
 }
 
-/// Read a verdict an engine wrote as JSON text (possibly wrapped in a ```json fence or surrounded by prose).
+/// Read a verdict an engine wrote as JSON text: alone, in a ```json fence, or with prose around it. Prose can hold
+/// braces of its own (Kimi Code once opened with `` `bp_pass:{pass_id}` `` and the verdict came after it in a fence),
+/// so the verdict is the last fenced JSON object, or else the last object in the text that has a verdict's fields.
 pub fn verdict_from_text(text: &str) -> Result<Verdict> {
-    let t = text.trim();
-    let t = t
-        .strip_prefix("```json")
-        .or_else(|| t.strip_prefix("```"))
-        .map(|x| x.trim_end().trim_end_matches("```"))
-        .unwrap_or(t);
-    let start = t
-        .find('{')
-        .ok_or_else(|| anyhow!("no JSON verdict in the reply"))?;
-    let end = t
-        .rfind('}')
-        .ok_or_else(|| anyhow!("no JSON verdict in the reply"))?;
-    let v: serde_json::Value = serde_json::from_str(&t[start..=end])
-        .map_err(|e| anyhow!("the verdict is not valid JSON: {e}"))?;
-    crate::review::validate_verdict(&v)
+    let looks_like =
+        |v: &serde_json::Value| v.get("summary").is_some() || v.get("findings").is_some();
+    // ``` blocks: every other piece between fences, without its language tag
+    let fenced = text.split("```").skip(1).step_by(2).filter_map(|b| {
+        let body = b.strip_prefix("json").unwrap_or(b);
+        serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+    });
+    let mut found: Option<serde_json::Value> = fenced.filter(looks_like).last();
+    let mut first_err = None;
+    if found.is_none() {
+        for (i, _) in text.match_indices('{') {
+            // the first value from here on; what follows it is not read
+            match serde_json::Deserializer::from_str(&text[i..])
+                .into_iter::<serde_json::Value>()
+                .next()
+            {
+                Some(Ok(v)) if looks_like(&v) => found = Some(v),
+                Some(Err(e)) if first_err.is_none() => first_err = Some(e),
+                _ => {}
+            }
+        }
+    }
+    match (found, first_err) {
+        (Some(v), _) => crate::review::validate_verdict(&v),
+        (None, Some(e)) => Err(anyhow!("the verdict is not valid JSON: {e}")),
+        (None, None) => Err(anyhow!("no JSON verdict in the reply")),
+    }
 }
 
 #[cfg(test)]
@@ -651,6 +665,30 @@ mod tests {
         assert!(v.approve_recommended);
         assert!(verdict_from_text("no json").is_err());
         assert!(verdict_from_text("{\"summary\": 1}").is_err());
+    }
+
+    /// Seen from Kimi Code: prose with braces of its own before the fenced verdict; and prose after it ending in `}`.
+    #[test]
+    fn braces_in_the_prose_around_a_verdict_are_skipped() {
+        let verdict = r#"{"summary":"ok","findings":[{"severity":"low","path":"a.rs","line":3,"title":"t"}],"approve_recommended":true,"unable_reason":""}"#;
+        let before = format!("Checked the cookie path `bp_pass:{{pass_id}}` and `{{a: 1}}`.\n\n```json\n{verdict}\n```\n");
+        assert_eq!(verdict_from_text(&before).unwrap().findings.len(), 1);
+        let after = format!("{verdict}\n\nNote: the map is `{{k}}`");
+        assert!(verdict_from_text(&after).unwrap().approve_recommended);
+        let bare = format!("Here: {verdict} done }}");
+        assert!(verdict_from_text(&bare).is_ok());
+        // two verdicts: the last one counts
+        let two = format!(
+            "{}\n```json\n{verdict}\n```",
+            verdict.replace("true", "false")
+        );
+        assert!(verdict_from_text(&two).unwrap().approve_recommended);
+        // a verdict cut off midway still says so
+        let cut = &verdict[..60];
+        assert!(verdict_from_text(cut)
+            .unwrap_err()
+            .to_string()
+            .contains("EOF while parsing"));
     }
 
     #[test]

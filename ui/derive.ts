@@ -92,12 +92,33 @@ function failuresOf(r: Row): { engine: string; model: string; error: string; at:
   return r.status === "failed" && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at }] : [];
 }
 
-/** One reason an engine failed for, and every time it did. */
+/** What kind of trouble a failure was, in words a user acts on. A short, fixed list: the messages themselves vary
+ *  without end (ids, ports, wording), the kinds do not. */
+export const CAUSES = ["quota", "signin", "missing", "server", "network", "timeout", "format", "engine", "other"] as const;
+export type Cause = (typeof CAUSES)[number];
+
+/** The kind of a failure message. First match wins: a Kimi Code exit that carries the provider's HTTP 503 is the
+ *  provider's trouble, not the engine's. */
+export function failureCause(text: string): Cause {
+  const s = text.toLowerCase();
+  if (/usage limit|hit your .*limit|rate.?limit|quota|insufficient_quota|too many requests|http 429|额度/.test(s)) return "quota";
+  if (/authenticat|oauth|unauthori[sz]ed|http 40[13]\b|not logged in|log ?in again|invalid api key|api key/.test(s)) return "signin";
+  if (/not found on path|no model configured/.test(s)) return "missing";
+  if (/http 5\d\d|error: 5\d\d|no available account|all accounts busy|overloaded|server_error|bad gateway|service unavailable|upstream/.test(s)) return "server";
+  if (/cannot reach|connection failed|connect error|connection reset|dns|tls|certificate|os error 100(48|51|53|54|60|61|65)/.test(s)) return "network";
+  if (/did not finish within|timed out|timeout/.test(s)) return "timeout";
+  if (/verdict|json|no message content|cut off|output limit|structured|malformed|refusal|filtered/.test(s)) return "format";
+  if (/exited|returned an error|error_during_execution|error_max_turns/.test(s)) return "engine";
+  return "other";
+}
+
+/** One kind of trouble an engine had, and every time it did. */
 export interface FailureGroup {
-  /** The latest message of this kind, as the engine gave it. */
-  text: string;
+  cause: Cause;
   count: number;
   last: number;
+  /** Each distinct message under it (see failureKind), the most frequent first, as the engine last worded it. */
+  texts: { text: string; count: number }[];
   /** The PRs it happened on, latest first, each once. */
   prs: { account: string; key: string; title: string }[];
 }
@@ -129,24 +150,30 @@ export function failureKind(text: string): string {
  *  (`since`), the most frequent reason first. */
 export function failureReasons(all: Row[], engine: string, model?: string, since: Since = 0): FailureGroup[] {
   type Pr = FailureGroup["prs"][number] & { at: number };
-  const groups = new Map<string, { text: string; count: number; last: number; prs: Map<string, Pr> }>();
+  type Text = { text: string; count: number; last: number };
+  const groups = new Map<Cause, { count: number; last: number; texts: Map<string, Text>; prs: Map<string, Pr> }>();
   for (const r of countedRows(all, since)) {
     for (const f of failuresOf(r)) {
       if (f.engine !== engine || (model !== undefined && f.model !== model)) continue;
       const text = f.error.trim();
-      const k = failureKind(text);
-      let g = groups.get(k);
-      if (!g) groups.set(k, (g = { text, count: 0, last: -Infinity, prs: new Map() }));
+      const cause = failureCause(text);
+      let g = groups.get(cause);
+      if (!g) groups.set(cause, (g = { count: 0, last: -Infinity, texts: new Map(), prs: new Map() }));
       g.count++;
-      if (f.at >= g.last) { g.last = f.at; g.text = text; }
+      g.last = Math.max(g.last, f.at);
+      const k = failureKind(text);
+      const x = g.texts.get(k);
+      if (!x) g.texts.set(k, { text, count: 1, last: f.at });
+      else { x.count++; if (f.at >= x.last) { x.last = f.at; x.text = text; } }
       const id = `${r.account}/${r.key}`;
       const pr = g.prs.get(id);
       if (!pr) g.prs.set(id, { account: r.account, key: r.key, title: r.title, at: f.at });
       else pr.at = Math.max(pr.at, f.at);
     }
   }
-  return [...groups.values()]
-    .map((g) => ({ text: g.text, count: g.count, last: g.last,
+  return [...groups.entries()]
+    .map(([cause, g]) => ({ cause, count: g.count, last: g.last,
+      texts: [...g.texts.values()].sort((a, b) => b.count - a.count || b.last - a.last).map(({ text, count }) => ({ text, count })),
       prs: [...g.prs.values()].sort((a, b) => b.at - a.at).map(({ account, key, title }) => ({ account, key, title })) }))
     .sort((a, b) => b.count - a.count || b.last - a.last);
 }

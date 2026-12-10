@@ -103,7 +103,16 @@ impl Engine for Claude {
             )
         })?;
         if res["is_error"].as_bool() == Some(true) {
-            bail!("Claude returned an error: {}", error_text(&res));
+            let why = error_text(&res);
+            // what it printed besides, when the result says little (its own errors go to stderr)
+            let said = o.stderr.trim();
+            if !said.is_empty() && !res["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+                bail!(
+                    "Claude returned an error: {why} · {}",
+                    crate::util::truncate(said, 300)
+                );
+            }
+            bail!("Claude returned an error: {why}");
         }
         let so = &res["structured_output"];
         if so.is_null() {

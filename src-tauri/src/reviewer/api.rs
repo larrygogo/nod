@@ -331,11 +331,120 @@ fn post(cfg: &Config, body: &Value, timeout: Duration) -> std::result::Result<Va
             v.clone()
         }),
     };
-    let req = signed(a, ureq::post(&format!("{base}/{path}")))
-        .timeout(timeout)
-        .set("Content-Type", "application/json");
-    let res: Value = req.send_json(out)?.into_json()?;
-    Ok(back(&res))
+    let url = format!("{base}/{path}");
+    let mut tries = 0;
+    loop {
+        let req = signed(a, agent().post(&url))
+            .timeout(timeout)
+            .set("Content-Type", "application/json");
+        match req.send_json(out.clone()) {
+            // the request never got to the server (refused, no local port free, name not resolved): nothing was
+            // asked of the model yet, so asking again costs nothing
+            Err(ureq::Error::Transport(e))
+                if tries < CONNECT_RETRIES.len() && not_connected(&e) =>
+            {
+                crate::warn!("cannot reach {url} ({e}); trying again");
+                std::thread::sleep(CONNECT_RETRIES[tries]);
+                tries += 1;
+            }
+            r => {
+                let res: Value = r?.into_json()?;
+                return Ok(back(&res));
+            }
+        }
+    }
+}
+
+/// How long to wait before each new try when an endpoint cannot be reached.
+#[cfg(not(test))]
+const CONNECT_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(8),
+];
+#[cfg(test)]
+const CONNECT_RETRIES: [Duration; 3] = [
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(600),
+];
+
+/// The request did not reach the server at all; one that broke off later is not asked again here.
+fn not_connected(e: &ureq::Transport) -> bool {
+    matches!(
+        e.kind(),
+        ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
+    )
+}
+
+/// One connection pool for every request to an endpoint. A new connection per request (a review makes dozens) leaves
+/// each closed socket holding a local port for minutes, and a busy machine runs out of them (seen: os error 10048,
+/// "only one usage of each socket address", on the very next request).
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(4)
+            .build()
+    })
+}
+
+/// The text of a reply: a string, or (some servers) a list of parts with text in them.
+fn message_text(m: &Value) -> String {
+    match &m["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str().or_else(|| p.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// An error object or message as the server worded it.
+fn said(e: &Value) -> String {
+    let text = e["message"]
+        .as_str()
+        .or_else(|| e.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| e.to_string());
+    crate::util::truncate(&text, 300)
+}
+
+/// Why a reply has no text, from what is in it: where the output went and what the server said.
+fn empty_reply(res: &Value) -> String {
+    let c = &res["choices"][0];
+    let m = &c["message"];
+    let finish = c["finish_reason"].as_str().unwrap_or("");
+    let thought = ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| m[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
+    if finish == "length" {
+        return if thought {
+            "the model used up its output limit thinking and wrote no reply (finish_reason: length)"
+                .into()
+        } else {
+            "the reply was cut off at the model's output limit before any text (finish_reason: length)".into()
+        };
+    }
+    let mut parts = vec!["the API reply has no message content".to_string()];
+    if !finish.is_empty() {
+        parts.push(format!("finish_reason: {finish}"));
+    }
+    if let Some(r) = m["refusal"].as_str().filter(|r| !r.trim().is_empty()) {
+        parts.push(format!("refusal: {}", crate::util::truncate(r, 200)));
+    }
+    if !res["error"].is_null() {
+        parts.push(format!("error: {}", said(&res["error"])));
+    }
+    if res["choices"].as_array().is_none_or(|c| c.is_empty()) {
+        parts.push(format!(
+            "reply: {}",
+            crate::util::truncate(&res.to_string(), 200)
+        ));
+    }
+    parts.join(" · ")
 }
 
 /// A request with the endpoint's key, the way its protocol takes it.
@@ -364,7 +473,7 @@ pub fn models_request(a: &crate::config::ApiEngine, timeout: Duration) -> ureq::
         "google" => format!("{base}/models?pageSize=1000"),
         _ => format!("{base}/models"),
     };
-    signed(a, ureq::get(&url)).timeout(timeout)
+    signed(a, agent().get(&url)).timeout(timeout)
 }
 
 /// The endpoint's models: id, the context length when the endpoint says it, and its display name.
@@ -944,6 +1053,10 @@ fn converse(
         }
         answered = true;
         t.delivered();
+        // a server that answers an error with status 200 (some relays do): say what it said
+        if res["choices"].as_array().is_none_or(|c| c.is_empty()) && !res["error"].is_null() {
+            bail!("the API replied with an error: {}", said(&res["error"]));
+        }
         let m = &res["choices"][0]["message"];
         if let Some(calls) = m["tool_calls"].as_array().filter(|c| !c.is_empty()) {
             if !with_tools {
@@ -1039,9 +1152,10 @@ fn converse(
             }
             continue;
         }
-        let text = m["content"].as_str().unwrap_or("");
-        if text.trim().is_empty() && fixed {
-            bail!("the API reply has no message content");
+        let text = &message_text(m);
+        let finish = res["choices"][0]["finish_reason"].as_str().unwrap_or("");
+        if text.trim().is_empty() && (fixed || finish == "length") {
+            bail!("{}", empty_reply(&res));
         }
         match verdict_from_text(text) {
             Ok(verdict) => {
@@ -1053,6 +1167,10 @@ fn converse(
                     unseen,
                     unseen_minor,
                 })));
+            }
+            // cut off by the output limit: asking again gets the same cut
+            Err(e) if finish == "length" => {
+                bail!("the reply was cut off at the model's output limit (finish_reason: length) before the verdict was complete: {e}")
             }
             Err(e) if fixed => return Err(e),
             Err(_) => {
@@ -1181,6 +1299,76 @@ mod tests {
         fs::write(ctx.join("diffstat.txt"), "src/main.rs | 3 +").unwrap();
         fs::write(ctx.join("commits.txt"), "abc fix").unwrap();
         (d, wt, ctx)
+    }
+
+    /// An endpoint that is not up yet when the request goes out (refused, or no local port free) is asked again a few
+    /// times; one that never comes up fails after the last try, without hanging.
+    #[test]
+    fn an_endpoint_that_cannot_be_reached_is_tried_again() {
+        use std::io::{Read, Write};
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let mut got = Vec::new();
+            // read the headers and the body the length says
+            loop {
+                let n = c.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = reply("{}");
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let cfg = config(&format!("http://127.0.0.1:{port}"), 0);
+        let t = Instant::now();
+        let res = post(
+            &cfg,
+            &json!({"model": "m", "messages": []}),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(res["model"], "deepseek-chat");
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        up.join().unwrap();
+
+        // nobody ever listens: every try fails, then the error comes out
+        let gone = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = config(&format!("http://127.0.0.1:{gone}"), 0);
+        let t = Instant::now();
+        let err = post(
+            &cfg,
+            &json!({"model": "m", "messages": []}),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ureq::Error::Transport(_)));
+        let waited: Duration = CONNECT_RETRIES.iter().sum();
+        // Windows takes about 2 s to report a refused connection on its own
+        assert!(t.elapsed() >= waited && t.elapsed() < waited + Duration::from_secs(15));
     }
 
     /// Settings for the fake at `url`; the review starts with a window of `kb` KiB (0 = as in production).

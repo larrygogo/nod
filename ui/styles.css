@@ -821,17 +821,26 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .engine-fail:hover { background: var(--bad-bg); }
 .engine-fail .icon { transition: transform .12s; }
 .engine-fail[aria-expanded="true"] .icon { transform: rotate(90deg); }
-/* why a line failed, under it: one reason per line, the count first, the message as the engine gave it */
-.engine-why { list-style: none; margin: 0 8px 6px; padding: 4px 0; border-radius: 8px; background: var(--surface-2); }
+/* why a line failed, under it: one kind of trouble per line, the count first, then what it is, when, and the engine's
+   own words in small print */
+.engine-why { margin: 0 8px 6px; padding: 4px 0; border-radius: 8px; background: var(--surface-2); }
+.engine-why > ul { list-style: none; margin: 0; padding: 0; }
 .engine-row.engine-model + .engine-why { margin-left: 36px; }
-.engine-why li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; padding: 7px 12px 7px 8px; }
-.engine-why li + li { border-top: 1px solid var(--border); }
+.engine-why > ul > li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; padding: 7px 12px 7px 8px; }
+.engine-why > ul > li + li { border-top: 1px solid var(--border); }
 .engine-why-n { font-size: 12.5px; font-weight: var(--w-semibold); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
 .engine-why-body { min-width: 0; }
-.engine-why-text { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; user-select: text; }
-.engine-why-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin: 3px 0 0; font-size: 11px; color: var(--text-2); }
+.engine-why-cause { margin: 0; font-size: 12.5px; font-weight: var(--w-medium); color: var(--text); }
+.engine-why-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin: 2px 0 0; font-size: 11px; color: var(--text-2); }
 .engine-why-meta .link { font-size: 11px; padding: 0 2px; margin: 0 -2px; }
 .engine-why-meta .engine-why-more { color: var(--text-2); font-weight: var(--w-regular); }
+.engine-why-text { margin: 4px 0 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; user-select: text; }
+.engine-why-text.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.engine-why-texts { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.engine-why-texts li { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 6px; align-items: baseline; }
+.engine-why-texts .engine-why-text { margin: 0; }
+.engine-why-tn { font-size: 11px; color: var(--text-2); text-align: right; font-variant-numeric: tabular-nums; }
+.engine-why-rest { margin: 2px 0 2px 60px; font-size: 11px; color: var(--text-2); font-weight: var(--w-regular); }
 .engine-why + .engine-row::before { display: none; }
 .engine-since { font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); white-space: nowrap; }
 /* a model under its engine: indented to the engine's name, lighter, no divider above it (it belongs to the line before) */

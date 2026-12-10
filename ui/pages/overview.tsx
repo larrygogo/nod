@@ -473,31 +473,46 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
   );
 }
 
-/** Why one line failed, under it: each reason once, the most frequent first, with how often, when last, and the PRs
- *  it happened on (a PR opens its review). */
+/** Why one line failed, under it: one row per kind of trouble (a short fixed list, however many messages there were),
+ *  the most frequent first; past four, the rest behind "+N more kinds". */
 function FailureReasons({ groups, onPr }: { groups: FailureGroup[]; onPr: (id: string) => void }) {
-  return <ul class="engine-why">{groups.map((g) => <FailureLine key={g.text} g={g} onPr={onPr} />)}</ul>;
+  const [all, setAll] = useState(false);
+  const shown = all || groups.length <= 4 ? groups : groups.slice(0, 3);
+  return (
+    <div class="engine-why">
+      <ul>{shown.map((g) => <FailureLine key={g.cause} g={g} onPr={onPr} />)}</ul>
+      {shown.length < groups.length &&
+        <button class="link small engine-why-rest" onClick={() => setAll(true)}>{t("ov.eng.why_kinds", { n: groups.length - shown.length })}</button>}
+    </div>
+  );
 }
 
-/** One reason: the first three PRs, the rest behind "+N more". */
+/** One kind: what it is, how often and when last, the PRs (three, the rest behind "+N more"), and what the engine
+ *  said last, in two lines; every distinct message, when there were several, behind its count. */
 function FailureLine({ g, onPr }: { g: FailureGroup; onPr: (id: string) => void }) {
-  const [all, setAll] = useState(false);
-  const prs = all ? g.prs : g.prs.slice(0, 3);
+  const [allPrs, setAllPrs] = useState(false);
+  const [texts, setTexts] = useState(false);
+  const prs = allPrs ? g.prs : g.prs.slice(0, 3);
   // "+N more" goes away once pressed: keep the keyboard where it was, on the first PR it brought in
   const meta = useRef<HTMLParagraphElement>(null);
-  useEffect(() => { if (all) (meta.current?.querySelectorAll("button")[3] as HTMLElement | undefined)?.focus(); }, [all]);
+  useEffect(() => { if (allPrs) (meta.current?.querySelectorAll("button")[3] as HTMLElement | undefined)?.focus(); }, [allPrs]);
+  const latest = g.texts[0]?.text ?? "";
   return (
     <li>
       <b class="engine-why-n">{t("ov.eng.why_n", { n: g.count })}</b>
       <div class="engine-why-body">
-        <p class="engine-why-text">{g.text || t("ov.eng.why_none")}</p>
+        <p class="engine-why-cause">{t(`ov.eng.cause.${g.cause}` as "ov.eng.cause.other")}</p>
         <p class="engine-why-meta" ref={meta}>
           <span>{ago(g.last)}</span>
           {prs.map((pr) => (
             <button key={`${pr.account}/${pr.key}`} class="link small" title={pr.title} onClick={() => onPr(`${pr.account}/${pr.key}`)}>{short(pr.key)}</button>
           ))}
-          {!all && g.prs.length > 3 && <button class="link small engine-why-more" onClick={() => setAll(true)}>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</button>}
+          {!allPrs && g.prs.length > 3 && <button class="link small engine-why-more" onClick={() => setAllPrs(true)}>{t("ov.eng.why_more", { n: g.prs.length - 3 })}</button>}
+          {g.texts.length > 1 && <button class="link small engine-why-more" aria-expanded={texts} onClick={() => setTexts((x) => !x)}>{t("ov.eng.why_texts", { n: g.texts.length })}</button>}
         </p>
+        {texts
+          ? <ul class="engine-why-texts">{g.texts.map((x) => <li key={x.text}><span class="engine-why-tn">{t("ov.eng.why_n", { n: x.count })}</span><span class="engine-why-text">{x.text || t("ov.eng.why_none")}</span></li>)}</ul>
+          : <p class="engine-why-text clamp" title={latest}>{latest || t("ov.eng.why_none")}</p>}
       </div>
     </li>
   );
