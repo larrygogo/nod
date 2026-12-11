@@ -532,6 +532,7 @@ impl Engine {
                         since: v.meta.since.clone(),
                         input_tokens: v.meta.input_tokens,
                         cached_tokens: v.meta.cached_tokens,
+                        output_tokens: v.meta.output_tokens,
                         ..Default::default()
                     });
                     e.verdict = Some(v);

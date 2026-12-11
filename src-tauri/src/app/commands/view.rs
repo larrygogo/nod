@@ -104,13 +104,16 @@ pub(crate) struct RoundView {
     pub(crate) error: Option<String>,
     pub(crate) tries: u32,
     pub(crate) findings: Vec<FindingView>,
-    /// Input tokens of the review, and how many of them came from the endpoint's prompt cache; none = not known.
+    /// Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
+    /// = not known.
     pub(crate) input_tokens: Option<u64>,
     pub(crate) cached_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
 }
 
-/// A round's token counts. Rounds recorded before they kept them still have them on the verdict, when it is theirs.
-fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>) {
+/// A round's token counts (input, cached, output). Rounds recorded before they kept them still have them on the
+/// verdict, when it is theirs.
+fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>, Option<u64>) {
     match &e.verdict {
         Some(v)
             if r.input_tokens.is_none()
@@ -119,9 +122,9 @@ fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>) {
                 && r.engine == v.meta.engine
                 && r.summary == v.summary =>
         {
-            (v.meta.input_tokens, v.meta.cached_tokens)
+            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens)
         }
-        _ => (r.input_tokens, r.cached_tokens),
+        _ => (r.input_tokens, r.cached_tokens, r.output_tokens),
     }
 }
 
@@ -190,7 +193,7 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
             .iter()
             .rev()
             .map(|r| {
-                let (input_tokens, cached_tokens) = tokens(e, r);
+                let (input_tokens, cached_tokens, output_tokens) = tokens(e, r);
                 RoundView {
                     sha: r.sha.chars().take(7).collect(),
                     at: r.at,
@@ -207,6 +210,7 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
                     findings: r.findings.iter().map(FindingView::from).collect(),
                     input_tokens,
                     cached_tokens,
+                    output_tokens,
                 }
             })
             .collect(),
@@ -307,6 +311,7 @@ mod tests {
         v.meta.engine = "api".into();
         v.meta.input_tokens = Some(1000);
         v.meta.cached_tokens = Some(900);
+        v.meta.output_tokens = Some(80);
         let old = |sha: &str| Round {
             sha: sha.into(),
             engine: "api".into(),
@@ -332,11 +337,15 @@ mod tests {
         let got: Vec<_> = r
             .rounds
             .iter()
-            .map(|x| (x.input_tokens, x.cached_tokens))
+            .map(|x| (x.input_tokens, x.cached_tokens, x.output_tokens))
             .collect();
         assert_eq!(
             got,
-            vec![(Some(1000), Some(900)), (Some(50), None), (None, None)]
+            vec![
+                (Some(1000), Some(900), Some(80)),
+                (Some(50), None, None),
+                (None, None, None)
+            ]
         );
     }
 }

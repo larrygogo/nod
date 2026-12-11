@@ -9,8 +9,12 @@ project uses [Semantic Versioning](https://semver.org/).
 
 - The window shows how much of a review's input came from the endpoint's prompt cache: on each review (with the token
   counts on hover) and per engine and model in the engine comparison. A PR's latest review from 0.1.4 shows it too;
-  earlier reviews and engines that do not report their cache (Codex, Antigravity, Kimi, endpoints that leave it out)
-  show nothing.
+  earlier reviews and engines that do not report their cache (Codex, Antigravity, endpoints that leave it out) show
+  nothing.
+- The engine comparison shows the tokens each engine and model used (input and output, with the share read from the
+  prompt cache under it, the split on hover), and a total line under all of them. Reviews now keep their output
+  tokens too, and Kimi Code's usage is read from its session log. Only reviews that reported their usage count: the
+  hover says how many did not.
 - The engine comparison is easier to read: one figure per cell (the counts behind a rate are on hover), a rate from
   fewer than five cases is shown grey and without a colour, and an engine's models are folded under it until asked
   for. At the default window size the volume column moves to the name's hover so the names keep their room.

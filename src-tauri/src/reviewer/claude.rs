@@ -139,6 +139,7 @@ impl Engine for Claude {
         if let Some(read) = u["cache_read_input_tokens"].as_u64() {
             v.meta.input_tokens = Some(fresh + read);
             v.meta.cached_tokens = Some(read);
+            v.meta.output_tokens = u["output_tokens"].as_u64();
         }
         Ok(v)
     }

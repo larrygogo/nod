@@ -624,6 +624,8 @@ struct Outcome {
     /// Input tokens of the requests, and those the endpoint read from its cache (None: it never said).
     input: u64,
     cached: Option<u64>,
+    /// Output tokens of the requests (None: it never said).
+    output: Option<u64>,
     unseen: Vec<String>,
     unseen_minor: Vec<String>,
 }
@@ -1045,7 +1047,7 @@ fn converse(
     };
     t.size_pages();
     let mut requests = 0u64;
-    let (mut input, mut cached) = (0u64, None::<u64>);
+    let (mut input, mut cached, mut output) = (0u64, None::<u64>, None::<u64>);
     // whether the endpoint has answered at all yet
     let mut answered = false;
     let (mut closing, mut json_mode, mut fixed) = (false, true, false);
@@ -1197,6 +1199,9 @@ fn converse(
         answered = true;
         t.delivered();
         input += res["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        if let Some(n) = res["usage"]["completion_tokens"].as_u64() {
+            *output.get_or_insert(0) += n;
+        }
         // OpenAI's field; DeepSeek and Moonshot name it their own way
         let u = &res["usage"];
         if let Some(c) = u["prompt_tokens_details"]["cached_tokens"]
@@ -1322,6 +1327,7 @@ fn converse(
                     requests,
                     input,
                     cached,
+                    output,
                     unseen,
                     unseen_minor,
                 })));
@@ -1418,6 +1424,7 @@ impl Engine for Api {
         if o.input > 0 {
             v.meta.input_tokens = Some(o.input);
             v.meta.cached_tokens = o.cached;
+            v.meta.output_tokens = o.output;
             crate::info!(
                 "{}: {} requests, {} input tokens, {}",
                 pr.key(),
@@ -2118,7 +2125,8 @@ mod tests {
         assert!(r >= 0.9, "only {:.1}% could come from the cache", r * 100.0);
     }
 
-    /// What the endpoint read from its prompt cache is added up over the review, under any of the names it goes by.
+    /// What the endpoint read from its prompt cache is added up over the review, under any of the names it goes by, and
+    /// so is what it wrote back.
     #[test]
     fn the_review_records_what_came_from_the_cache() {
         let with = |body: String, usage: Value| {
@@ -2131,7 +2139,7 @@ mod tests {
             (
                 ROUTE,
                 200,
-                with(read.clone(), json!({"prompt_tokens": 1000})),
+                with(read.clone(), json!({"prompt_tokens": 1000, "completion_tokens": 40})),
             ),
             (
                 ROUTE,
@@ -2146,7 +2154,7 @@ mod tests {
                 200,
                 with(
                     reply(&verdict(true)),
-                    json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 950}),
+                    json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 950, "completion_tokens": 300}),
                 ),
             ),
         ]);
@@ -2155,8 +2163,8 @@ mod tests {
             .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert_eq!(
-            (v.meta.input_tokens, v.meta.cached_tokens),
-            (Some(3000), Some(1850))
+            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens),
+            (Some(3000), Some(1850), Some(340))
         );
         // an endpoint that never says: not known, rather than none
         let f = fake::serve(vec![(
@@ -2168,8 +2176,8 @@ mod tests {
             .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert_eq!(
-            (v.meta.input_tokens, v.meta.cached_tokens),
-            (Some(10), None)
+            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens),
+            (Some(10), None, None)
         );
     }
 

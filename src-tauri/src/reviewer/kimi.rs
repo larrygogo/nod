@@ -133,16 +133,14 @@ pub fn error_line(stderr: &str) -> String {
         .unwrap_or_else(|| crate::util::cli_error(&plain, 300))
 }
 
-/// Why a run failed, from the session Kimi Code left under `home` (`~/.kimi-code`): in print mode it only says
-/// "Prompt turn ended with reason: failed", and the reason (the provider's "all accounts busy", HTTP 503, say) is in
-/// the session's event log. The session is the one the output names, or else the newest one for this checkout; one
-/// last written before this run began is an earlier run's and says nothing about this one.
-fn session_error(
+/// The folder of the session this run left under `home` (`~/.kimi-code`): the one the output names, or else the newest
+/// one for this checkout; one last written before this run began is an earlier run's and says nothing about this one.
+fn session_dir(
     home: &Path,
     wt: &Path,
     stdout: &str,
     started: std::time::SystemTime,
-) -> Option<String> {
+) -> Option<PathBuf> {
     let named = stdout.lines().find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
         v["session_id"].as_str().map(str::to_string)
@@ -165,6 +163,21 @@ fn session_error(
     {
         return None;
     }
+    Some(dir)
+}
+
+/// Why a run failed, from its session (see `session_dir`): in print mode Kimi Code only says "Prompt turn ended with
+/// reason: failed", and the reason (the provider's "all accounts busy", HTTP 503, say) is in the session's event log.
+fn session_error(
+    home: &Path,
+    wt: &Path,
+    stdout: &str,
+    started: std::time::SystemTime,
+) -> Option<String> {
+    let wire = session_dir(home, wt, stdout, started)?
+        .join("agents")
+        .join("main")
+        .join("wire.jsonl");
     let ended = std::fs::read_to_string(&wire)
         .ok()?
         .lines()
@@ -182,6 +195,36 @@ fn session_error(
         .take(300)
         .collect(),
     )
+}
+
+/// The tokens a run used, from its session (see `session_dir`): one `usage.record` per model request, in the event
+/// log of every agent of the session. (input, of it from the cache, output); none = no record of it.
+fn session_usage(
+    home: &Path,
+    wt: &Path,
+    stdout: &str,
+    started: std::time::SystemTime,
+) -> Option<(u64, u64, u64)> {
+    let agents = std::fs::read_dir(session_dir(home, wt, stdout, started)?.join("agents")).ok()?;
+    let (mut input, mut cached, mut output, mut any) = (0, 0, 0, false);
+    for a in agents.flatten() {
+        let Ok(text) = std::fs::read_to_string(a.path().join("wire.jsonl")) else {
+            continue;
+        };
+        for v in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["type"] == "usage.record")
+        {
+            let u = &v["usage"];
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            input += n("inputOther") + n("inputCacheRead") + n("inputCacheCreation");
+            cached += n("inputCacheRead");
+            output += n("output");
+            any = true;
+        }
+    }
+    (any && input > 0).then_some((input, cached, output))
 }
 
 fn agent_file(ctx: &Path) -> Result<PathBuf> {
@@ -238,8 +281,8 @@ impl Engine for Kimi {
                 cfg.review.timeout_min
             );
         }
+        let home = crate::paths::home_dir().join(".kimi-code");
         if o.status != Some(0) {
-            let home = crate::paths::home_dir().join(".kimi-code");
             match session_error(&home, wt, &o.stdout, started) {
                 Some(why) => bail!(
                     "Kimi Code exited {:?}: {} · {why}",
@@ -259,6 +302,11 @@ impl Engine for Kimi {
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.model = cfg.review.kimi.model.clone();
         v.meta.engine = "kimi".into();
+        if let Some((input, cached, output)) = session_usage(&home, wt, &o.stdout, started) {
+            v.meta.input_tokens = Some(input);
+            v.meta.cached_tokens = Some(cached);
+            v.meta.output_tokens = Some(output);
+        }
         Ok(v)
     }
 }
@@ -306,6 +354,42 @@ mod tests {
         assert_eq!(session_error(&home, &wt, "", later), None);
         // no session at all
         assert_eq!(session_error(&d.path().join("none"), &wt, "", before), None);
+    }
+
+    /// The tokens of a run add up the usage record of every model request in its session.
+    #[test]
+    fn a_run_counts_its_tokens_from_its_session() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join(".kimi-code");
+        let wt = d.path().join("work").join("acme__app-7");
+        let dir = home.join("sessions").join("wd_app").join("session_1");
+        std::fs::create_dir_all(dir.join("agents/main")).unwrap();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"sessionId": "session_1", "sessionDir": dir.to_string_lossy(),
+                    "workDir": wt.to_string_lossy()})
+            ),
+        )
+        .unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(1);
+        std::fs::write(
+            dir.join("agents/main/wire.jsonl"),
+            concat!(
+                r#"{"type":"usage.record","usage":{"inputOther":16588,"output":293,"inputCacheRead":768,"inputCacheCreation":0},"usageScope":"turn"}"#, "\n",
+                r#"{"type":"context.append_loop_event","event":{"type":"step.end","usage":{"inputOther":16588,"output":293,"inputCacheRead":768}}}"#, "\n",
+                r#"{"type":"usage.record","usage":{"inputOther":321,"output":107,"inputCacheRead":17356,"inputCacheCreation":0},"usageScope":"turn"}"#, "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            session_usage(&home, &wt, "", before),
+            Some((16588 + 768 + 321 + 17356, 768 + 17356, 400))
+        );
+        // an earlier run's session says nothing about this one
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(session_usage(&home, &wt, "", later), None);
     }
 
     #[test]

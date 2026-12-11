@@ -86,9 +86,10 @@ export type RoundView = {
  */
 sha: string, at: number, engine: string, summary: string, event: string | null, url: string | null, comment_url: string | null, direct: boolean, withdrawn: boolean, model: string, error: string | null, tries: number, findings: Array<FindingView>, 
 /**
- * Input tokens of the review, and how many of them came from the endpoint's prompt cache; none = not known.
+ * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
+ * = not known.
  */
-input_tokens: number | null, cached_tokens: number | null, };
+input_tokens: number | null, cached_tokens: number | null, output_tokens: number | null, };
 
 export type Check = { id: string, name: string, ok: boolean, 
 /**
