@@ -350,16 +350,22 @@ function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
   });
   const name = (id: string) => plugin(id)?.name ?? id;
   const now = () => Math.floor(Date.now() / 1000);
-  const toggle = (key: string) => setResets((r) => {
+  /** Counted from `at` on (0: every review) — `at` is never a deletion, so any of these can be taken back. */
+  const setReset = (key: string, at: number | undefined) => setResets((r) => {
     const n = { ...r };
-    if (n[key]) delete n[key]; else n[key] = now();
+    if (at) n[key] = at; else delete n[key];
     return n;
   });
-  /** "Clear stats", or when cleared, from when on it counts and "Restore". */
-  const reset = (k: string, x: string) => resets[k]
-    ? <span class="manage-reset"><span class="muted small">{t("ov.eng.cleared", { d: dateOf(resets[k]) })}</span>
-        <button class="link small" onClick={() => toggle(k)}>{t("ov.eng.undo")}</button></span>
-    : <button class="link small manage-clear" aria-label={t("ov.eng.clear_x", { x })} onClick={() => toggle(k)}>{t("ov.eng.clear")}</button>;
+  /** Changed since the dialog opened: only "Undo", back to what was saved. Otherwise "Count afresh" — always, so it can
+   *  be moved up to now again — and, once it counts from a date, that date and "Restore". */
+  const reset = (k: string, x: string) => resets[k] !== prefs.resets[k]
+    ? <span class="manage-reset"><span class="muted small">{resets[k] ? t("ov.eng.cleared", { d: dateOf(resets[k]) }) : t("ov.eng.restored")}</span>
+        <button class="link small" onClick={() => setReset(k, prefs.resets[k])}>{t("ov.eng.undo_change")}</button></span>
+    : <span class="manage-reset">
+        {!!resets[k] && <><span class="muted small">{t("ov.eng.cleared", { d: dateOf(resets[k]) })}</span>
+          <button class="link small" aria-label={t("ov.eng.undo_x", { x })} onClick={() => setReset(k, 0)}>{t("ov.eng.undo")}</button></>}
+        <button class="link small manage-clear" aria-label={t("ov.eng.clear_x", { x })} onClick={() => setReset(k, now())}>{t("ov.eng.clear")}</button>
+      </span>;
   return (
     <Dialog title={t("ov.eng.manage_title")} onClose={() => onClose(null)}
       footer={<>
@@ -412,12 +418,16 @@ function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
         <div class="grow">
           <div class="manage-data-title">{t("ov.eng.data")}</div>
           <div class="muted small">
-            {since ? t(since === prefs.since ? "ov.eng.data_since" : "ov.eng.data_reset", { d: dateOf(since) }) : t("ov.eng.data_all")}
+            {since !== prefs.since ? t(since ? "ov.eng.data_reset" : "ov.eng.data_restore")
+              : since ? t("ov.eng.data_since", { d: dateOf(since) }) : t("ov.eng.data_all")}
           </div>
         </div>
-        {since
-          ? <Button small onClick={() => setSince(0)}>{t("ov.eng.restore")}</Button>
-          : <Button small kind="danger" icon="refresh" onClick={() => setSince(now())}>{t("ov.eng.reset")}</Button>}
+        {since !== prefs.since
+          ? <Button small onClick={() => setSince(prefs.since)}>{t("ov.eng.undo_change")}</Button>
+          : <>
+              {since > 0 && <Button small onClick={() => setSince(0)}>{t("ov.eng.restore")}</Button>}
+              <Button small kind="danger" icon="refresh" onClick={() => setSince(now())}>{t("ov.eng.reset")}</Button>
+            </>}
       </div>
     </Dialog>
   );
