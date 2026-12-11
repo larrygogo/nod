@@ -1005,7 +1005,8 @@ details.round > summary > span.round-who { white-space: normal; overflow-wrap: a
 /* Dialog */
 .overlay {
   position: fixed; inset: 0; background: rgba(10, 12, 18, 0.42); backdrop-filter: blur(3px);
-  display: grid; place-items: center; padding: 24px; animation: fade 150ms var(--ease); z-index: 55;
+  /* minmax(0, 1fr): the one row is the overlay's height, not the dialog's, so the dialog's max-height can bite */
+  display: grid; grid-template-rows: minmax(0, 1fr); place-items: center; padding: 24px; animation: fade 150ms var(--ease); z-index: 55;
 }
 @keyframes fade { from { opacity: 0; } }
 .dialog {
@@ -1020,7 +1021,7 @@ details.round > summary > span.round-who { white-space: normal; overflow-wrap: a
 .hand-choose { align-self: flex-start; }
 .reviewing-with { display: flex; align-items: center; gap: 8px; color: var(--text-2); margin: 0; }
 .reviewing-with .spinner { flex: none; }
-.dialog-body { padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.dialog-body { padding: 16px; overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
 .dialog > footer { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 .hand-main { display: flex; gap: 8px; }
 .hand-key { color: var(--good); font-weight: var(--w-medium); margin: 0; }
