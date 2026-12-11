@@ -3,6 +3,15 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Engines and models
+
+- The window shows how much of a review's input came from the endpoint's prompt cache: on each review (with the token
+  counts on hover) and per engine and model in the engine comparison. A PR's latest review from 0.1.4 shows it too;
+  earlier reviews and engines that do not report their cache (Codex, Antigravity, Kimi, endpoints that leave it out)
+  show nothing.
+
 ## [0.1.4] - 2026-12-10
 
 ### Engines and models

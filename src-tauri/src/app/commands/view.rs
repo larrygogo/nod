@@ -104,6 +104,25 @@ pub(crate) struct RoundView {
     pub(crate) error: Option<String>,
     pub(crate) tries: u32,
     pub(crate) findings: Vec<FindingView>,
+    /// Input tokens of the review, and how many of them came from the endpoint's prompt cache; none = not known.
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) cached_tokens: Option<u64>,
+}
+
+/// A round's token counts. Rounds recorded before they kept them still have them on the verdict, when it is theirs.
+fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>) {
+    match &e.verdict {
+        Some(v)
+            if r.input_tokens.is_none()
+                && r.error.is_none()
+                && r.sha == e.verdict_sha
+                && r.engine == v.meta.engine
+                && r.summary == v.summary =>
+        {
+            (v.meta.input_tokens, v.meta.cached_tokens)
+        }
+        _ => (r.input_tokens, r.cached_tokens),
+    }
 }
 
 /// The PR's own state from the last refresh; a review that stopped because the PR went away says "closed".
@@ -170,20 +189,25 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
             .rounds
             .iter()
             .rev()
-            .map(|r| RoundView {
-                sha: r.sha.chars().take(7).collect(),
-                at: r.at,
-                engine: r.engine.clone(),
-                summary: r.summary.clone(),
-                event: r.event.clone(),
-                url: r.url.clone(),
-                comment_url: r.comment_url.clone(),
-                direct: r.direct,
-                withdrawn: r.withdrawn,
-                model: r.model.clone(),
-                error: r.error.clone(),
-                tries: r.tries,
-                findings: r.findings.iter().map(FindingView::from).collect(),
+            .map(|r| {
+                let (input_tokens, cached_tokens) = tokens(e, r);
+                RoundView {
+                    sha: r.sha.chars().take(7).collect(),
+                    at: r.at,
+                    engine: r.engine.clone(),
+                    summary: r.summary.clone(),
+                    event: r.event.clone(),
+                    url: r.url.clone(),
+                    comment_url: r.comment_url.clone(),
+                    direct: r.direct,
+                    withdrawn: r.withdrawn,
+                    model: r.model.clone(),
+                    error: r.error.clone(),
+                    tries: r.tries,
+                    findings: r.findings.iter().map(FindingView::from).collect(),
+                    input_tokens,
+                    cached_tokens,
+                }
             })
             .collect(),
         earlier_approved: e.earlier_approval_counts(),
@@ -269,5 +293,50 @@ mod tests {
         let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
         assert_eq!(r.reasons, vec!["CI failed"]);
         assert_eq!(r.at, 9.0);
+    }
+
+    /// A round shows what came from the prompt cache; one recorded before rounds kept the counts takes them from its
+    /// verdict, and no other round does.
+    #[test]
+    fn rounds_carry_their_cache_counts() {
+        use crate::record::Round;
+        let mut v: crate::review::Verdict = serde_json::from_value(serde_json::json!({
+            "summary": "ok", "findings": [], "approve_recommended": true, "unable_reason": ""
+        }))
+        .unwrap();
+        v.meta.engine = "api".into();
+        v.meta.input_tokens = Some(1000);
+        v.meta.cached_tokens = Some(900);
+        let old = |sha: &str| Round {
+            sha: sha.into(),
+            engine: "api".into(),
+            summary: "ok".into(),
+            ..Default::default()
+        };
+        let e = Entry {
+            title: "t".into(),
+            verdict: Some(v),
+            verdict_sha: "c2".into(),
+            rounds: vec![
+                old("c1"),
+                Round {
+                    input_tokens: Some(50),
+                    cached_tokens: None,
+                    ..old("c1")
+                },
+                old("c2"),
+            ],
+            ..Default::default()
+        };
+        let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
+        let got: Vec<_> = r
+            .rounds
+            .iter()
+            .map(|x| (x.input_tokens, x.cached_tokens))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(Some(1000), Some(900)), (Some(50), None), (None, None)]
+        );
     }
 }

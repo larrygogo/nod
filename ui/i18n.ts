@@ -52,6 +52,8 @@ const zh = {
   "rd.failed": "失败",
   "rd.failed_n": "失败 {n} 次",
   "rd.n_findings": "{n} 个问题",
+  "tok.cache": "缓存 {p}",
+  "tok.tip": "输入 {all} token，其中 {cached} 来自缓存",
   "rd.n_new": "{n} 个新问题",
   "rd.more_raised": "另外 {n} 个之前提过",
   "rd.all_raised": "{n} 个问题都之前提过",
@@ -623,6 +625,8 @@ const en: typeof zh = {
   "rd.failed": "Failed",
   "rd.failed_n": "Failed {n}×",
   "rd.n_findings": "{n} finding(s)",
+  "tok.cache": "{p} cached",
+  "tok.tip": "{all} input tokens, {cached} of them from the cache",
   "rd.n_new": "{n} new",
   "rd.more_raised": "{n} more raised before",
   "rd.all_raised": "All {n} raised before",
@@ -1168,4 +1172,19 @@ export function ago(ts: number): string {
   if (s < 3600) return t("time.min", { n: Math.floor(s / 60) });
   if (s < 86400) return t("time.hour", { n: Math.floor(s / 3600) });
   return t("time.day", { n: Math.floor(s / 86400) });
+}
+
+/** "860", "12.4K", "1.4M": a number of tokens, short. */
+export function tokenCount(n: number): string {
+  const short = (x: number, unit: string) => `${x < 100 ? x.toFixed(1) : Math.round(x)}${unit}`;
+  return n < 1000 ? `${n}` : n < 999_500 ? short(n / 1000, "K") : short(n / 1e6, "M");
+}
+
+/** How much of the input came from the endpoint's prompt cache, as a label and its tooltip; null = not known. */
+export function cacheLabel(input?: number | null, cached?: number | null): { text: string; tip: string } | null {
+  if (!input || cached == null) return null;
+  return {
+    text: t("tok.cache", { p: `${Math.round((cached / input) * 100)}%` }),
+    tip: t("tok.tip", { all: tokenCount(input), cached: tokenCount(cached) }),
+  };
 }

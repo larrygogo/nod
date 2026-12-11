@@ -4,7 +4,7 @@ import type { ApiEndpoint, ApiModel, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, lang, t } from "../i18n";
+import { ago, cacheLabel, lang, t } from "../i18n";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
@@ -238,7 +238,7 @@ function useModelName(engines: string[]) {
 /** A line with nothing counted yet (a model whose stats were just cleared). */
 const emptyMetric = (engine: string, model: string): EngineMetric => ({
   engine, model, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0, sev: { high: 0, medium: 0, low: 0, nit: 0 },
-  ownFindings: 0, oldFindings: 0, followUps: 0, fixed: 0, heldSettled: 0, overridden: 0,
+  ownFindings: 0, oldFindings: 0, followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, input: 0, cached: 0,
 });
 
 /** Side-by-side quality comparison across AI engines based on historical review outcomes; an engine that reviewed
@@ -430,6 +430,7 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
   const fixTone = fixRatio === null ? "" : fixRatio >= 0.5 ? " good" : fixRatio <= 0.25 ? " warn" : "";
   const ovTone = ovRatio === null ? "" : ovRatio >= 0.35 ? " bad" : ovRatio >= 0.15 ? " warn" : " good";
   const totalOwn = Math.max(1, m.ownFindings);
+  const cache = cacheLabel(m.input, m.cached);
   return (
     // The whole line opens the engine's reviews; the name is that same action as a real button, for the keyboard, and
     // the failure count beside it is a button of its own (a button cannot hold another).
@@ -445,7 +446,10 @@ function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
           {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
         </span>
       </span>
-      <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>{t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}</span>
+      <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>
+        {t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}
+        {cache && <span class="engine-sub" title={cache.tip}>{cache.text}</span>}
+      </span>
       <span class="engine-cell" data-label={t("ov.eng.col_approve")} title={t("ov.eng.tip_approve")}>
         <b>{pct(m.approved, decided)}</b>
         {decided > 0 && <span class="engine-sub">{m.approved}/{decided}</span>}
