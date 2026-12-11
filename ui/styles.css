@@ -773,9 +773,11 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md);
   padding: 4px; box-shadow: var(--shadow-card); display: flex; flex-direction: column;
 }
+/* one figure per cell, right-aligned under its column (the cases behind a rate are on hover); the cache column only once
+   some engine reported its cache */
 .engine-row {
-  display: grid; grid-template-columns: minmax(130px, 1.35fr) minmax(105px, 1fr) repeat(3, minmax(76px, 0.8fr)) minmax(120px, 1.15fr);
-  gap: 10px; align-items: center; width: 100%; padding: 9px 12px;
+  display: grid; grid-template-columns: minmax(0, 1fr) 56px 68px 56px 64px 84px;
+  gap: 12px; align-items: center; width: 100%; padding: 9px 12px;
   border: none; border-radius: 7px; background: transparent; color: inherit; font: inherit;
   text-align: left; cursor: pointer; font-variant-numeric: tabular-nums;
 }
@@ -783,6 +785,8 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .engine-row + .engine-row:not(.engine-head) { position: relative; }
 .engine-row + .engine-row:not(.engine-head)::before { content: ""; position: absolute; top: 0; left: 12px; right: 12px; height: 1px; background: var(--border); }
 .engine-row:hover + .engine-row::before, .engine-row + .engine-row:hover::before { display: none; }
+.engine-card.with-cache .engine-row { grid-template-columns: minmax(0, 1fr) 56px 68px 56px 64px 84px 48px; }
+.engine-head > span:not(:first-child) { text-align: right; white-space: nowrap; }
 .engine-head {
   padding: 6px 12px 7px; font-size: 11.5px; font-weight: var(--w-medium); color: var(--text-3);
   cursor: default; border-bottom: 1px solid var(--border); border-radius: 0;
@@ -809,8 +813,18 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .manage-data { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .manage-data-title { font-weight: var(--w-medium); margin-bottom: 2px; }
 .engine-name { display: inline-flex; align-items: center; gap: 8px; min-width: 0; font-weight: var(--w-medium); }
-.engine-who { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.engine-open { padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; max-width: 100%; }
+.engine-who { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.engine-open { display: block; padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.engine-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+/* "3 models" folds the engine's models under it, like the failures open their reasons */
+.engine-models {
+  display: inline-flex; align-items: center; gap: 2px; padding: 0 2px; margin: 0 -2px; border: 0; border-radius: 4px;
+  background: none; font: inherit; font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); cursor: pointer;
+}
+.engine-models:hover { background: var(--surface-2); color: var(--text-2); }
+.engine-models .icon { transition: transform .12s; }
+.engine-models[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .engine-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* the failure count opens the reasons under the line: a small link-like button, with a chevron that turns when open */
 .engine-fail {
@@ -862,14 +876,15 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .manage-models { list-style: none; margin: 6px 0 0 34px; padding: 0; display: flex; flex-direction: column; }
 .manage-models li { display: flex; align-items: center; gap: 10px; padding: 6px 0 6px 10px; border-top: 1px solid var(--border); font-size: 12.5px; }
 .manage-models li .muted.small { white-space: nowrap; }
-.engine-cell { display: flex; flex-direction: column; gap: 1px; font-size: 12.5px; line-height: 1.25; }
+.engine-cell { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; font-size: 12.5px; line-height: 1.25; text-align: right; }
 .engine-cell b { font-weight: var(--w-semibold); }
+.engine-cell.dim { color: var(--text-2); }
+.engine-row .engine-cell.few b { color: var(--text-3); font-weight: var(--w-regular); }
 .engine-cell.good b { color: var(--good); }
 .engine-cell.warn b { color: var(--warn); }
 .engine-cell.bad b { color: var(--bad); }
-.engine-sub { font-size: 11px; color: var(--text-3); white-space: nowrap; }
-.engine-find { gap: 5px; }
-.engine-find-top { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.engine-find { flex-direction: row; align-items: center; justify-content: flex-end; gap: 8px; }
+.engine-find .sev-bar { width: 36px; flex: none; }
 .sev-bar { display: flex; height: 5px; width: 100%; max-width: 110px; border-radius: 999px; overflow: hidden; background: var(--surface-2); gap: 1px; }
 .sev-bar i { display: block; height: 100%; }
 .sev-bar i.high { background: var(--bad-fill); }
@@ -1447,19 +1462,24 @@ details.more-opts > .fields { margin-top: 10px; }
 }
 .more-menu .menu-item:hover, .more-menu .menu-item:focus-visible { background: var(--surface-2); outline: none; }
 .more-menu li.danger .menu-item { color: var(--bad); }
-/* the engine table fits the pane without hiding anything: when six columns no longer fit, each engine becomes a small
-   card (its name on top, then every figure under its own column name) instead of a table row */
+/* the engine table: at the default window the volume column and the severity bar go (the volume is on the name's
+   hover) so the name keeps its room; narrower still, each engine becomes a small card with every figure labelled */
 .home { container-type: inline-size; }
-.home .engine-row { grid-template-columns: minmax(140px, 1.4fr) minmax(90px, 1fr) repeat(3, minmax(64px, 0.8fr)) minmax(110px, 1.1fr); gap: 8px; }
-@container (max-width: 640px) {
+@container (max-width: 760px) {
+  .home .engine-row { grid-template-columns: minmax(0, 1fr) 62px 52px 60px 58px; gap: 10px; }
+  .home .with-cache .engine-row { grid-template-columns: minmax(0, 1fr) 62px 52px 60px 58px 40px; }
+  .home .engine-row > :nth-child(2), .home .engine-find .sev-bar { display: none; }
+}
+@container (max-width: 440px) {
+  .home .engine-row > :nth-child(2) { display: flex; }
   .home .engine-head { display: none; }
-  .home .engine-row { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 10px; padding: 12px; }
+  .home .engine-row, .home .with-cache .engine-row { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; padding: 12px; }
+  .home .engine-cell { align-items: flex-start; text-align: left; }
+  .home .engine-find { flex-direction: column; align-items: flex-start; gap: 0; }
   .home .engine-row > .engine-name { grid-column: 1 / -1; }
   .home .engine-cell::before { content: attr(data-label); display: block; margin-bottom: 2px; font-size: 11px; font-weight: var(--w-regular); color: var(--text-3); white-space: nowrap; }
 }
-@container (max-width: 420px) {
-  .home .engine-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
+
 /* review header: the title gets its own line once the pane is too narrow for title and actions side by side */
 .split-detail { container-type: inline-size; }
 @container (max-width: 600px) {
@@ -1485,14 +1505,6 @@ details.more-opts > .fields { margin-top: 10px; }
 .detail-sub { clip-path: inset(-100vh -100vw -100vh 0); column-gap: 14px; }
 .detail-sub .meta-item { position: relative; }
 .detail-sub .meta-item .sep { position: absolute; left: -10px; }
-/* the old narrow-window rule dropped the volume column; on home every figure stays */
-.home .engine-row > :nth-child(2) { display: flex; }
-.home .engine-head > :nth-child(2) { display: block; }
-@container (max-width: 640px) { .home .engine-head { display: none; } }
-@container (max-width: 640px) {
-  .home .engine-head + .engine-row::before { display: none; }
-  .home .engine-row { align-items: start; }
-}
 /* no line ends on a single character in a banner */
 .banner, .note, .reasons-box { text-wrap: pretty; }
 

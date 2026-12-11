@@ -11,6 +11,9 @@ project uses [Semantic Versioning](https://semver.org/).
   counts on hover) and per engine and model in the engine comparison. A PR's latest review from 0.1.4 shows it too;
   earlier reviews and engines that do not report their cache (Codex, Antigravity, Kimi, endpoints that leave it out)
   show nothing.
+- The engine comparison is easier to read: one figure per cell (the counts behind a rate are on hover), a rate from
+  fewer than five cases is shown grey and without a colour, and an engine's models are folded under it until asked
+  for. At the default window size the volume column moves to the name's hover so the names keep their room.
 
 ## [0.1.4] - 2026-12-10
 

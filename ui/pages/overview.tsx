@@ -249,6 +249,8 @@ function EngineComparison() {
   const [managing, setManaging] = useState(false);
   // the line whose failures are shown under it: the engine, or modelKey(engine, model) for one of its models
   const [why, setWhy] = useState<string | null>(null);
+  // engines whose models are listed under them (folded by default: the engine's line is the comparison)
+  const [open, setOpen] = useState<string[]>([]);
   const everything = engineMetrics(ov.rows);
   const modelName = useModelName(everything.map((m) => m.engine));
   if (everything.length === 0) return null;
@@ -262,6 +264,8 @@ function EngineComparison() {
     .filter((m): m is EngineMetric => !!m);
   const metrics = ordered(kept, (m) => m.engine, prefs.order).filter((m) => !prefs.hidden.includes(m.engine));
   const plugin = (pid: string) => catalog.find((p) => p.id === pid);
+  // the cache column only once some engine said how much came from its cache
+  const withCache = allModels.some((m) => m.input > 0);
   const hiddenN = everything.filter((m) => prefs.hidden.includes(m.engine)).length;
   const anyReset = prefs.since > 0 || Object.keys(prefs.resets).length > 0;
   return (
@@ -281,7 +285,7 @@ function EngineComparison() {
         <div class="engine-card engine-empty muted small">
           {anyReset && counted.length === 0 ? t("ov.eng.none_since", { d: dateOf(Math.max(prefs.since, ...Object.values(prefs.resets))) }) : t("ov.eng.all_hidden", { n: hiddenN })}
         </div>
-      ) : <div class="engine-card" onKeyDown={(e) => {
+      ) : <div class={`engine-card${withCache ? " with-cache" : ""}`} onKeyDown={(e) => {
         if (e.key !== "Escape" || !why) return;
         e.preventDefault(); e.stopPropagation();
         // focus may sit in the list that is about to go: hand it back to the button that opened it
@@ -295,6 +299,7 @@ function EngineComparison() {
           <span title={t("ov.eng.tip_fix")}>{t("ov.eng.col_fix")}</span>
           <span title={t("ov.eng.tip_override")}>{t("ov.eng.col_override")}</span>
           <span title={t("ov.eng.tip_findings")}>{t("ov.eng.col_findings")}</span>
+          {withCache && <span title={t("ov.eng.tip_cache")}>{t("ov.eng.col_cache")}</span>}
         </div>
         {metrics.map((m) => {
           // every model the engine reviewed with, also one whose stats were just cleared (shown empty, with the date)
@@ -305,14 +310,16 @@ function EngineComparison() {
             <FailureReasons groups={failureReasons(ov.rows, m.engine, model, from)} onPr={(pr) => go("reviews", pr)} />;
           return <Fragment key={m.engine}>
             <EngineRow m={m} p={plugin(m.engine)} since={since > prefs.since ? since : 0} onClick={() => go("reviews", `__engine:${m.engine}`)}
-              whyOpen={why === m.engine} onWhy={() => setWhy((w) => (w === m.engine ? null : m.engine))} />
+              whyOpen={why === m.engine} onWhy={() => setWhy((w) => (w === m.engine ? null : m.engine))} withCache={withCache}
+              models={models.length > 1 ? models.length : 0} modelsOpen={open.includes(m.engine)}
+              onModels={() => setOpen((o) => (o.includes(m.engine) ? o.filter((x) => x !== m.engine) : [...o, m.engine]))} />
             {reasons(m.engine)}
-            {/* one line per model only when there is more than one to compare */}
-            {models.length > 1 && models.map((x) => {
+            {/* one line per model, when there is more than one to compare and they were asked for */}
+            {models.length > 1 && open.includes(m.engine) && models.map((x) => {
               const k = modelKey(x.engine, x.model ?? "");
               const own = prefs.resets[k] ?? 0;
               return <Fragment key={k}>
-                <EngineRow m={x} label={modelName(x.engine, x.model ?? "")} since={own > since ? own : 0}
+                <EngineRow m={x} label={modelName(x.engine, x.model ?? "")} since={own > since ? own : 0} withCache={withCache}
                   onClick={() => go("reviews", `__engine:${m.engine}`)} whyOpen={why === k} onWhy={() => setWhy((w) => (w === k ? null : k))} />
                 {reasons(k, x.model ?? "")}
               </Fragment>;
@@ -416,63 +423,70 @@ function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
   );
 }
 
+/** Fewer cases than this behind a rate: it is shown, quietly and without a colour, as not enough to go on. */
+const FEW = 5;
+
+/** A rate in its column: the figure alone, the cases behind it on hover. */
+function RateCell({ a, b, tone, label, tip, cases }: { a: number; b: number; tone: string; label: string; tip: string; cases: string }) {
+  const few = b > 0 && b < FEW;
+  return (
+    <span class={`engine-cell${few ? " few" : tone}`} data-label={label} title={b > 0 ? `${cases}${few ? ` · ${t("ov.eng.few")}` : ""}\n${tip}` : tip}>
+      <b>{pct(a, b)}</b>
+    </span>
+  );
+}
+
 /** One engine — or, with `label`, one of its models, drawn under it. `since`: counted only from then (a reset of this
  *  line alone). */
-function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy }: {
+function EngineRow({ m, p, label, since, onClick, whyOpen, onWhy, models, modelsOpen, onModels, withCache }: {
   m: EngineMetric; p?: { name: string; icon: string }; label?: string; since?: number; onClick: () => void;
-  whyOpen: boolean; onWhy: () => void;
+  whyOpen: boolean; onWhy: () => void; models?: number; modelsOpen?: boolean; onModels?: () => void; withCache: boolean;
 }) {
   const decided = m.approved + m.commented;
   const avg = m.rounds > 0 ? (m.ownFindings / m.rounds).toFixed(1) : "—";
-  const fixRatio = m.followUps > 0 ? m.fixed / m.followUps : null;
-  const overridden = m.overridden;
-  const ovRatio = m.heldSettled > 0 ? overridden / m.heldSettled : null;
-  const fixTone = fixRatio === null ? "" : fixRatio >= 0.5 ? " good" : fixRatio <= 0.25 ? " warn" : "";
-  const ovTone = ovRatio === null ? "" : ovRatio >= 0.35 ? " bad" : ovRatio >= 0.15 ? " warn" : " good";
+  // a colour only once there are enough cases behind the rate
+  const fixTone = m.followUps < FEW ? "" : m.fixed / m.followUps >= 0.5 ? " good" : m.fixed / m.followUps <= 0.25 ? " warn" : "";
+  const ov = m.heldSettled < FEW ? null : m.overridden / m.heldSettled;
+  const ovTone = ov === null ? "" : ov >= 0.35 ? " bad" : ov >= 0.15 ? " warn" : " good";
   const totalOwn = Math.max(1, m.ownFindings);
   const cache = cacheLabel(m.input, m.cached);
   return (
     // The whole line opens the engine's reviews; the name is that same action as a real button, for the keyboard, and
-    // the failure count beside it is a button of its own (a button cannot hold another).
+    // the buttons under it (its models, its failures) are buttons of their own (a button cannot hold another).
     <div class={`engine-row${label !== undefined ? " engine-model" : ""}${whyOpen ? " why-open" : ""}`} onClick={onClick}>
       <span class="engine-name">
         {label === undefined && <Tile icon={p?.icon ?? "plugin"} size={20} />}
-        {/* failures sit under the name like the other cells' second line, so every row has the same shape */}
         <span class="engine-who">
-          <button class="engine-open ellipsis" title={label} onClick={(e) => { e.stopPropagation(); onClick(); }}>{label ?? p?.name ?? m.engine}</button>
-          {m.failed > 0 && <button class="engine-fail" aria-expanded={whyOpen} onClick={(e) => { e.stopPropagation(); onWhy(); }}>
-            {t("ov.eng.failed", { n: m.failed })}<Icon name="chevron" size={12} />
-          </button>}
-          {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
+          <button class="engine-open" title={`${label ?? p?.name ?? m.engine} · ${t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}`} onClick={(e) => { e.stopPropagation(); onClick(); }}>{label ?? p?.name ?? m.engine}</button>
+          {(!!models || m.failed > 0 || !!since) && <span class="engine-meta">
+            {!!models && <button class="engine-models" aria-expanded={!!modelsOpen} onClick={(e) => { e.stopPropagation(); onModels?.(); }}>
+              {t("ov.eng.models", { n: models })}<Icon name="chevron" size={11} />
+            </button>}
+            {m.failed > 0 && <button class="engine-fail" aria-expanded={whyOpen} onClick={(e) => { e.stopPropagation(); onWhy(); }}>
+              {t("ov.eng.failed", { n: m.failed })}<Icon name="chevron" size={11} />
+            </button>}
+            {!!since && <span class="engine-since">{t("ov.eng.cleared", { d: dateOf(since) })}</span>}
+          </span>}
         </span>
       </span>
-      <span class="engine-cell muted" data-label={t("ov.eng.col_volume")}>
-        {t("ov.eng.rounds", { n: m.rounds, prs: m.prs })}
-        {cache && <span class="engine-sub" title={cache.tip}>{cache.text}</span>}
-      </span>
-      <span class="engine-cell" data-label={t("ov.eng.col_approve")} title={t("ov.eng.tip_approve")}>
-        <b>{pct(m.approved, decided)}</b>
-        {decided > 0 && <span class="engine-sub">{m.approved}/{decided}</span>}
-      </span>
-      <span class={`engine-cell${fixTone}`} data-label={t("ov.eng.col_fix")} title={t("ov.eng.tip_fix")}>
-        <b>{pct(m.fixed, m.followUps)}</b>
-        {m.followUps > 0 && <span class="engine-sub">{m.fixed}/{m.followUps}</span>}
-      </span>
-      <span class={`engine-cell${ovTone}`} data-label={t("ov.eng.col_override")} title={t("ov.eng.tip_override")}>
-        <b>{pct(overridden, m.heldSettled)}</b>
-        {m.heldSettled > 0 && <span class="engine-sub">{t("ov.eng.by_direct", { n: overridden, of: m.heldSettled })}</span>}
-      </span>
-      <span class="engine-cell engine-find" data-label={t("ov.eng.col_findings")} title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? ` · ${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
-        <span class="engine-find-top">
-          <b>{avg}</b>
-          {m.oldFindings > 0 && <span class="engine-sub">{t("ov.eng.old_noise", { n: m.oldFindings })}</span>}
-        </span>
+      <span class="engine-cell dim" data-label={t("ov.eng.col_volume")} title={t("ov.eng.prs", { n: m.prs })}>{t("ov.eng.rounds_n", { n: m.rounds })}</span>
+      <RateCell a={m.approved} b={decided} tone="" label={t("ov.eng.col_approve")} tip={t("ov.eng.tip_approve")} cases={`${m.approved}/${decided}`} />
+      <RateCell a={m.fixed} b={m.followUps} tone={fixTone}
+        label={t("ov.eng.col_fix")} tip={t("ov.eng.tip_fix")} cases={`${m.fixed}/${m.followUps}`} />
+      <RateCell a={m.overridden} b={m.heldSettled} tone={ovTone}
+        label={t("ov.eng.col_override")} tip={t("ov.eng.tip_override")} cases={t("ov.eng.by_direct", { n: m.overridden, of: m.heldSettled })} />
+      <span class="engine-cell engine-find" data-label={t("ov.eng.col_findings")}
+        title={`${t("ov.eng.tip_findings")}${m.oldFindings > 0 ? `\n${t("ov.eng.old_noise", { n: m.oldFindings })}` : ""}`}>
+        <b>{avg}</b>
         <span class="sev-bar" aria-hidden="true">
           {m.ownFindings > 0
             ? SEV.map((s) => m.sev[s] > 0 && <i key={s} class={s} style={{ width: `${(m.sev[s] / totalOwn) * 100}%` }} />)
             : <i class="none" />}
         </span>
       </span>
+      {withCache && <span class="engine-cell dim" data-label={t("ov.eng.col_cache")} title={cache ? `${cache.tip}\n${t("ov.eng.tip_cache")}` : t("ov.eng.tip_cache")}>
+        {m.input > 0 ? pct(m.cached, m.input) : "—"}
+      </span>}
     </div>
   );
 }
