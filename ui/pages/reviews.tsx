@@ -4,7 +4,7 @@ import type { ComponentChildren } from "preact";
 import { api, type Config, type Row } from "../api";
 import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, t, type Key } from "../i18n";
+import { ago, cacheLabel, t, type Key } from "../i18n";
 import { Button, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
@@ -488,6 +488,8 @@ export function Detail({ r }: { r: Row }) {
   const engineIcon = catalog.find((p) => p.id === r.engine)?.icon ?? "plugin";
   // which engine and model ran a round (an approval given without a review has neither)
   const who = (x: Round) => [x.engine ? pname(x.engine) : x.summary ? pname(r.engine) : "", x.model].filter(Boolean).join(" · ");
+  // how much of the round's input came from the prompt cache, when the engine said; the token counts on hover
+  const cache = (x: Round) => { const c = cacheLabel(x.input_tokens, x.cached_tokens); return c && <> · <span title={c.tip}>{c.text}</span></>; };
   // the latest review that gave a verdict is shown in full; every other one, failed ones included, one line each
   const latest = r.rounds.find((x) => !x.error);
   const earlier = r.rounds.filter((x) => x !== latest);
@@ -561,6 +563,7 @@ export function Detail({ r }: { r: Row }) {
           <h3 class="round-meta">
             {latest && latest.sha === r.sha && <span class="muted small round-head">
               <span class="mono">{latest.sha}</span> · {ago(latest.at)}{who(latest) && <> · {who(latest)}</>} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
+              {cache(latest)}
             </span>}
           </h3>
           {/* reviewing now: which engine and model are at it (the one before failed, when the next took over) */}
@@ -594,7 +597,7 @@ export function Detail({ r }: { r: Row }) {
                   <span class="muted">{ago(x.at)}</span>
                   {who(x) && <span class="muted round-who">{who(x)}</span>}
                   <span class={`state-label ${o.tone}`}>{o.text}</span>
-                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}</span>
+                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}{!x.error && cache(x)}</span>
                   <Icon name="chevron" size={14} />
                 </summary>
                 <div class="round-body">

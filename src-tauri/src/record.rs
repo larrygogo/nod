@@ -61,6 +61,14 @@ pub struct Round {
     /// The review looked at what changed since this commit (the last one reviewed before), not at the whole PR.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub since: String,
+    /// Input tokens of the review's requests, and how many of them the endpoint read from its prompt cache (see
+    /// `review::Meta`); none = the engine did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
 }
 
 /// An engine (and model) someone picked for reviewing one commit of a PR.

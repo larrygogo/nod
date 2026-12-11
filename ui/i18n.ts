@@ -52,6 +52,8 @@ const zh = {
   "rd.failed": "失败",
   "rd.failed_n": "失败 {n} 次",
   "rd.n_findings": "{n} 个问题",
+  "tok.cache": "缓存 {p}",
+  "tok.tip": "输入 {all} token，其中 {cached} 来自缓存",
   "rd.n_new": "{n} 个新问题",
   "rd.more_raised": "另外 {n} 个之前提过",
   "rd.all_raised": "{n} 个问题都之前提过",
@@ -133,9 +135,10 @@ const zh = {
   "ov.eng.show": "显示 {x}",
   "ov.eng.data": "统计数据",
   "ov.eng.data_all": "统计全部审查记录。",
-  "ov.eng.data_since": "从 {d} 起统计。审查记录没有删除，恢复后重新统计全部。",
+  "ov.eng.data_since": "从 {d} 起统计。之前的审查记录还在，恢复后重新计入。",
   "ov.eng.data_reset": "保存后从现在起重新统计。审查记录不会删除，随时可以恢复。",
-  "ov.eng.reset": "重置统计",
+  "ov.eng.data_restore": "保存后重新统计全部审查记录。",
+  "ov.eng.reset": "全部重新统计",
   "ov.eng.restore": "恢复全部记录",
   "ov.eng.since": "从 {d} 起统计，点击引擎可筛选对应审查",
   "ov.eng.none_since": "从 {d} 起还没有新的审查，有了之后会出现在这里。",
@@ -168,6 +171,17 @@ const zh = {
   "ov.eng.by_direct": "{n}/{of} 个",
   "ov.eng.tip_findings": "平均每轮发现的 PR 自身问题数及严重度分布（高/中/低/建议）",
   "ov.eng.old_noise": "另报 {n} 老问题",
+  "ov.eng.col_tokens": "Token",
+  "ov.eng.tip_tokens": "输入加输出，只算报了用量的审查",
+  "ov.eng.tok_split": "输入 {in} · 输出 {out}",
+  "ov.eng.tok_in": "输入 {in}",
+  "ov.eng.tok_avg": "平均每轮 {n}",
+  "ov.eng.tok_unknown": "{n} 轮没报用量，不在内",
+  "ov.eng.total": "合计",
+  "ov.eng.models": "{n} 个模型",
+  "ov.eng.few": "次数少",
+  "ov.eng.prs": "{n} 个 PR",
+  "ov.eng.rounds_n": "{n} 轮",
   "rv.f.engine": "只看 {e} 审查的 PR",
 
   "rv.title": "审查记录",
@@ -323,10 +337,13 @@ const zh = {
   "av.remove_image": "移除图片",
   "av.reset": "恢复默认",
   "av.bad_image": "读不了这张图片",
-  "ov.eng.clear": "清除统计",
-  "ov.eng.clear_x": "清除 {x} 的统计",
-  "ov.eng.cleared": "从 {d} 起统计",
+  "ov.eng.clear": "重新统计",
+  "ov.eng.clear_x": "{x} 从现在起重新统计",
+  "ov.eng.cleared": "{d}起",
+  "ov.eng.restored": "计入全部",
   "ov.eng.undo": "恢复",
+  "ov.eng.undo_x": "{x} 恢复统计全部记录",
+  "ov.eng.undo_change": "撤销",
   "ov.eng.default_model": "默认模型",
   "pl.random_help": "每次审查按权重从启用的引擎和模型里抽一个，失败（额度用完、未登录、超时等）就换下一个。",
   "pl.last_engine": "至少要启用一个审查引擎",
@@ -623,6 +640,8 @@ const en: typeof zh = {
   "rd.failed": "Failed",
   "rd.failed_n": "Failed {n}×",
   "rd.n_findings": "{n} finding(s)",
+  "tok.cache": "{p} cached",
+  "tok.tip": "{all} input tokens, {cached} of them from the cache",
   "rd.n_new": "{n} new",
   "rd.more_raised": "{n} more raised before",
   "rd.all_raised": "All {n} raised before",
@@ -704,9 +723,10 @@ const en: typeof zh = {
   "ov.eng.show": "Show {x}",
   "ov.eng.data": "Statistics",
   "ov.eng.data_all": "Counting every review.",
-  "ov.eng.data_since": "Counting from {d}. No review was deleted; restore to count them all again.",
+  "ov.eng.data_since": "Counting from {d}. Earlier reviews are kept; restore to count them again.",
   "ov.eng.data_reset": "Once saved, counting starts afresh from now. No review is deleted, and you can restore them at any time.",
-  "ov.eng.reset": "Reset statistics",
+  "ov.eng.data_restore": "Once saved, every review counts again.",
+  "ov.eng.reset": "Count all afresh",
   "ov.eng.restore": "Count all reviews",
   "ov.eng.since": "Counting from {d}; click an engine to filter its reviews",
   "ov.eng.none_since": "No reviews since {d} yet; they will show up here.",
@@ -739,6 +759,17 @@ const en: typeof zh = {
   "ov.eng.by_direct": "{n} of {of} held, by you",
   "ov.eng.tip_findings": "Average PR-introduced findings per round and severity mix (high / medium / low / nit)",
   "ov.eng.old_noise": "+{n} pre-existing",
+  "ov.eng.col_tokens": "Tokens",
+  "ov.eng.tip_tokens": "Input plus output, over the reviews that reported usage",
+  "ov.eng.tok_split": "{in} in · {out} out",
+  "ov.eng.tok_in": "{in} in",
+  "ov.eng.tok_avg": "{n} per round on average",
+  "ov.eng.tok_unknown": "{n} rounds reported no usage and aren't counted",
+  "ov.eng.total": "Total",
+  "ov.eng.models": "{n} models",
+  "ov.eng.few": "few cases",
+  "ov.eng.prs": "{n} PRs",
+  "ov.eng.rounds_n": "{n} rounds",
   "rv.f.engine": "Only PRs reviewed by {e}",
 
   "rv.title": "Reviews",
@@ -894,10 +925,13 @@ const en: typeof zh = {
   "av.remove_image": "Remove image",
   "av.reset": "Reset",
   "av.bad_image": "Could not read this image",
-  "ov.eng.clear": "Clear stats",
-  "ov.eng.clear_x": "Clear the stats of {x}",
-  "ov.eng.cleared": "Counted since {d}",
+  "ov.eng.clear": "Count afresh",
+  "ov.eng.clear_x": "Count {x} afresh from now",
+  "ov.eng.cleared": "Since {d}",
+  "ov.eng.restored": "All reviews",
   "ov.eng.undo": "Restore",
+  "ov.eng.undo_x": "Count every review of {x} again",
+  "ov.eng.undo_change": "Undo",
   "ov.eng.default_model": "Default model",
   "pl.random_help": "Each review draws one of the engines and models switched on, by weight; when it fails (out of quota, signed out, timed out and so on) the next one takes over.",
   "pl.last_engine": "At least one review engine must be on",
@@ -1168,4 +1202,19 @@ export function ago(ts: number): string {
   if (s < 3600) return t("time.min", { n: Math.floor(s / 60) });
   if (s < 86400) return t("time.hour", { n: Math.floor(s / 3600) });
   return t("time.day", { n: Math.floor(s / 86400) });
+}
+
+/** "860", "12.4K", "1.4M": a number of tokens, short. */
+export function tokenCount(n: number): string {
+  const short = (x: number, unit: string) => `${x < 100 ? x.toFixed(1) : Math.round(x)}${unit}`;
+  return n < 1000 ? `${n}` : n < 999_500 ? short(n / 1000, "K") : short(n / 1e6, "M");
+}
+
+/** How much of the input came from the endpoint's prompt cache, as a label and its tooltip; null = not known. */
+export function cacheLabel(input?: number | null, cached?: number | null): { text: string; tip: string } | null {
+  if (!input || cached == null) return null;
+  return {
+    text: t("tok.cache", { p: `${Math.round((cached / input) * 100)}%` }),
+    tip: t("tok.tip", { all: tokenCount(input), cached: tokenCount(cached) }),
+  };
 }

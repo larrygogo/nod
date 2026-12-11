@@ -71,6 +71,14 @@ export interface EngineMetric {
   heldSettled: number;
   /** Of those, the ones you approved anyway with "Approve now". */
   overridden: number;
+  /** Input tokens of the rounds whose endpoint said how many came from its prompt cache, and that many. */
+  input: number;
+  cached: number;
+  /** Tokens of the rounds whose engine said what it used: their input, their output (where said), and how many such
+   *  rounds there were. */
+  tokIn: number;
+  tokOut: number;
+  metered: number;
 }
 
 /** From when on the comparison counts: one time for everything, or one per engine and model. */
@@ -200,7 +208,7 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
       m = {
         engine: id, ...(byModel ? { model } : {}), rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0,
         sev: { high: 0, medium: 0, low: 0, nit: 0 }, ownFindings: 0, oldFindings: 0,
-        followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, prSet: new Set(),
+        followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, input: 0, cached: 0, tokIn: 0, tokOut: 0, metered: 0, prSet: new Set(),
       };
       map.set(k, m);
     }
@@ -224,6 +232,15 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
       const m = get(eid, x.model);
       m.rounds++;
       m.prSet.add(prKey);
+      if (x.input_tokens && x.cached_tokens != null) {
+        m.input += x.input_tokens;
+        m.cached += x.cached_tokens;
+      }
+      if (x.input_tokens) {
+        m.tokIn += x.input_tokens;
+        m.tokOut += x.output_tokens ?? 0;
+        m.metered++;
+      }
       const sNow = serious(x.findings);
       if (x.event === "APPROVE" && !x.direct && !x.withdrawn && sNow === 0) m.approved++;
       else if (x.event === "COMMENT") m.commented++;
