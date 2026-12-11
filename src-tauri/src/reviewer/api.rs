@@ -2139,7 +2139,10 @@ mod tests {
             (
                 ROUTE,
                 200,
-                with(read.clone(), json!({"prompt_tokens": 1000, "completion_tokens": 40})),
+                with(
+                    read.clone(),
+                    json!({"prompt_tokens": 1000, "completion_tokens": 40}),
+                ),
             ),
             (
                 ROUTE,
@@ -2163,7 +2166,11 @@ mod tests {
             .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert_eq!(
-            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens),
+            (
+                v.meta.input_tokens,
+                v.meta.cached_tokens,
+                v.meta.output_tokens
+            ),
             (Some(3000), Some(1850), Some(340))
         );
         // an endpoint that never says: not known, rather than none
@@ -2176,7 +2183,11 @@ mod tests {
             .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap();
         assert_eq!(
-            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens),
+            (
+                v.meta.input_tokens,
+                v.meta.cached_tokens,
+                v.meta.output_tokens
+            ),
             (Some(10), None, None)
         );
     }

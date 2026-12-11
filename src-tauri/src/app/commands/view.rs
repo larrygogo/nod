@@ -122,7 +122,11 @@ fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>, Opt
                 && r.engine == v.meta.engine
                 && r.summary == v.summary =>
         {
-            (v.meta.input_tokens, v.meta.cached_tokens, v.meta.output_tokens)
+            (
+                v.meta.input_tokens,
+                v.meta.cached_tokens,
+                v.meta.output_tokens,
+            )
         }
         _ => (r.input_tokens, r.cached_tokens, r.output_tokens),
     }
