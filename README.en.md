@@ -120,7 +120,7 @@ In **Overview**, expand an engine to compare individual models. Hover over a rat
 After changing models or weights, reset the comparison for one model, one engine or all engines. You can restore
 the full history at any time.
 
-The latest development build also shows token usage. Hover over a total to see the input and output counts.
+Nod 0.1.5 also shows token usage. Hover over a total to see the input and output counts.
 The cache percentage shows how much input came from the prompt cache when the provider reports it.
 `≥` marks a partial total. Only rounds with both input and output counts contribute to the average.
 

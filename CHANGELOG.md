@@ -3,7 +3,13 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-13
+
+### Reviews and approvals
+
+- Dry runs skip automatic approval even when a review fails. Nod checks the latest commit and PR state before approving after a failed review, and skips direct approval on drafts.
+- Duplicate approval requests for the same commit are skipped. Nod remembers earlier direct approvals for withdrawal and shows errors when a withdrawal fails or is interrupted.
+- Reviewing again uses the original account. Cancellation is scoped to the account and commit. Pending requests survive worker restarts and retain model choices across connection failures.
 
 ### Engines and models
 
