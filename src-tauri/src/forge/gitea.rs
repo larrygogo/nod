@@ -55,6 +55,7 @@ impl Gitea {
     fn to_pr(repo: &str, d: &Value) -> Pr {
         let title = s(d, "title");
         Pr {
+            run_key: None,
             repo: repo.into(),
             number: d["number"].as_u64().unwrap_or_default(),
             draft: d["draft"].as_bool().unwrap_or(false)

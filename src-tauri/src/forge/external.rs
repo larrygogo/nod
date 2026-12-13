@@ -43,6 +43,7 @@ impl ExternalForge {
 fn pr_from(v: Value) -> Result<Pr> {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     Ok(Pr {
+        run_key: None,
         repo: s("repo"),
         number: v["number"]
             .as_u64()

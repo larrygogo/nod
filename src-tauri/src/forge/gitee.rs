@@ -139,6 +139,7 @@ impl Gitee {
             .unwrap_or_default()
             .to_string();
         Ok(Pr {
+            run_key: None,
             repo: repo.into(),
             number: n,
             title: s(d, "title"),

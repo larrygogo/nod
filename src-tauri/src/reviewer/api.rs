@@ -626,6 +626,7 @@ struct Outcome {
     cached: Option<u64>,
     /// Output tokens of the requests (None: it never said).
     output: Option<u64>,
+    partial_usage: bool,
     unseen: Vec<String>,
     unseen_minor: Vec<String>,
 }
@@ -998,7 +999,7 @@ fn converse(
     start: Instant,
 ) -> Result<Ended> {
     let en = cfg.language == "en";
-    let key = pr.key();
+    let key = pr.tracking_key();
     // the review's time limit: past it the tools are withdrawn and one last request (at most 5 minutes) may answer,
     // which keeps the review well inside the limit after which the worker takes it for dead and queues it again
     let limit = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
@@ -1048,6 +1049,7 @@ fn converse(
     t.size_pages();
     let mut requests = 0u64;
     let (mut input, mut cached, mut output) = (0u64, None::<u64>, None::<u64>);
+    let mut partial_usage = false;
     // whether the endpoint has answered at all yet
     let mut answered = false;
     let (mut closing, mut json_mode, mut fixed) = (false, true, false);
@@ -1198,7 +1200,9 @@ fn converse(
         }
         answered = true;
         t.delivered();
-        input += res["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        let prompt = res["usage"]["prompt_tokens"].as_u64();
+        partial_usage |= prompt.is_none() || res["usage"]["completion_tokens"].as_u64().is_none();
+        input += prompt.unwrap_or(0);
         if let Some(n) = res["usage"]["completion_tokens"].as_u64() {
             *output.get_or_insert(0) += n;
         }
@@ -1328,6 +1332,7 @@ fn converse(
                     input,
                     cached,
                     output,
+                    partial_usage,
                     unseen,
                     unseen_minor,
                 })));
@@ -1400,7 +1405,7 @@ impl Engine for Api {
         }
         let start = Instant::now();
         // no child process to kill: a direct approval asks this review to stop between its requests
-        let _running = crate::util::track_in_process(&pr.key());
+        let _running = crate::util::track_in_process(&pr.tracking_key());
         let o = match converse(cfg, pr, wt, ctx, discussion, platform, true, start)? {
             Ended::Done(o) => o,
             Ended::NoTools => {
@@ -1421,10 +1426,11 @@ impl Engine for Api {
         v.meta.unseen_minor = o.unseen_minor;
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.turns = Some(o.requests);
+        v.meta.partial_usage = o.partial_usage;
+        v.meta.output_tokens = o.output;
         if o.input > 0 {
             v.meta.input_tokens = Some(o.input);
             v.meta.cached_tokens = o.cached;
-            v.meta.output_tokens = o.output;
             crate::info!(
                 "{}: {} requests, {} input tokens, {}",
                 pr.key(),
@@ -2173,6 +2179,7 @@ mod tests {
             ),
             (Some(3000), Some(1850), Some(340))
         );
+        assert!(v.meta.partial_usage);
         // an endpoint that never says: not known, rather than none
         let f = fake::serve(vec![(
             ROUTE,

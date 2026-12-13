@@ -106,6 +106,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("note.system_failed", "自动审查整轮失败，没有审查任何 PR。原因：{err}", "A whole polling round failed; no PR was reviewed. Error: {err}"),
     // direct approve feedback
     ("direct.interrupted", "操作中断，请在代码托管平台核对批准状态。", "Action interrupted. Check approval status on the code host."),
+    ("direct.unavailable", "草稿或试审模式下无法批准。", "Approval is unavailable for drafts or dry runs."),
     ("direct.working", "⏳ 正在直接通过…", "⏳ Approving…"),
     ("direct.closed", "⚠️ PR 已关闭或合并，没有 approve。", "⚠️ The PR is closed or merged; not approved."),
     ("direct.own_pr", "⚠️ 这是你自己的 PR，GitHub 不允许 approve。", "⚠️ This is your own PR; GitHub does not allow approving it."),

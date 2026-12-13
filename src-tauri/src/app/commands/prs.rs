@@ -51,12 +51,22 @@ pub(crate) fn hand_to_worker(account: &str, line: &str) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn track_pr(
     pr: String,
+    account: Option<String>,
     again: Option<bool>,
     engine: Option<String>,
     model: Option<String>,
 ) -> Result<String, String> {
     let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
-    let (acc, r, n) = crate::forge::resolve(&c, &pr).map_err(|e| format!("{e:#}"))?;
+    let mut routing = c.clone();
+    if let Some(id) = account {
+        let selected = c
+            .accounts()
+            .into_iter()
+            .find(|item| item.enabled && item.id == id)
+            .ok_or_else(|| format!("Account unavailable: {id}"))?;
+        routing.forges = vec![selected];
+    }
+    let (acc, r, n) = crate::forge::resolve(&routing, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
     let (cc, acc2, r2) = (c.clone(), acc.clone(), r.clone());
     let zh = c.language != "en";

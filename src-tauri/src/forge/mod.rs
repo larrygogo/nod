@@ -17,6 +17,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pr {
+    pub run_key: Option<String>,
     pub repo: String,
     pub number: u64,
     pub title: String,
@@ -31,6 +32,10 @@ pub struct Pr {
 }
 
 impl Pr {
+    pub fn tracking_key(&self) -> String {
+        self.run_key.clone().unwrap_or_else(|| self.key())
+    }
+
     pub fn key(&self) -> String {
         format!("{}#{}", self.repo, self.number)
     }

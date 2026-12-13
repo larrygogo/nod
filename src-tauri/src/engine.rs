@@ -101,6 +101,16 @@ impl Store {
     }
 
     pub fn save(&self) {
+        if let Err(err) = self.try_save() {
+            warn!("saving the records failed: {err:#}");
+        }
+    }
+
+    pub(crate) fn run_key(&self, key: &str, sha: &str) -> String {
+        format!("{}:{}:{key}:{sha}", self.account.len(), self.account)
+    }
+
+    pub(crate) fn try_save(&self) -> Result<()> {
         // Hold the lock while writing so a slower save can never overwrite a newer snapshot.
         let guard = self.lock();
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
@@ -120,15 +130,12 @@ impl Store {
             .filter(|k| !now.contains_key(k))
             .collect();
         if changed.is_empty() && removed.is_empty() {
-            return;
+            return Ok(());
         }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        match crate::db::write_prs(&mut conn, &self.account, &changed, &removed) {
-            Ok(()) => {
-                *saved = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
-            }
-            Err(e) => warn!("saving the records failed: {e:#}"),
-        }
+        crate::db::write_prs(&mut conn, &self.account, &changed, &removed)?;
+        *saved = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
+        Ok(())
     }
 }
 
@@ -415,6 +422,9 @@ impl Engine {
 
     pub fn review_one(&self, pr: &Pr) {
         let key = pr.key();
+        let mut scoped = pr.clone();
+        scoped.run_key = Some(self.store.run_key(&key, &pr.head));
+        let pr = &scoped;
         let attempts = self.store.with(&key, |e| {
             if e.sha != pr.head {
                 e.sha = pr.head.clone();
@@ -533,6 +543,7 @@ impl Engine {
                         input_tokens: v.meta.input_tokens,
                         cached_tokens: v.meta.cached_tokens,
                         output_tokens: v.meta.output_tokens,
+                        partial_usage: v.meta.partial_usage,
                         ..Default::default()
                     });
                     e.verdict = Some(v);
@@ -652,7 +663,7 @@ impl Engine {
                     };
                     self.note(&key, "wait", &msg, None);
                 }
-                if failed && review::always_approve(&self.cfg, pr, &self.me) {
+                if failed && !self.cfg.dry_run && review::always_approve(&self.cfg, pr, &self.me) {
                     // on the always-approve list: approve even though the review did not finish
                     match self.approve_without_review(pr, &text) {
                         Ok(()) => return,
@@ -927,6 +938,23 @@ impl Engine {
     /// A PR on the always-approve list whose review failed: approve it with a note that the review did not finish.
     fn approve_without_review(&self, pr: &Pr, err: &str) -> Result<()> {
         let key = pr.key();
+        let lock = self.store.pr_lock(&key);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let current = self.forge.fetch_pr(&pr.repo, pr.number)?;
+        anyhow::ensure!(
+            !self.cfg.dry_run
+                && current.head == pr.head
+                && self.allowed(&current.repo)
+                && review::always_approve(&self.cfg, &current, &self.me)
+                && self
+                    .store
+                    .get(&key)
+                    .is_some_and(|entry| entry.status == "failed"
+                        && entry.sha == current.head
+                        && !entry.aborted),
+            "PR no longer eligible for approval"
+        );
+        let pr = &current;
         let body = serde_json::json!({
             "commit_id": pr.head, "event": "APPROVE",
             "body": tf(self.lang(), "review.always_failed", &[("err", &truncate(err, 300))]),
@@ -1055,6 +1083,7 @@ impl Engine {
                 .iter()
                 .copied()
                 .chain(e.direct_approve_id)
+                .chain(e.prior_direct_ids.iter().copied())
                 .collect();
             let (r, n) = parse_key(key)?;
             let pr = self.forge.fetch_pr(&r, n)?;
@@ -1077,6 +1106,7 @@ impl Engine {
                 self.store.with(key, |e| {
                     e.approve_ids.clear();
                     e.direct_approve_id = None;
+                    e.prior_direct_ids.clear();
                     for r in e
                         .rounds
                         .iter_mut()
@@ -1123,6 +1153,9 @@ impl Engine {
             let res: Result<Option<String>> = (|| {
                 let (r, n) = parse_key(key)?;
                 let pr = self.forge.fetch_pr(&r, n)?;
+                if pr.draft || self.cfg.dry_run {
+                    return Ok(Some(t(&lang, "direct.unavailable")));
+                }
                 if pr.state != "open" {
                     return Ok(Some(t(&lang, "direct.closed")));
                 }
@@ -1143,6 +1176,12 @@ impl Engine {
                 // A verdict for this commit whose comments are not on GitHub yet goes up with the approval, so
                 // approving early does not throw the findings away.
                 let e0 = self.store.get(key).unwrap_or_default();
+                if e0.sha == sha
+                    && (e0.status == "direct_approved"
+                        || (e0.status == "posted" && e0.event.as_deref() == Some("APPROVE")))
+                {
+                    return Ok(Some(String::new()));
+                }
                 let full = e0
                     .verdict
                     .as_ref()
@@ -1183,11 +1222,15 @@ impl Engine {
                     e.direct_at = now();
                     e.posted_at = now();
                     e.event = Some("APPROVE".into());
-                    e.direct_approve_id = Some(id);
+                    if let Some(previous) = e.direct_approve_id.replace(id) {
+                        if previous != id && !e.prior_direct_ids.contains(&previous) {
+                            e.prior_direct_ids.push(previous);
+                        }
+                    }
                     e.action_msg.clear();
                     e.record_outcome(sha, "APPROVE", &url, true);
                 });
-                let killed = util::abort(key);
+                let killed = util::abort(&self.store.run_key(key, sha));
                 self.store
                     .with(key, |e| e.aborted_review = killed || was_running);
                 info!("{key}: approved directly {url}");

@@ -149,10 +149,11 @@ impl Daemon {
         let key = pr.key();
         let (queued, superseded) = self.store().with(&key, |e| {
             if !ok(e) {
-                return (false, false);
+                return (false, None);
             }
             // A review of an older commit still running would be thrown away when it ends: stop it now.
-            let superseded = e.status == "reviewing" && e.sha != pr.head;
+            let superseded = (e.status == "reviewing" && e.sha != pr.head)
+                .then(|| self.store().run_key(&key, &e.sha));
             if e.sha != pr.head {
                 e.verdict = None;
                 e.verdict_sha.clear();
@@ -182,7 +183,7 @@ impl Daemon {
             return false;
         }
         self.store().save();
-        if superseded && crate::util::abort(&key) {
+        if superseded.is_some_and(|old| crate::util::abort(&old)) {
             info!("{key}: stopped the review of the previous commit");
         }
         self.engine.refresh(&key, None, true); // notify first, then review
@@ -270,6 +271,7 @@ impl Daemon {
                 }
                 self.apply_approval(&line);
             }
+            self.store().try_save()?;
             conn.execute("DELETE FROM queue WHERE id = ?1", [id])?;
         }
         Ok(())
@@ -369,9 +371,13 @@ impl Daemon {
                 if pr.state != "open" {
                     continue; // merged or closed: stop tracking
                 }
-                keep.push(line.to_string());
                 let mut e = self.store().get(&pr.key()).unwrap_or_default();
                 let busy = ["queued", "reviewing"].contains(&e.status.as_str());
+                if (force || pick.is_some()) && (pr.draft || (busy && e.sha == pr.head)) {
+                    keep.push(original.to_string());
+                    continue;
+                }
+                keep.push(line.to_string());
                 if let Some((engine, model)) = pick.clone() {
                     // asked for by name: reviewed again with it even when this commit was reviewed already
                     force = true;
@@ -403,6 +409,7 @@ impl Daemon {
             let mut once = HashSet::new();
             keep.retain(|l| once.insert(l.clone()));
             if !tracked.iter().map(|(_, line)| line).eq(keep.iter()) {
+                self.store().try_save()?;
                 let tx = conn.transaction()?;
                 for (id, _) in tracked {
                     tx.execute("DELETE FROM queue WHERE id = ?1", [id])?;

@@ -109,14 +109,16 @@ pub(crate) struct RoundView {
     pub(crate) input_tokens: Option<u64>,
     pub(crate) cached_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
+    pub(crate) partial_usage: bool,
 }
 
 /// A round's token counts (input, cached, output). Rounds recorded before they kept them still have them on the
 /// verdict, when it is theirs.
-fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>, Option<u64>, bool) {
     match &e.verdict {
         Some(v)
             if r.input_tokens.is_none()
+                && r.output_tokens.is_none()
                 && r.error.is_none()
                 && r.sha == e.verdict_sha
                 && r.engine == v.meta.engine
@@ -126,9 +128,15 @@ fn tokens(e: &Entry, r: &crate::record::Round) -> (Option<u64>, Option<u64>, Opt
                 v.meta.input_tokens,
                 v.meta.cached_tokens,
                 v.meta.output_tokens,
+                v.meta.partial_usage,
             )
         }
-        _ => (r.input_tokens, r.cached_tokens, r.output_tokens),
+        _ => (
+            r.input_tokens,
+            r.cached_tokens,
+            r.output_tokens,
+            r.partial_usage,
+        ),
     }
 }
 
@@ -197,7 +205,7 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
             .iter()
             .rev()
             .map(|r| {
-                let (input_tokens, cached_tokens, output_tokens) = tokens(e, r);
+                let (input_tokens, cached_tokens, output_tokens, partial_usage) = tokens(e, r);
                 RoundView {
                     sha: r.sha.chars().take(7).collect(),
                     at: r.at,
@@ -215,6 +223,7 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
                     input_tokens,
                     cached_tokens,
                     output_tokens,
+                    partial_usage,
                 }
             })
             .collect(),

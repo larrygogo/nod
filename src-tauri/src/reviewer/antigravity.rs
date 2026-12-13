@@ -180,7 +180,7 @@ impl Engine for Antigravity {
         ]);
         let start = Instant::now();
         let limit = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
-        let key = pr.key();
+        let key = pr.tracking_key();
         let turn = |ask: &str, conversation: Option<&str>| -> Result<(String, String)> {
             let a = args(cfg, &exe, ctx, ask, conversation);
             let argv: Vec<&str> = a.iter().map(String::as_str).collect();

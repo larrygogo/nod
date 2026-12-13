@@ -486,6 +486,7 @@ impl Forge for Gh {
             s(&d, "state")
         };
         Ok(Pr {
+            run_key: None,
             repo: repo.into(),
             number,
             title: s(&d, "title"),
@@ -612,6 +613,7 @@ impl Forge for Gh {
         };
         if state == "open" {
             let pr = Pr {
+                run_key: None,
                 repo: repo.into(),
                 number,
                 title: st.title.clone(),
@@ -824,6 +826,7 @@ mod tests {
 
     fn pr() -> Pr {
         Pr {
+            run_key: None,
             repo: "o/r".into(),
             number: 3,
             title: "t".into(),

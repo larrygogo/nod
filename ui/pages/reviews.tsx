@@ -472,7 +472,7 @@ export function Detail({ r }: { r: Row }) {
     && r.status !== "direct_approved" && !(r.event === "APPROVE" && r.status === "posted");
   const canAgain = open && r.pr_state !== "draft" && !["queued", "reviewing"].includes(r.status);
   const again = async () => {
-    try { await api.track(r.url || r.key, true); toast(t("rv.again_started")); later(); }
+    try { await api.track(r.key, true, "", "", r.account); toast(t("rv.again_started")); later(); }
     catch (e) { toast(errText(e), "bad"); }
   };
   const act = async (what: "approve" | "withdraw") => {
@@ -545,7 +545,7 @@ export function Detail({ r }: { r: Row }) {
       {r.status === "closed" && !r.event && r.summary && (
         <Note>{t(r.commented ? "rv.closed_commented" : r.earlier_approved ? "rv.not_posted_earlier" : "rv.not_posted", { sha: r.sha })}</Note>
       )}
-      {r.action_msg && !r.direct_busy && r.status !== "direct_approved" && <Note tone="warn">{r.action_msg}</Note>}
+      {r.action_msg && !r.direct_busy && <Note tone="warn">{r.action_msg}</Note>}
       {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
       {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
       {r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
@@ -646,7 +646,7 @@ function AgainWithDialog({ r, onClose }: { r: Row; onClose: (sent: boolean) => v
   const [busy, setBusy] = useState(false);
   const go = async () => {
     setBusy(true);
-    try { await api.track(r.url || r.key, true, choice.engine, choice.model); toast(t("rv.again_started")); onClose(true); }
+    try { await api.track(r.key, true, choice.engine, choice.model, r.account); toast(t("rv.again_started")); onClose(true); }
     catch (e) { toast(errText(e), "bad"); setBusy(false); }
   };
   return (
