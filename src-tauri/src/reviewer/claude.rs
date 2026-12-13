@@ -78,7 +78,7 @@ impl Engine for Claude {
         let env = claude_env(cfg);
         let start = Instant::now();
         let timeout = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
-        let key = pr.key();
+        let key = pr.tracking_key();
         let o = run_raw(
             &argv,
             RunOpts {

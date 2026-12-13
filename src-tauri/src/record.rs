@@ -69,6 +69,7 @@ pub struct Round {
     pub cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    pub partial_usage: bool,
 }
 
 /// An engine (and model) someone picked for reviewing one commit of a PR.
@@ -140,6 +141,8 @@ pub struct Entry {
     pub approve_ids: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct_approve_id: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prior_direct_ids: Vec<u64>,
     pub aborted: bool,
     pub aborted_review: bool,
     pub direct_busy: bool,

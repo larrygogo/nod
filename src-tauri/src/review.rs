@@ -88,6 +88,7 @@ pub struct Meta {
     /// Output tokens of all the engine's requests (when it says).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    pub partial_usage: bool,
     /// The review looked at what changed since this commit, the last one reviewed before; empty = the whole PR.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub since: String,
@@ -745,6 +746,7 @@ pub mod tests {
 
     pub fn pr(author: &str) -> Pr {
         Pr {
+            run_key: None,
             repo: "acme/app".into(),
             number: 1,
             title: "t".into(),

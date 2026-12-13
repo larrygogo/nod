@@ -89,7 +89,7 @@ sha: string, at: number, engine: string, summary: string, event: string | null, 
  * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
  * = not known.
  */
-input_tokens: number | null, cached_tokens: number | null, output_tokens: number | null, };
+input_tokens: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, };
 
 export type Check = { id: string, name: string, ok: boolean, 
 /**

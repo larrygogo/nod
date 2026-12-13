@@ -245,7 +245,7 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
         m.input += x.input_tokens;
         m.cached += x.cached_tokens;
       }
-      if (x.input_tokens != null && x.output_tokens != null) {
+      if (!x.partial_usage && x.input_tokens != null && x.output_tokens != null) {
         m.complete++;
         m.completeTokens += x.input_tokens + x.output_tokens;
       }

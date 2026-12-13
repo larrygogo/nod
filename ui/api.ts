@@ -44,7 +44,7 @@ export const api = {
   restart: () => invoke<void>("restart_worker"),
   autostart: (on: boolean) => invoke<void>("set_autostart", { on }),
   /** `engine` (and `model`): review with that one first instead of one switched on at random. */
-  track: (pr: string, again = false, engine = "", model = "") => invoke<string>("track_pr", { pr, again, engine: engine || null, model: model || null }),
+  track: (pr: string, again = false, engine = "", model = "", account?: string) => invoke<string>("track_pr", { pr, again, engine: engine || null, model: model || null, account }),
   importOld: () => invoke<string[]>("import_old"),
   open: (which: "data" | "log" | "plugins") => invoke<void>("open_location", { which }),
   exportConfig: () => invoke<string>("export_config"),

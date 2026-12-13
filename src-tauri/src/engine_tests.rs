@@ -66,6 +66,7 @@ impl Fake {
     fn pr(&self) -> Pr {
         let w = self.w();
         Pr {
+            run_key: None,
             repo: "o/r".into(),
             number: 1,
             title: "t".into(),
@@ -182,7 +183,7 @@ impl Reviewer for Fake {
             } else {
                 vec!["sleep", "20"]
             };
-            let key = pr.key();
+            let key = pr.tracking_key();
             util::run(
                 &sleeper,
                 util::RunOpts {
@@ -393,18 +394,24 @@ fn approve_from_the_window() {
     assert_eq!(f.w().posts, vec!["COMMENT"]);
     let track = dir.path().join("nod.db");
     let d = Daemon::with_db("github", with_cfg(&en, |_| {}), track.clone());
+    en.store
+        .with("o/r#1", |entry| entry.direct_approve_id = Some(1));
+    queue(&track, crate::db::kind::APPROVE, &format!("o/r#1 {HEAD}"));
     queue(&track, crate::db::kind::APPROVE, &format!("o/r#1 {HEAD}"));
     d.take_approvals();
     assert_eq!(f.w().posts, vec!["COMMENT", "APPROVE"]);
+    assert!(e(&en).action_msg.is_empty());
+    assert!(!e(&en).direct_busy);
     assert_eq!(e(&en).status, "direct_approved");
     d.take_approvals(); // handled once
     assert_eq!(f.w().posts.len(), 2);
 
     // "Withdraw approval": the approval is dismissed and the record says so
-    f.w().reviews = vec![(2, "APPROVED".into())];
+    f.w().reviews = vec![(1, "APPROVED".into()), (2, "APPROVED".into())];
     queue(&track, crate::db::kind::APPROVE, "withdraw o/r#1");
     d.take_approvals();
-    assert_eq!(f.w().dismissed, vec![2]);
+    assert_eq!(f.w().dismissed, vec![1, 2]);
+    assert!(e(&en).prior_direct_ids.is_empty());
     let x = e(&en);
     assert_eq!(
         (x.status.as_str(), x.direct_approve_id, x.approve_ids.len()),
@@ -1077,11 +1084,16 @@ fn click_while_claude_runs_kills_it() {
     f.w().claude_proc = true;
     let d = daemon(&en);
     d.enqueue(f.pr());
-    wait_for(|| util::abort_target_exists("o/r#1"));
-    assert!(util::abort_target_exists("o/r#1"));
+    wait_for(|| util::abort_target_exists(&en.store.run_key("o/r#1", &e(&en).sha)));
+    assert!(util::abort_target_exists(
+        &en.store.run_key("o/r#1", &e(&en).sha)
+    ));
     let start = Instant::now();
     click(&d, "me-id").unwrap();
-    wait_for(|| e(&en).status == "direct_approved" && !util::abort_target_exists("o/r#1"));
+    wait_for(|| {
+        e(&en).status == "direct_approved"
+            && !util::abort_target_exists(&en.store.run_key("o/r#1", &e(&en).sha))
+    });
     thread::sleep(Duration::from_millis(300));
     assert!(
         start.elapsed() < Duration::from_secs(10),
@@ -1434,6 +1446,70 @@ fn offline_tracking_preserves_review_options() {
     assert_eq!(queued(&db, crate::db::kind::TRACK), request);
 }
 
+#[test]
+fn failed_review_respects_dry_run_and_new_head() {
+    let (forge, engine, _dir) = setup();
+    forge.w().claude_fail = true;
+    let configured = with_cfg(&engine, |cfg| {
+        cfg.review.max_attempts = 1;
+        cfg.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    let original = forge.pr();
+    with_cfg(&engine, |cfg| {
+        *cfg = configured.cfg.clone();
+        cfg.dry_run = true;
+    })
+    .review_one(&original);
+    assert!(forge.w().posts.is_empty());
+    forge.w().pr_head = "bbbbbbb2".into();
+    configured.review_one(&original);
+    assert!(forge.w().posts.is_empty());
+    forge.w().pr_draft = true;
+    configured.direct_approve("o/r#1", "bbbbbbb2");
+    assert!(forge.w().posts.is_empty());
+}
+
+#[test]
+fn busy_review_keeps_explicit_request() {
+    let (forge, engine, dir) = setup();
+    let db = dir.path().join("nod.db");
+    let daemon = Daemon::with_db("github", with_cfg(&engine, |_| {}), db.clone());
+    daemon.enqueue(forge.pr());
+    queue(&db, crate::db::kind::TRACK, "o/r#1!!");
+    daemon.poll_once().unwrap();
+    assert_eq!(queued(&db, crate::db::kind::TRACK), "o/r#1!!");
+}
+
+#[test]
+fn recovery_requires_durable_record() {
+    let (_forge, engine, dir) = setup();
+    let db = dir.path().join("nod.db");
+    let daemon = Daemon::with_db("github", with_cfg(&engine, |_| {}), db.clone());
+    let conn = crate::db::open_at(&db).unwrap();
+    let kind = crate::db::kind::APPROVE;
+    queue(&db, kind, "inflight withdraw o/r#1");
+    conn.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON prs BEGIN SELECT RAISE(FAIL, 'offline'); END;",
+    )
+    .unwrap();
+    daemon.take_approvals();
+    assert_eq!(crate::db::pending(&conn, "github", kind).unwrap().len(), 1);
+    conn.execute_batch("DROP TRIGGER refuse").unwrap();
+    daemon.take_approvals();
+    assert!(crate::db::pending(&conn, "github", kind)
+        .unwrap()
+        .is_empty());
+    let reopened = Store::open(Some(db), "github").unwrap();
+    assert!(!reopened.get("o/r#1").unwrap().action_msg.is_empty());
+    assert_ne!(
+        reopened.run_key("o/r#1", HEAD),
+        Store::open(None, "other").unwrap().run_key("o/r#1", HEAD)
+    );
+}
+
 /// Queue a line for the "github" account's worker in a test database.
 fn queue(db: &std::path::Path, kind: &str, line: &str) {
     let c = crate::db::open_at(db).unwrap();
@@ -1505,22 +1581,26 @@ fn a_new_commit_stops_the_review_of_the_old_one() {
     f.w().claude_proc = true;
     let d = daemon(&en);
     d.enqueue(f.pr());
-    wait_for(|| util::abort_target_exists("o/r#1"));
-    assert!(util::abort_target_exists("o/r#1"));
+    wait_for(|| util::abort_target_exists(&en.store.run_key("o/r#1", &e(&en).sha)));
+    assert!(util::abort_target_exists(
+        &en.store.run_key("o/r#1", &e(&en).sha)
+    ));
     let start = Instant::now();
     f.w().pr_head = "bbbbbbb2".into();
     d.enqueue(f.pr());
     wait_for(|| {
         let x = e(&en);
-        x.sha == "bbbbbbb2" && x.status == "reviewing" && util::abort_target_exists("o/r#1")
+        x.sha == "bbbbbbb2"
+            && x.status == "reviewing"
+            && util::abort_target_exists(&en.store.run_key("o/r#1", &e(&en).sha))
     });
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "the old commit's 20 s review was not stopped"
     );
     assert_eq!(e(&en).sha, "bbbbbbb2");
-    util::abort("o/r#1"); // do not leave the second sleeper running
-    wait_for(|| !util::abort_target_exists("o/r#1"));
+    util::abort(&en.store.run_key("o/r#1", &e(&en).sha)); // do not leave the second sleeper running
+    wait_for(|| !util::abort_target_exists(&en.store.run_key("o/r#1", &e(&en).sha)));
 }
 
 /// An upgrade from a version that kept the Feishu card's ids on the record itself (state.json of 0.1.x, read into the

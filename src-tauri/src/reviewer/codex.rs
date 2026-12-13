@@ -133,7 +133,7 @@ impl Engine for Codex {
             "OPENAI_BASE_URL",
         ]);
         let start = Instant::now();
-        let key = pr.key();
+        let key = pr.tracking_key();
         let o = run_raw(
             &argv,
             RunOpts {

@@ -264,7 +264,7 @@ impl Engine for Kimi {
         );
         let start = Instant::now();
         let started = std::time::SystemTime::now();
-        let key = pr.key();
+        let key = pr.tracking_key();
         let o = run_raw(
             &argv,
             RunOpts {
