@@ -239,7 +239,7 @@ function useModelName(engines: string[]) {
 const emptyMetric = (engine: string, model: string): EngineMetric => ({
   engine, model, rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0, sev: { high: 0, medium: 0, low: 0, nit: 0 },
   ownFindings: 0, oldFindings: 0, followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, input: 0, cached: 0,
-  tokIn: 0, tokOut: 0, metered: 0,
+  tokIn: 0, tokOut: 0, metered: 0, complete: 0, completeTokens: 0,
 });
 
 /** Side-by-side quality comparison across AI engines based on historical review outcomes; an engine that reviewed
@@ -351,7 +351,7 @@ function ManageEngines({ all, models, modelName, prefs, plugin, onClose }: {
     const n = [...o]; n.splice(from, 1); n.splice(to, 0, id); return n;
   });
   const name = (id: string) => plugin(id)?.name ?? id;
-  const now = () => Math.floor(Date.now() / 1000);
+  const now = () => Date.now() / 1000;
   /** Counted from `at` on (0: every review) — `at` is never a deletion, so any of these can be taken back. */
   const setReset = (key: string, at: number | undefined) => setResets((r) => {
     const n = { ...r };
@@ -508,13 +508,14 @@ function TokenCell({ m }: { m: EngineMetric }) {
     m.metered > 0 && (m.tokOut > 0
       ? t("ov.eng.tok_split", { in: tokenCount(m.tokIn), out: tokenCount(m.tokOut) })
       : t("ov.eng.tok_in", { in: tokenCount(m.tokIn) })),
-    m.metered > 0 && t("ov.eng.tok_avg", { n: tokenCount(Math.round((m.tokIn + m.tokOut) / m.metered)) }),
+    m.complete > 0 && t("ov.eng.tok_avg", { n: tokenCount(Math.round(m.completeTokens / m.complete)), count: m.complete }),
+    m.complete < m.metered && t("ov.eng.tok_partial", { n: m.metered - m.complete }),
     m.metered < m.rounds && t("ov.eng.tok_unknown", { n: m.rounds - m.metered }),
     t("ov.eng.tip_tokens"),
   ].filter(Boolean).join("\n");
   return (
     <span class="engine-cell dim engine-tok" data-label={t("ov.eng.col_tokens")} title={tip}>
-      {m.metered > 0 ? tokenCount(m.tokIn + m.tokOut) : "—"}
+      {m.metered > 0 ? (m.complete < m.metered ? "≥" : "") + tokenCount(m.tokIn + m.tokOut) : "—"}
       {cache && <small>{cache.text}</small>}
     </span>
   );
@@ -526,6 +527,7 @@ function TotalRow({ ms, withTokens }: { ms: EngineMetric[]; withTokens: boolean 
   const all = {
     ...emptyMetric("", ""), rounds: sum((m) => m.rounds), input: sum((m) => m.input),
     cached: sum((m) => m.cached), tokIn: sum((m) => m.tokIn), tokOut: sum((m) => m.tokOut), metered: sum((m) => m.metered),
+    complete: sum((m) => m.complete), completeTokens: sum((m) => m.completeTokens),
   };
   return (
     <div class="engine-row engine-total">

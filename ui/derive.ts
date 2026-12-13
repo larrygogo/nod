@@ -79,6 +79,8 @@ export interface EngineMetric {
   tokIn: number;
   tokOut: number;
   metered: number;
+  complete: number;
+  completeTokens: number;
 }
 
 /** From when on the comparison counts: one time for everything, or one per engine and model. */
@@ -86,18 +88,24 @@ export type Since = number | ((engine: string, model: string) => number);
 
 /** The rows with only the rounds the comparison counts (`since`); a row left with none drops out, unless it failed
  *  before failed rounds were recorded and its failure is recent enough. */
-function countedRows(all: Row[], since: Since): Row[] {
+type CountedRow = Row & { legacyFailure: boolean };
+
+function countedRows(all: Row[], since: Since): CountedRow[] {
   const from = typeof since === "number" ? () => since : since;
-  return all.map((r) => ({ ...r, rounds: r.rounds.filter((x) => x.at >= from(x.engine || r.engine, x.model)) }))
-    .filter((r) => r.rounds.length > 0 || (r.status === "failed" && r.at >= from(r.engine, "")));
+  const included = (at: number, cutoff: number) => !cutoff || at > cutoff;
+  return all.map((r) => ({
+    ...r,
+    legacyFailure: r.status === "failed" && included(r.at, from(r.engine, "")) && !r.rounds.some((x) => x.error && x.engine),
+    rounds: r.rounds.filter((x) => included(x.at, from(x.engine || r.engine, x.model))),
+  })).filter((r) => r.rounds.length > 0 || r.legacyFailure);
 }
 
 /** A row's failures: one per failed round (per engine that ran); a record from before failed rounds were kept has
  *  only its failed status, counted once for its engine's default model. */
-function failuresOf(r: Row): { engine: string; model: string; error: string; at: number }[] {
+function failuresOf(r: CountedRow): { engine: string; model: string; error: string; at: number }[] {
   const rounds = r.rounds.filter((x) => x.error && x.engine);
   if (rounds.length > 0) return rounds.map((x) => ({ engine: x.engine, model: x.model ?? "", error: x.error ?? "", at: x.at }));
-  return r.status === "failed" && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at }] : [];
+  return r.legacyFailure && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at }] : [];
 }
 
 /** What kind of trouble a failure was, in words a user acts on. A short, fixed list: the messages themselves vary
@@ -208,7 +216,8 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
       m = {
         engine: id, ...(byModel ? { model } : {}), rounds: 0, prs: 0, approved: 0, commented: 0, failed: 0,
         sev: { high: 0, medium: 0, low: 0, nit: 0 }, ownFindings: 0, oldFindings: 0,
-        followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, input: 0, cached: 0, tokIn: 0, tokOut: 0, metered: 0, prSet: new Set(),
+        followUps: 0, fixed: 0, heldSettled: 0, overridden: 0, input: 0, cached: 0, tokIn: 0, tokOut: 0, metered: 0,
+        complete: 0, completeTokens: 0, prSet: new Set(),
       };
       map.set(k, m);
     }
@@ -236,8 +245,12 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
         m.input += x.input_tokens;
         m.cached += x.cached_tokens;
       }
-      if (x.input_tokens) {
-        m.tokIn += x.input_tokens;
+      if (x.input_tokens != null && x.output_tokens != null) {
+        m.complete++;
+        m.completeTokens += x.input_tokens + x.output_tokens;
+      }
+      if (x.input_tokens != null || x.output_tokens != null) {
+        m.tokIn += x.input_tokens ?? 0;
         m.tokOut += x.output_tokens ?? 0;
         m.metered++;
       }

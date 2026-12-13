@@ -105,6 +105,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("note.rate_limited", "GitHub 已经限流 {min} 分钟：这个账号短时间内请求太多（同一账号下的其他工具也算在内），这段时间没有发现新的 PR。Nod 按 GitHub 的要求暂停，解除后自动继续。最后一次的错误：{err}", "GitHub has been rate limiting this account for {min} minutes (too many requests in a short time, other tools signed in as you included), so no new PR was found. Nod pauses as GitHub asks and carries on once it lifts. Last error: {err}"),
     ("note.system_failed", "自动审查整轮失败，没有审查任何 PR。原因：{err}", "A whole polling round failed; no PR was reviewed. Error: {err}"),
     // direct approve feedback
+    ("direct.interrupted", "操作中断，请在代码托管平台核对批准状态。", "Action interrupted. Check approval status on the code host."),
     ("direct.working", "⏳ 正在直接通过…", "⏳ Approving…"),
     ("direct.closed", "⚠️ PR 已关闭或合并，没有 approve。", "⚠️ The PR is closed or merged; not approved."),
     ("direct.own_pr", "⚠️ 这是你自己的 PR，GitHub 不允许 approve。", "⚠️ This is your own PR; GitHub does not allow approving it."),
