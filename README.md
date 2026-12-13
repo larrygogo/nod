@@ -1,145 +1,119 @@
 # Nod
 
-[简体中文](README.zh-CN.md)
+**简体中文** · [English](README.en.md)
 
-**Your personal code-review agent.** When someone requests your review on GitHub, Gitee or Gitea, Nod reviews
-the pull request on your own computer with the AI you choose (Claude Code, Codex, Antigravity, Kimi Code, or any OpenAI-compatible
-model), approves only when **your rules** allow it, and lets you know.
+**你的个人代码审查助手。** 别人在 GitHub、Gitee 或 Gitea 上请你审查 PR 时，Nod 在你自己的电脑上用你选的 AI 审查（Claude Code、Codex、Antigravity、Kimi Code 或任何兼容 OpenAI 接口的模型），只在**你定的规则**允许时才 approve，并通知你。
 
-It is a desktop app that lives in the system tray. Set it up once; from then on, when you are asked to review, it
-checks the PR out locally, has the AI review it read-only, and posts the result to the code host **as you**: real
-problems become inline comments, and it approves only when fixed rules say the change is clean. You hear about it
-through a desktop notification, a Feishu/Lark card (with an *Approve now* button), DingTalk, WeCom, Slack or a webhook.
+它是一个常驻在系统托盘的桌面应用。装好后走完一次引导，之后有人点名请你审查，它就把 PR 检出到本地，让 AI 在只读环境里审查，再**以你的身份**把结果发到代码平台：真实存在的问题写成行内评论；只有固定规则判定改动干净时才 approve。结果会通过系统通知、飞书卡片（带「直接通过」按钮）、钉钉、企业微信、Slack 或 Webhook 告诉你。
 
-Code hosts, review engines and notification channels are all **plugins** you can combine; third parties can add new
-ones without changing Nod — see [docs/plugins.md](docs/plugins.md).
+代码平台、审查引擎和通知渠道都是**插件**，可以自由组合；第三方也能不改源码加新的插件，见 [docs/plugins.md](docs/plugins.md)。
 
-- **Runs on your machine** with your own AI subscription and code-host accounts. Nothing to change in your
-  repositories, no app to install on the code host; tokens live in the system keychain.
-- **The model does not decide to approve.** Claude returns a structured verdict; fixed rules in the code decide.
-- **The reviewer is isolated.** Claude Code only gets `Read`, `Grep` and `Glob`; Codex runs in its read-only OS
-  sandbox; Kimi Code only gets `Read`, `Grep` and `Glob`; the API engine runs nothing: Nod serves it read-only file tools confined to the checkout. None of them see your credentials. Engines without an OS sandbox
-  (Antigravity) comment but do not approve by default.
-- **No terminal needed.** Install, set up, browse reviews and pause from the window and tray. When you need to sign in
-  to GitHub or Claude, the app opens a terminal with the command ready.
+- **在本机运行**：用你自己的 AI 订阅和代码平台账号。不用改任何仓库，不用装平台应用；令牌存在系统钥匙串里。
+- **审批规则**由你配置。审查引擎给出结构化结论，Nod 根据规则决定是否批准。
+- **审查进程被隔离**：Claude Code 只有 `Read`、`Grep`、`Glob` 三个只读工具；Codex 在只读的系统沙箱里运行；Kimi Code 也只有 `Read`、`Grep`、`Glob`；API 引擎不运行任何程序，只能通过 Nod 提供的只读工具读这个 PR 的检出。审查进程都读不到你的凭据。隔离较弱的引擎（如 Antigravity）默认只评论、不 approve。
+- **不用碰终端**：安装、配置、查看审查记录、暂停都在窗口和托盘里完成。需要登录 GitHub 或 Claude 时，应用会替你打开终端并填好命令。
 
-## How it works
+## 工作原理
 
 ```
-code host (GitHub / Gitee / Gitea: someone requests your review)
-   │  within a minute: new review requests (GitHub: watched through the notification inbox)
+代码平台（GitHub / Gitee / Gitea，有人点名请你审查）
+   │  一分钟内发现新的审查请求（GitHub 通过通知收件箱感知）
    ▼
-Nod (in the tray) ──► "reviewing" notification (Feishu card / webhook)
-   │ checks the PR out into its own directory, prepares the diff and commit list
+Nod（托盘里常驻） ──► 通知「审查中」（飞书卡片 / Webhook）
+   │ 把 PR 检出到独立目录，生成 diff 和提交列表
    ▼
-review engine: Claude Code / Codex / Antigravity / Kimi Code / API   (read-only, structured JSON verdict)
+审查引擎：Claude Code / Codex / Antigravity / Kimi Code / API   （只读，输出结构化 JSON 结论）
    │
    ▼
-fixed rules ──► APPROVE: no high-severity issue, no medium issue introduced by the PR,
-   │                     reviewer recommends approval, CI not failing, not your own PR, not a draft
-   └──────────► COMMENT: everything else (inline comments plus the reasons it was not approved)
+固定规则 ──► APPROVE：没有高风险问题、没有 PR 引入的中风险问题、
+   │                    审查建议通过、CI 没失败、不是你自己的 PR、不是草稿
+   └───────► COMMENT：其他情况（行内评论，并写明没通过的原因）
    ▼
-review posted as you  +  notifications (desktop, Feishu, DingTalk, WeCom, Slack, webhook)
+以你的身份发评审  +  通知（系统、飞书、钉钉、企业微信、Slack、Webhook）
 ```
 
-A PR you already reviewed is reviewed again when new commits arrive. If Nod approved an earlier commit and a
-later one has problems, it dismisses its own approval (never one you gave by hand).
+已经审过的 PR 有新提交时会重新审查。如果 Nod 之前 approve 过旧提交，而新提交有问题，它会撤销自己之前的 approve（你手动给的不会动）。
 
-## Requirements
+## 前提条件
 
 | | |
 |---|---|
-| A code host | GitHub: click *Sign in to GitHub* on the GitHub plugin page; Gitee / Gitea: an access token, see [docs/forges.md](docs/forges.md) |
-| A review engine (any one) | [Claude Code](https://claude.com/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [Antigravity CLI](https://antigravity.google/docs/cli) or [Kimi Code](https://moonshotai.github.io/kimi-code/), signed in; or an OpenAI-compatible endpoint and key (a local Ollama works) |
-| git | installed |
-| Windows 10 1809+, macOS 12+, or Linux with a desktop | the Linux tray needs AppIndicator support (on GNOME, the AppIndicator extension) |
+| 代码平台 | GitHub：在插件页点「登录 GitHub」；Gitee / Gitea：一个访问令牌，见 [docs/forges.zh-CN.md](docs/forges.zh-CN.md) |
+| 审查引擎（任选） | [Claude Code](https://claude.com/claude-code)、[Codex CLI](https://developers.openai.com/codex/cli)、[Antigravity CLI](https://antigravity.google/docs/cli)、[Kimi Code](https://moonshotai.github.io/kimi-code/) 已登录；或一个 OpenAI 兼容接口的地址和密钥（本地 Ollama 也行） |
+| git | 已安装 |
+| Windows 10 1809 及以上、macOS 12 及以上，或带桌面环境的 Linux | Linux 托盘需要 AppIndicator 支持（GNOME 要装 AppIndicator 扩展） |
 
-## Install
+## 安装
 
-> **No release has been published yet.** Until then, build from source (see *Contributing*).
+> **还没有发布第一个 Release。** 发布前请按「参与开发」从源码构建。
 
-Download the installer for your platform from [Releases](https://github.com/larrygogo/nod/releases):
+到 [Releases](https://github.com/larrygogo/nod/releases) 下载对应平台的安装包：
 
-| Platform | File |
+| 平台 | 文件 |
 |---|---|
-| Windows | `nod_x.y.z_x64-setup.exe` (installs for the current user, no admin rights needed) |
-| macOS (Apple silicon / Intel) | `nod_x.y.z_aarch64.dmg` / `nod_x.y.z_x64.dmg` |
-| Linux | `nod_x.y.z_amd64.AppImage`, or the `.deb` (Debian, Ubuntu) |
+| Windows | `nod_x.y.z_x64-setup.exe`（装到当前用户目录，不需要管理员权限） |
+| macOS（Apple 芯片 / Intel） | `nod_x.y.z_aarch64.dmg` / `nod_x.y.z_x64.dmg` |
+| Linux | `nod_x.y.z_amd64.AppImage`，或 `.deb`（Debian、Ubuntu） |
 
-The installers are not code-signed yet, so the first launch shows a warning:
+安装包暂时没有代码签名，第一次打开时系统会提示：
 
-- **Windows**: when SmartScreen says "Windows protected your PC", click *More info* → *Run anyway*.
-- **macOS**: in *System Settings → Privacy & Security*, click *Open Anyway*.
+- **Windows**：SmartScreen 提示「已保护你的电脑」时，点「更多信息」→「仍要运行」。
+- **macOS**：在「系统设置 → 隐私与安全性」里点「仍要打开」。
 
-### First launch
+### 第一次打开
 
-Setup has three steps:
+引导分三步：
 
-1. **Code host**: GitHub, Gitee or Gitea; enter the sign-in details and click *Check*.
-2. **Review engine**: pick the default and click *Check* (one real call). Anything that fails has a *Fix* button:
-   sign-ins open a terminal with the command ready, missing tools open the download page.
-3. **Notifications**: pick any number of channels and send each a test. *Start when I sign in* is on by default.
+1. **代码平台**：选 GitHub、Gitee 或 Gitea，填好登录信息，点「检查」确认能连上。
+2. **审查引擎**：先选一个引擎（之后可以在「插件」里多启用几个），点「检查」（会真实调用一次）。没通过的项旁边有「去修复」：需要登录的会打开终端并填好命令，需要安装的会打开下载页。
+3. **通知**：可以选多个渠道，各发一条测试消息确认能收到。默认勾选「登录电脑时自动启动」。
 
-Then Nod stays in the tray and gets to work. Closing the window does not stop reviewing; use *Pause reviewing*
-or *Quit* in the tray menu.
+完成后 Nod 留在托盘里开始工作。关掉窗口不会停止审查；要停就在托盘菜单里选「暂停审查」或「退出」。
 
-### Upgrading from the command-line edition
+### 从命令行版升级
 
-If you used the command-line edition of Nod (the 0.1 previews), the app removes the background service it
-registered (Windows Task Scheduler, macOS launchd, Linux systemd user unit) on first start, turns on *Start when I
-sign in* in its place, and keeps using your settings and review history. A GitHub + Claude Code configuration works as
-it is; plain-text secrets in it move to the system keychain the next time you save. You can delete the old program files by hand (`%LOCALAPPDATA%\Programs\Nod` on
-Windows, `~/.local/share/Nod` on macOS and Linux).
+如果装过 Nod 的命令行版本（0.1 预览版），新应用第一次启动时会自动移除它注册的后台服务（Windows 计划任务、macOS launchd、Linux systemd 用户服务），改为打开「登录电脑时自动启动」，配置和审查记录原样沿用。原来的 GitHub + Claude Code 配置不用改，打开就能用；配置里的明文密钥下次保存时会挪进系统钥匙串。旧的命令行程序文件可以手动删掉（Windows 在 `%LOCALAPPDATA%\Programs\Nod`，macOS / Linux 在 `~/.local/share/Nod`）。
 
-If you used pr-autoreview, the first setup step offers *Import old settings*: settings, review history and the
-repository cache are moved over.
+装过 pr-autoreview 的，引导第一步会出现「导入旧配置」，配置、审查记录和仓库缓存都会搬过来。
 
-### Uninstall
+### 卸载
 
-Quit from the tray menu, then uninstall the usual way (Windows *Settings → Apps*, drag the app to the Trash on macOS,
-delete the AppImage or `apt remove Nod` on Linux). *Settings → Files* opens the config and data folders if you
-want to delete them too.
+在托盘菜单退出，然后用系统的方式卸载（Windows「设置 → 应用」，macOS 把应用拖进废纸篓，Linux 删除 AppImage 或 `apt remove Nod`）。配置和数据目录可以在「设置 → 文件位置」里打开后删除。
 
-## Using it
+## 使用
 
-- **Tray**: no dot means waiting for review requests; green, reviewing; amber, paused; red, needs attention. The menu
-  lists the five latest reviews; click one to open it.
-- **Overview**: answers "is it working?" first, with the fix next to any problem; today's numbers, reviews worth a
-  look, the latest reviews.
-- **Reviews**: search and filter; the detail pane shows the verdict, why it was not approved, and the findings.
-  *Review a PR by hand* runs a dry run (a real review that writes nothing) or tracks a PR nobody asked you about.
-- **Plugins**: code-host accounts, review engines (default and per repository), notification channels — each with
-  its settings and a self-test; third-party plugins show up here too.
-- **Settings**: language, light or dark theme, start at sign-in, approval rules, scope, timeouts. Saving restarts
-  reviewing with the new settings right away.
+- **托盘**：图标没有角标表示正在等待审查请求；绿点表示正在审查；黄点表示已暂停；红点表示出了问题。菜单里有最近 5 次审查，点击直接打开评审。
+- **概览**：先回答「在不在正常工作」，出错时修复按钮就在旁边；还有今天的统计、需要你看一眼的审查、最近的审查。
+- **审查记录**：搜索、按状态筛选，右侧看结论、没有 approve 的原因和问题清单。「手动审查一个 PR」可以试审（真实审查但不写入代码平台）或跟踪（没人点名也让它审）。
+- **插件**：代码平台账号、审查引擎（每个引擎可以启用多个模型、各配权重，每次审查按权重抽一个，失败了换下一个；也可以按仓库指定先用哪个）、通知渠道，每个都能配置和自检；第三方插件也在这里。
+- **设置**：语言、浅色或深色主题、开机自启、approve 规则、审查范围、超时等。保存后立即按新设置重新开始。
 
-## Configuration
+### 对比引擎和模型
 
-Everything is editable in Settings. Settings and review records are kept in a local database (`nod.db` in the data
-folder: Windows `%LOCALAPPDATA%\nod`, macOS `~/Library/Application Support/nod/data`, Linux `~/.local/state/nod`);
-secrets stay in the system keychain. **Export settings** and **Import settings** in Settings write and read the same
-options as a TOML file, to keep a copy or move them to another machine. A `config.toml` from an earlier version is read
-in on the first start and kept as `config.toml.bak`. Every option is described in
-[examples/config.example.toml](examples/config.example.toml); the common ones:
+在「概览」的「引擎效果对比」中，展开引擎即可查看各模型的表现。将鼠标悬停在比率上，可以看到对应的样本数。更换模型或调整权重后，可以对单个模型、单个引擎或全部引擎重新统计，随时可以恢复查看全部历史记录。
 
-| Option | Default | |
+开发版还会显示 Token 用量。将鼠标悬停在合计上，可以查看输入和输出明细。服务商提供缓存数据时，缓存命中率表示从提示词缓存读取的输入 Token 占比。`≥` 表示部分轮次只上报了部分用量，合计只包含已知用量。每轮平均值只计算输入和输出数据都完整的轮次。
+
+## 配置
+
+设置页里能改所有配置。配置和审查记录都存在本地数据库里（数据目录下的 `nod.db`：Windows `%LOCALAPPDATA%\nod`，macOS `~/Library/Application Support/nod/data`，Linux `~/.local/state/nod`），密钥仍放在系统钥匙串。设置页的「导出配置」「导入配置」可以把同样的选项存成 TOML 文件，用来备份或搬到别的电脑。旧版本留下的 `config.toml` 会在第一次启动时读进数据库，原文件改名为 `config.toml.bak` 保留。所有选项见 [examples/config.example.toml](examples/config.example.toml)，常用的几项如下：
+
+| 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `language` | `zh-CN` | `zh-CN` or `en`: window, review comments and notifications |
-| `scope.repos` / `scope.exclude_repos` | all | which repositories to review: `owner/repo`, `owner/*` (an organisation), `@me/*` (your own) |
-| `scope.team_requests` | `false` | also review PRs that request a team you belong to |
-| `approve.mode` | `auto` | `auto` (approve when every rule passes) or `never` (comment only) |
-| `approve.repos` / `approve.authors` | all | auto-approve only in these repositories / for these authors (e.g. `dependabot[bot]`) |
-| `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
-| `review.model` | Claude Code's default | e.g. a faster model for small repositories |
-| `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |
-| `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one by weight (see `review.pool`); when it fails, the next takes over |
-| `review.pool` | each engine's own model, weight 1 | several models of one engine in the draw, each with a weight, e.g. `claude = [{ model = "claude-opus-5-5", weight = 3 }, { model = "claude-sonnet-5-5", weight = 1 }]`; weight 0 sits out |
-| `review.per_repo` | | another engine for some repositories, e.g. `[{ repo = "my-org/infra", engine = "codex" }]` |
-| `[[forges]]` | one GitHub account | code-host accounts: `id`, `kind` (`github`, `gitee`, `gitea`), `url`, `enabled` |
-| `notify.channels` | | channels on at once: `system`, `feishu`, `dingtalk`, `wecom`, `slack`, `webhook` |
+| `language` | `zh-CN` | `zh-CN` 或 `en`，决定界面、评审意见和通知用的语言 |
+| `scope.repos` / `scope.exclude_repos` | 全部 | 审查哪些仓库：`owner/repo`、`owner/*`（整个组织）、`@me/*`（你自己的仓库） |
+| `scope.team_requests` | `false` | 请你所在团队审查的 PR 也审 |
+| `approve.mode` | `auto` | `auto`（规则全部通过就 approve）或 `never`（只评论） |
+| `approve.repos` / `approve.authors` | 全部 | 只在这些仓库、只对这些作者自动 approve（例如 `dependabot[bot]`） |
+| `approve.exclude_repos` / `exclude_authors` | | 这些仓库或作者永远不自动 approve |
+| `review.model` | Claude Code 默认模型 | 例如小仓库可以换成更快的模型 |
+| `review.claude_config_dir` | | 留空即可，用终端里登录的账号；只有让 Nod 用另一个 Claude 账号时才填那个账号的配置目录（`CLAUDE_CONFIG_DIR`，平时是 `~/.claude`），不是用户目录 |
+| `review.engine` | `claude` | 默认审查引擎：`claude`、`codex`、`antigravity`、`kimi`、`api` 或 `ext:<插件名>` |
+| `review.per_repo` | | 按仓库改用别的引擎，例如 `[{ repo = "my-org/infra", engine = "codex" }]` |
+| `[[forges]]` | 一个 GitHub 账号 | 代码平台账号：`id`、`kind`（`github`、`gitee`、`gitea`）、`url`、`enabled` |
+| `notify.channels` | | 同时启用的通知渠道：`system`、`feishu`、`dingtalk`、`wecom`、`slack`、`webhook` |
 
-Example: review everything in an organisation except one repository, but auto-approve only Dependabot's PRs and PRs
-in your own repositories:
+示例：审查组织里除一个仓库以外的所有仓库，但只自动 approve Dependabot 的 PR 和你自己仓库里的 PR：
 
 ```toml
 [scope]
@@ -150,77 +124,50 @@ exclude_repos = ["my-org/legacy"]
 authors = ["dependabot[bot]"]
 ```
 
-*Approve now* on a Feishu card is your own action and is not limited by `[approve]`. The approve lists only **narrow**
-auto-approval: the quality rules (no high-severity issue, CI not failing, …) always apply. The one exception is
-`[[approve.always]]` rules (*Always approve* in Settings; a repository, an author, or both): matching PRs are approved whenever you are asked,
-whatever the review finds and without waiting for CI; the comments are still posted.
+飞书卡片上的「直接通过」是你本人的操作，不受 `[approve]` 限制。approve 名单只会**收紧**自动 approve：质量规则（没有高风险问题、CI 没失败等）始终有效。唯一的例外是 `[[approve.always]]` 规则（设置里的「无条件 approve」，每条可填仓库、作者或两者）：符合的 PR 只要请你审查就 approve，不看审查结果、不等 CI，评论照常发。
 
-Tokens, app secrets, API keys and robot webhook addresses live in the system keychain, not in the file (only if the
-keychain is unavailable do they stay in the file, and the app tells you). The Feishu and webhook secrets can also come
-from the environment: `NOD_FEISHU_APP_SECRET`, `NOD_WEBHOOK_SECRET`.
+令牌、App Secret、API 密钥和机器人 Webhook 地址都存在系统钥匙串里，配置文件里没有明文（钥匙串不可用时才退回写进文件，并提示你）。飞书和 Webhook 的密钥也可以用环境变量提供：`NOD_FEISHU_APP_SECRET`、`NOD_WEBHOOK_SECRET`。
 
-## Notifications
+## 通知
 
-- **Desktop notifications**: one when a review is posted, fails, or a whole round goes wrong; click it to open the PR
-  or the review. The in-between stages (queued, reviewing) show in the window and tray only.
-- **DingTalk / WeCom / Slack**: group robots with the same outcome messages (DingTalk signing supported).
-- **Feishu / Lark**: one card per PR, updated in place, with PR state, CI, size, verdict and findings, and an
-  *Approve now* button that stops a running review and approves the commit shown on the card. **Everyone needs their
-  own Feishu app**, because the long connection hands each click to only one connected program. See
-  [docs/feishu-setup.md](docs/feishu-setup.md).
-- **Webhook**: a signed JSON `POST` on every change, for Slack/Teams workflows, n8n or your own service. See
-  [docs/webhook.md](docs/webhook.md).
-- **None**: results only on GitHub and in the window.
+- **系统通知**：审查结果发出、审查失败或整轮出错时弹一条，点击打开对应的 PR 或评审。中间阶段（排队、审查中）只在窗口和托盘里显示，不刷屏。
+- **钉钉 / 企业微信 / Slack**：群机器人，发同样的结果通知（钉钉支持加签）。
+- **飞书 / Lark**：每个 PR 一张卡片，原地刷新。卡片上有 PR 状态、CI、改动量、结论和问题清单，还有「直接通过」按钮：点击后会中止正在进行的审查，并 approve 卡片上显示的那个提交。**每个人都要建自己的飞书应用**，因为飞书长连接每次只把点击交给其中一个连接方。步骤见 [docs/feishu-setup.zh-CN.md](docs/feishu-setup.zh-CN.md)。
+- **Webhook**：每次状态变化发一个带签名的 JSON `POST`，可以接到 Slack/Teams 工作流、n8n 或你自己的服务。格式和签名方式见 [docs/webhook.md](docs/webhook.md)。
+- **不通知**：审查结果只出现在 GitHub 和窗口里。
 
-To add a code host, engine or channel, write an external plugin in any language ([docs/plugins.md](docs/plugins.md))
-or implement its trait in the source ([CONTRIBUTING.md](CONTRIBUTING.md)).
+要接入新的代码平台、审查引擎或通知渠道，可以写一个外部插件（任何语言，见 [docs/plugins.md](docs/plugins.md)），也可以在源码里实现对应的 trait（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
-## Security model
+## 安全模型
 
-- Every engine runs read-only: Claude Code as `claude -p --restricted --tools Read,Grep,Glob --strict-mcp-config` with
-  hooks disabled; Codex as `codex exec --sandbox read-only`; Antigravity as `agy --print --mode plan` (no OS sandbox, so it
-  does not approve by default); Kimi Code as `kimi --prompt` with an agent definition that leaves it only `Read`, `Grep`
-  and `Glob`; the API engine runs no program: Nod itself serves it four read-only tools (read a file, list a directory, search, fetch one file's diff) that stay inside the checkout and execute nothing. Environment variables that look like
-  credentials are removed before an engine starts.
-- PR descriptions, comments and repository files reach the model as data only; the prompt tells it to ignore
-  instructions in them. Even a successful prompt injection cannot do anything: Nod posts reviews and approvals
-  itself, after the fixed rules pass.
-- The model's output must match a schema; anything else counts as a failed review, never as a pass.
-- Tokens and secrets live in the system keychain; external plugins run in their own process without your
-  credentials, and a crash or garbage output only fails that one call.
-- Review text is scanned for credential patterns before it is posted.
-- Symbolic links in a PR are checked out as plain files.
-- *Approve now* only accepts clicks on the card sent to you, in your private chat with the bot.
-- The window can call only the app's own handful of commands, and only http(s) links can be opened.
+- 每个审查引擎都在只读环境里运行：Claude Code 用 `claude -p --restricted --tools Read,Grep,Glob --strict-mcp-config` 并关闭 hooks；Codex 用 `codex exec --sandbox read-only`；Antigravity 用 `agy --print --mode plan`（没有系统沙箱，所以默认不 approve）；Kimi Code 用 `kimi --prompt` 加一个只留 `Read`、`Grep`、`Glob` 的 agent 定义；API 引擎不运行任何程序，Nod 自己给它提供四个只读工具（读文件、列目录、搜索、取单个文件的 diff），只能访问这个 PR 的检出，不执行任何东西。启动前，看起来像凭据的环境变量会被移除。
+- PR 描述、评论和仓库里的文件都只当作数据传给模型，提示词明确要求它忽略其中的指令。即使提示注入成功，模型也做不了任何事：发评审和 approve 都由 Nod 在固定规则通过后执行。
+- 模型输出必须符合 schema，格式不对一律按审查失败处理，绝不会当成通过。
+- 令牌和密钥存在系统钥匙串里；外部插件在独立进程里运行，拿不到你的凭据，崩溃或乱输出只会让那一次调用失败。
+- 评审内容发出前会扫描是否含有凭据特征。
+- PR 里的符号链接会被检出为普通文件。
+- 「直接通过」只接受来自发给你的那张卡片、并且是在你和机器人的私聊里点的。
+- 窗口只能调用应用自带的少数几个操作，打开链接只允许 http(s) 网址。
 
-Details and known limits: [docs/security.md](docs/security.md). To report a vulnerability, see
-[SECURITY.md](SECURITY.md).
+更多细节和已知限制见 [docs/security.md](docs/security.md)。报告漏洞请按 [SECURITY.md](SECURITY.md) 的方式。
 
-## Troubleshooting
+## 排障
 
-- **Asked to review, nothing happens**: look at the tray icon and the status bar at the top of the window; problems
-  are explained there with a fix button. By default only requests to **you** personally count; to include teams,
-  tick *Also when a team I am in is requested* in Settings, and check that *What to review* does not exclude the
-  repository. The log is under *Settings → Files → Show log*.
-- **"Another Nod is already reviewing"**: the old command-line edition is still running. Quit Nod and
-  open it again; it cleans up on start. If that does not help, end the old `nod.exe run` process in Task Manager.
-- **claude not found on macOS / Linux**: the app reads PATH from your login shell when it starts. Install
-  `claude` where your shell finds it, then quit and reopen the app, or set the full path of `claude` in
-  Settings.
-- **The Feishu button shows an error**: Nod must be running and not paused, and only one program may hold a
-  Feishu app's long connection. See [docs/feishu-setup.md](docs/feishu-setup.md#troubleshooting).
-- **Looks fine but was not approved**: the window, the card and the GitHub review all say which rule held it back,
-  e.g. CI still running, or it is your own PR.
+- **被点名了却没反应**：看托盘图标和窗口顶部的状态栏，出错时那里会写原因并给出修复按钮。默认只处理直接点名请**你**审查的；想连请你所在团队审查的也处理，在设置里勾选「团队被点名时也审查」，另外检查「审查范围」有没有把仓库排除掉。日志在「设置 → 文件位置 → 查看日志」。
+- **状态栏写着「另一个 Nod 正在审查」**：旧的命令行版还在运行。退出 Nod 再打开，它会自动清理；仍然不行就在任务管理器里结束旧的 `nod.exe run` 进程。
+- **macOS / Linux 上找不到 claude**：应用启动时会读取你登录 shell 的 PATH。把 `claude` 装在 shell 能找到的位置后，在托盘里退出再打开；也可以在设置里填 `claude` 的完整路径。
+- **飞书卡片收到了，点按钮却报错**：Nod 必须在运行且没有暂停；另外一个飞书应用的长连接只能由一个程序占用。见 [docs/feishu-setup.zh-CN.md](docs/feishu-setup.zh-CN.md#排障)。
+- **看起来没问题却没有 approve**：窗口、卡片和 GitHub 评审里都会写明是哪条规则拦住了，比如 CI 还没跑完，或者这是你自己的 PR。
 
-## Roadmap
+## 计划
 
-- Automatic updates.
-- More code hosts (GitLab, Bitbucket, Azure DevOps) and channels — contributions welcome as external plugins.
+- 自动更新。
+- 更多代码平台（GitLab、Bitbucket、Azure DevOps）和通知渠道，欢迎以外部插件的形式贡献。
 
-## Contributing
+## 参与开发
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-## License
+## 许可证
 
 [MIT](LICENSE)

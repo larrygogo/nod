@@ -246,54 +246,70 @@ impl Daemon {
         }
     }
 
-    /// What the window queued for this account's worker (taken once).
-    fn take_queued(&self, kind: &str) -> Vec<String> {
-        match crate::db::connect(&self.db)
-            .and_then(|mut c| crate::db::take(&mut c, &self.account, kind))
-        {
-            Ok(lines) => lines,
-            Err(e) => {
-                warn!(
-                    "{}: reading what the window handed over failed: {e:#}",
-                    self.account
-                );
-                vec![]
+    fn process_approvals(&self) -> Result<()> {
+        let conn = crate::db::connect(&self.db)?;
+        for (id, line) in crate::db::pending(&conn, &self.account, crate::db::kind::APPROVE)? {
+            if let Some(original) = line.strip_prefix("inflight ") {
+                if let Some(key) = original
+                    .trim_start_matches("withdraw ")
+                    .split_whitespace()
+                    .next()
+                {
+                    self.store().with(key, |entry| {
+                        entry.direct_busy = false;
+                        entry.action_msg = t(&self.engine.cfg.language, "direct.interrupted");
+                    });
+                }
+            } else {
+                if conn.execute(
+                    "UPDATE queue SET line = 'inflight ' || line WHERE id = ?1 AND line = ?2",
+                    rusqlite::params![id, line],
+                )? == 0
+                {
+                    continue;
+                }
+                self.apply_approval(&line);
             }
+            conn.execute("DELETE FROM queue WHERE id = ?1", [id])?;
         }
+        Ok(())
     }
 
     /// "Approve" in the window: `repo#n sha` lines the window queues. Each is approved like the
     /// Feishu card's button, for exactly that commit (a newer push, your own PR or a closed one is refused, and the
     /// reason shows on the record).
     pub fn take_approvals(&self) {
-        for line in self.take_queued(crate::db::kind::APPROVE) {
-            let line = line.as_str();
-            let mut it = line.split_whitespace();
-            if line.starts_with("withdraw ") {
-                // "withdraw repo#n": dismiss the approvals Nod gave on it
-                if let Some(key) = it.nth(1).filter(|k| self.store().get(k).is_some()) {
-                    self.store().with(key, |e| e.direct_busy = true);
-                    self.engine.withdraw_approvals(key);
-                }
-                continue;
-            }
-            let (Some(key), Some(sha)) = (it.next(), it.next()) else {
-                continue;
-            };
-            if self.store().get(key).is_none() {
-                warn!("{key}: approve from the window for an unknown PR; ignored");
-                continue;
-            }
-            info!(
-                "{key}: approve from the window @{}",
-                &sha[..8.min(sha.len())]
-            );
-            self.store().with(key, |e| {
-                e.direct_busy = true;
-                e.action_msg = t(&self.engine.cfg.language, "direct.working");
-            });
-            self.engine.direct_approve(key, sha);
+        if let Err(err) = self.process_approvals() {
+            warn!("{}: processing approvals failed: {err:#}", self.account);
         }
+    }
+
+    fn apply_approval(&self, line: &str) {
+        let mut it = line.split_whitespace();
+        if line.starts_with("withdraw ") {
+            // "withdraw repo#n": dismiss the approvals Nod gave on it
+            if let Some(key) = it.nth(1).filter(|k| self.store().get(k).is_some()) {
+                self.store().with(key, |e| e.direct_busy = true);
+                self.engine.withdraw_approvals(key);
+            }
+            return;
+        }
+        let (Some(key), Some(sha)) = (it.next(), it.next()) else {
+            return;
+        };
+        if self.store().get(key).is_none() {
+            warn!("{key}: approve from the window for an unknown PR; ignored");
+            return;
+        }
+        info!(
+            "{key}: approve from the window @{}",
+            &sha[..8.min(sha.len())]
+        );
+        self.store().with(key, |e| {
+            e.direct_busy = true;
+            e.action_msg = t(&self.engine.cfg.language, "direct.working");
+        });
+        self.engine.direct_approve(key, sha);
     }
 
     pub fn poll_once(&self) -> Result<()> {
@@ -309,12 +325,17 @@ impl Daemon {
             }
         }
         let mut todo = self.engine.collect_todo()?;
-        // Taken off the queue while it is read; what is still open goes back on it. "Track" in the window may add
-        // to the queue meanwhile, which is not lost.
-        let text = self.take_queued(crate::db::kind::TRACK).join(" ");
-        if !text.is_empty() {
+        let mut conn = crate::db::connect(&self.db)?;
+        let tracked = crate::db::pending(&conn, &self.account, crate::db::kind::TRACK)?;
+        let text = tracked
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !tracked.is_empty() {
             let mut keep = vec![];
             for line in text.split_whitespace() {
+                let original = line;
                 // "o/r#1!~kimi~<model in hex>": reviewed with that engine (and model) first
                 let (line, pick) = match line.split_once('~') {
                     Some((l, p)) => (l, parse_pick(p)),
@@ -341,7 +362,7 @@ impl Daemon {
                     Ok(p) => p,
                     Err(err) => {
                         warn!("{line}: could not read tracked PR: {err:#}");
-                        keep.push(line.to_string());
+                        keep.push(original.to_string());
                         continue;
                     }
                 };
@@ -381,12 +402,13 @@ impl Daemon {
             // the same PR twice (handed over again meanwhile) is kept once
             let mut once = HashSet::new();
             keep.retain(|l| once.insert(l.clone()));
-            if !keep.is_empty() {
-                if let Err(e) = crate::db::connect(&self.db)
-                    .and_then(|c| crate::db::push(&c, &self.account, crate::db::kind::TRACK, &keep))
-                {
-                    error!("{}: tracked PRs could not be kept: {e:#}", self.account);
+            if !tracked.iter().map(|(_, line)| line).eq(keep.iter()) {
+                let tx = conn.transaction()?;
+                for (id, _) in tracked {
+                    tx.execute("DELETE FROM queue WHERE id = ?1", [id])?;
                 }
+                crate::db::push(&tx, &self.account, crate::db::kind::TRACK, &keep)?;
+                tx.commit()?;
             }
         }
         let mut seen = std::collections::HashSet::new();

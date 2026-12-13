@@ -225,6 +225,13 @@ pub fn push(c: &Connection, account: &str, kind: &str, lines: &[String]) -> Resu
     Ok(())
 }
 
+pub fn pending(c: &Connection, account: &str, kind: &str) -> Result<Vec<(i64, String)>> {
+    let mut query =
+        c.prepare("SELECT id, line FROM queue WHERE account = ?1 AND kind = ?2 ORDER BY id")?;
+    let rows = query.query_map(params![account, kind], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Take everything queued for the account of this kind, oldest first.
 pub fn take(c: &mut Connection, account: &str, kind: &str) -> Result<Vec<String>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

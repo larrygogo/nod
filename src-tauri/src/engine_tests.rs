@@ -31,6 +31,7 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 
 #[derive(Default)]
 struct World {
+    offline: bool,
     posts: Vec<String>,
     /// The reviews as posted, in order.
     bodies: Vec<Value>,
@@ -95,6 +96,7 @@ impl Forge for Fake {
         Ok("me".into())
     }
     fn fetch_pr(&self, _: &str, _: u64) -> Result<Pr> {
+        anyhow::ensure!(!self.w().offline, "offline");
         Ok(self.pr())
     }
     fn requested_prs(&self, _teams: bool) -> Result<Vec<(String, u64)>> {
@@ -1402,6 +1404,34 @@ fn tracking_a_pr_during_a_poll_is_not_lost() {
         "o/r#1
 o/r#2"
     );
+}
+
+#[test]
+fn interrupted_approval_keeps_later_requests() {
+    let _one = one_at_a_time();
+    let (forge, engine, dir) = setup();
+    engine.review_one(&forge.pr());
+    let db = dir.path().join("nod.db");
+    let daemon = Daemon::with_db("github", with_cfg(&engine, |_| {}), db.clone());
+    let kind = crate::db::kind::APPROVE;
+    queue(&db, kind, &format!("inflight o/r#1 {HEAD}"));
+    queue(&db, kind, &format!("o/r#1 {HEAD}"));
+    daemon.take_approvals();
+    assert_eq!(forge.w().posts, vec!["COMMENT", "APPROVE"]);
+    assert!(queued(&db, kind).is_empty());
+}
+
+#[test]
+fn offline_tracking_preserves_review_options() {
+    let _one = one_at_a_time();
+    let (forge, engine, dir) = setup();
+    let db = dir.path().join("nod.db");
+    let daemon = Daemon::with_db("github", with_cfg(&engine, |_| {}), db.clone());
+    let request = "o/r#1!!~kimi~6162";
+    queue(&db, crate::db::kind::TRACK, request);
+    forge.w().offline = true;
+    daemon.poll_once().unwrap();
+    assert_eq!(queued(&db, crate::db::kind::TRACK), request);
 }
 
 /// Queue a line for the "github" account's worker in a test database.
