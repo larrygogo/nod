@@ -502,11 +502,6 @@ impl Engine {
             self.store.with(&key, |e| e.running = None);
             let mut v = asked?;
             v.meta.since = since.clone().unwrap_or_default();
-            // What the engine called this PR's own but sits outside the diff is pre-existing: corrected before it is
-            // stored, so the approval rules, the review, the app and the notifications all see the same thing.
-            if let Ok(d) = self.forge.diff_lines(pr) {
-                review::scope(&mut v, &d);
-            }
             if aborted() {
                 anyhow::bail!("aborted");
             }
