@@ -231,9 +231,9 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
              `{ctx}/incremental_files.txt`).\n\n\
              - Review that change: the problems it brings and how it affects the rest of the PR. Read `diff.patch` and \
              the files in the working directory as much as you need for that.\n\
-             - The parts of the PR it does not touch were reviewed in that earlier review: do not review them again.\n\
+             - Follow changed contracts into affected unchanged code. Skip unrelated areas.\n\
              - Check every finding of that review below against the current code. Leave out the ones that are fixed; \
-             put each one that still holds into `findings` again, with the same severity (and the mark above when it \
+             put each one that still holds into `findings` again, reassessing severity and attribution (and the mark above when it \
              is in the comments).\n"
         )
     } else {
@@ -242,8 +242,8 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
              这个 PR 的提交 {short} 已经审过，之后又推了新提交。`{ctx}/incremental.patch` 是从 {short} 到当前 head \
              的改动，只含 PR 改过的文件（列在 `{ctx}/incremental_files.txt`）。\n\n\
              - 审这段新改动：它带来的问题，以及它对 PR 其他部分的影响。为此需要时读 `diff.patch` 和工作目录里的文件。\n\
-             - PR 里它没碰到的部分上一轮已经审过，不要从头再审。\n\
-             - 下面上一轮的问题逐条对照当前代码核实：已修好的不再报；仍然存在的照样放进 `findings`，评级不变\
+             - 沿变化的接口和状态追踪受影响的未修改代码，跳过无关部分。\n\
+             - 下面上一轮的问题逐条对照当前代码核实：已修好的不再报；仍然存在的照样放进 `findings`，按当前影响重新评级并核实归属\
              （出现在上面的评论里的，按上面的规则在 title 末尾加标记）。\n"
         )
     };
@@ -480,9 +480,6 @@ pub fn build_review(
     valid: &DiffLines,
     footer: Option<&str>,
 ) -> Value {
-    let mut v = v.clone();
-    scope(&mut v, valid);
-    let v = &v;
     let mut findings = v.findings.clone();
     findings.sort_by_key(|f| {
         SEVERITIES
@@ -683,21 +680,6 @@ pub fn blocks_approval(f: &Finding) -> bool {
     f.introduced_by_pr && (f.severity == "high" || f.severity == "medium")
 }
 
-/// The engine says itself whether the PR introduced an issue, and it gets that wrong: an issue on a line outside the
-/// diff is in code this PR did not touch, so it is pre-existing whatever the engine said. With no diff to go by (it
-/// could not be fetched) the engine's word stands.
-pub fn scope(v: &mut Verdict, diff: &DiffLines) {
-    if diff.is_empty() {
-        return;
-    }
-    for f in &mut v.findings {
-        if !diff.get(&f.path).is_some_and(|s| s.contains(&f.line)) {
-            f.introduced_by_pr = false;
-        }
-    }
-}
-
-/// The signature at the end of a review ([review] footer_enabled / footer), naming the engine as `name`: None when
 /// turned off.
 pub fn footer_text(lang: &str, cfg: &crate::config::Review, name: &str) -> Option<String> {
     if !cfg.footer_enabled {
@@ -984,29 +966,24 @@ pub mod tests {
     #[test]
     fn pre_existing_issues_get_no_line_comment_and_do_not_block() {
         let valid = DiffLines::from([("a.py".to_string(), HashSet::from([3, 4]))]);
-        // the engine calls it the PR's own, but line 99 is outside the diff: pre-existing
-        let mut v = clean();
-        v.findings = vec![finding("high", true, 99), finding("medium", true, 4)];
-        scope(&mut v, &valid);
-        assert!(!v.findings[0].introduced_by_pr && v.findings[1].introduced_by_pr);
         let p = pr("alice");
         let c = Config::default();
-        assert_eq!(
-            decide(&c, &p, &v, "success", "me").1,
-            vec!["introduced_medium"]
-        );
-        // no diff to go by: the engine's word stands
-        let mut w = clean();
-        w.findings = vec![finding("high", true, 99)];
-        scope(&mut w, &DiffLines::new());
-        assert!(w.findings[0].introduced_by_pr);
-
-        // inside the diff but pre-existing by the engine's word, and outside the diff by the line
+        for (severity, reason) in [("high", "high"), ("medium", "introduced_medium")] {
+            let mut verdict = clean();
+            verdict.findings = vec![finding(severity, true, 99)];
+            let (event, reasons) = decide(&c, &p, &verdict, "success", "me");
+            assert_eq!(event, "COMMENT");
+            assert_eq!(reasons, vec![reason]);
+            let review = build_review("en", &p, &verdict, event, &reasons, &valid, None);
+            assert!(review["comments"].as_array().unwrap().is_empty());
+            let body = review["body"].as_str().unwrap();
+            assert!(body.contains("outside the diff") && !body.contains("pre-existing"));
+        }
         let mut v = clean();
         let mut inside = finding("low", false, 3);
         inside.title = "Old retry loop".into();
         inside.body = "What happens\n\nSuggestion".into();
-        let mut outside = finding("high", true, 99);
+        let mut outside = finding("high", false, 99);
         outside.title = "Old token leak".into();
         v.findings = vec![inside, outside, finding("medium", true, 4)];
         for (lang, word, mark) in [
@@ -1339,7 +1316,6 @@ mod lenient_tests {
             json!({"severity": "critical", "path": "a", "line": 1}),
             json!({"severity": "high", "path": "a", "line": "around 12"}),
             json!({"severity": "high", "path": "a", "line": -3}),
-            // no line would read as line 0, outside the diff, and make a high issue pre-existing
             json!({"severity": "high", "path": "a", "line": null}),
             json!({"severity": "high", "path": "a"}),
         ] {
