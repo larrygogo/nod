@@ -30,7 +30,31 @@ export function App() {
   const [fatal, setFatal] = useState<string | null>(null);
   const [cleared, setClearedList] = useState<string[]>([]);
 
-  const refresh = useCallback(async () => setOv(await api.overview()), []);
+  // Coalesce overlapping callers. A save during a slow request still gets one fresh read afterwards.
+  const refresh = useMemo(() => {
+    let current: Promise<void> | null = null;
+    let pending = false;
+    let revision: string | undefined;
+    return () => {
+      if (current) {
+        pending = true;
+        return current;
+      }
+      current = (async () => {
+        try {
+          do {
+            pending = false;
+            const next = await api.overview(revision);
+            setOv((previous) => previous?.revision === next.revision ? { ...next, rows: previous.rows } : next);
+            revision = next.revision;
+          } while (pending);
+        } finally {
+          current = null;
+        }
+      })();
+      return current;
+    };
+  }, []);
   const reloadConfig = useCallback(async () => {
     const l = await api.config();
     setLang(l.config.language);
@@ -49,8 +73,14 @@ export function App() {
       } catch (e) { setFatal(errText(e)); }
     })();
     const un = listen<Status>("status", (e) => setOv((o) => (o ? { ...o, status: e.payload } : o)));
-    const timer = setInterval(() => { if (document.visibilityState === "visible") refresh().catch(() => {}); }, 3000);
-    return () => { clearInterval(timer); un.then((f) => f()); };
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (document.visibilityState === "visible") await refresh().catch(() => {});
+      if (!stopped) timer = setTimeout(poll, 3000);
+    };
+    timer = setTimeout(poll, 3000);
+    return () => { stopped = true; clearTimeout(timer); un.then((f) => f()); };
   }, []);
 
   // Cmd/Ctrl + 1..3 switches between the three primary views

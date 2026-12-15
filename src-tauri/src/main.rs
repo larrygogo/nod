@@ -13,6 +13,8 @@ mod catalog;
 mod config;
 mod daemon;
 mod db;
+#[cfg(windows)]
+mod diagnostics;
 mod doctor;
 mod engine;
 #[cfg(test)]
@@ -26,6 +28,8 @@ mod osnotify;
 mod paths;
 mod plugins;
 mod record;
+#[cfg(windows)]
+mod recovery;
 mod rename;
 mod review;
 mod reviewer;
@@ -39,6 +43,24 @@ mod worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    {
+        if args.first().is_some_and(|arg| arg == recovery::WATCH) {
+            if let Err(error) = recovery::watch(&args) {
+                util::setup_logging(false, true);
+                crate::warn!("desktop recovery failed: {error}");
+            }
+            return;
+        }
+        let role = match args.first().map(String::as_str) {
+            Some(worker::ARG_WORKER) => "worker",
+            Some(worker::ARG_DRY_RUN) => "dry-run",
+            _ => "desktop",
+        };
+        if let Err(error) = diagnostics::install(role) {
+            eprintln!("crash diagnostics unavailable: {error}");
+        }
+    }
     // The internal child processes are decided before anything desktop-related starts (single instance, tray…).
     if args
         .first()

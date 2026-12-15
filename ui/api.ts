@@ -10,7 +10,7 @@ export type { FindingView as Finding } from "./bindings";
 import { engineAvatars } from "./icons";
 import type {
   ApiEndpoint, Avatar, PoolModel, Check, DeviceCode, FeishuConnect, FeishuDeviceCode, FeishuPoll, FeishuWho, GithubPoll, GithubSession,
-  ModelList, Overview, Plugin, UpdateState,
+  ModelList, Overview, Plugin, Row, UpdateState,
 } from "./bindings";
 
 export interface Account { id: string; kind: string; url: string; enabled: boolean; token: string; settings?: Record<string, unknown> }
@@ -29,7 +29,8 @@ export interface Config {
 export interface LoadedConfig { config: Config; secrets: Record<string, boolean>; error: string | null }
 
 export const api = {
-  overview: () => invoke<Overview>("overview"),
+  overview: (knownRevision?: string) => invoke<Overview>("overview", { knownRevision }),
+  reviewDetail: (account: string, key: string) => invoke<Row>("review_detail", { account, key }),
   config: () => invoke<LoadedConfig>("get_config"),
   save: (cfg: Config, clear: string[] = []) => invoke<string[]>("save_config", { cfg, clear }),
   catalog: (lang?: string) => invoke<Plugin[]>("catalog", { lang }),

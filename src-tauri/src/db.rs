@@ -36,6 +36,23 @@ CREATE TABLE IF NOT EXISTS prs (
 CREATE TABLE IF NOT EXISTS queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, kind TEXT NOT NULL, line TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS queue_by_account ON queue (account, kind);
+CREATE INDEX IF NOT EXISTS active_prs ON prs(account)
+    WHERE CASE WHEN json_valid(entry) THEN json_extract(entry, '$.status') END IN ('queued','reviewing');
+CREATE INDEX IF NOT EXISTS recent_prs ON prs(
+    CASE WHEN json_valid(entry) THEN max(
+        coalesce(json_extract(entry, '$.posted_at'),0),
+        coalesce(json_extract(entry, '$.queued_at'),0),
+        coalesce(json_extract(entry, '$.direct_at'),0)) END DESC, account, key)
+    WHERE CASE WHEN json_valid(entry) THEN json_extract(entry, '$.title') END <> '';
+CREATE TRIGGER IF NOT EXISTS view_config_insert AFTER INSERT ON kv WHEN new.key='config'
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_config_update AFTER UPDATE ON kv WHEN new.key='config'
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_config_delete AFTER DELETE ON kv WHEN old.key='config'
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
 ";
 
 /// What the window hands an account's worker.
@@ -171,23 +188,62 @@ pub fn load_prs(c: &Connection, account: &str) -> Result<HashMap<String, Entry>>
         .collect())
 }
 
-/// Every account's PRs in the app's database: (account, key, the record as stored).
-pub fn all_prs() -> Vec<(String, String, String)> {
-    let Ok(c) = open() else { return vec![] };
-    let Ok(mut st) = c.prepare("SELECT account, key, entry FROM prs") else {
-        return vec![];
-    };
-    let rows = st.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    });
-    match rows {
-        Ok(rows) => rows.flatten().collect(),
-        Err(_) => vec![],
+/// A single read transaction keeps the version and the rows it describes together.
+pub fn view_version(c: &Connection) -> Result<String> {
+    Ok(c.query_row(
+        "SELECT coalesce((SELECT value FROM kv WHERE key='view_version'),'initial')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Count across the configured accounts, including work outside the window's most recent 100 PRs.
+pub fn active_count(c: &Connection, accounts: &str) -> Result<usize> {
+    let count: i64 = c.query_row(
+        "SELECT count(*) FROM prs WHERE account IN (SELECT value FROM json_each(?1))
+        AND CASE WHEN json_valid(entry) THEN json_extract(entry, '$.status') END IN ('queued','reviewing')",
+        [accounts], |r| r.get(0))?;
+    Ok(count as usize)
+}
+
+/// Stream one record at a time in display order. A rejected record doesn't consume a slot.
+pub fn recent<T>(
+    c: &Connection,
+    accounts: &str,
+    limit: usize,
+    mut project: impl FnMut(&str, &str, &str) -> Option<T>,
+) -> Result<Vec<T>> {
+    let mut st = c.prepare(
+        "SELECT account, key, entry FROM prs INDEXED BY recent_prs
+         WHERE account IN (SELECT value FROM json_each(?1))
+           AND CASE WHEN json_valid(entry) THEN json_extract(entry, '$.title') END <> ''
+         ORDER BY CASE WHEN json_valid(entry) THEN max(
+            coalesce(json_extract(entry, '$.posted_at'),0),
+            coalesce(json_extract(entry, '$.queued_at'),0),
+            coalesce(json_extract(entry, '$.direct_at'),0)) END DESC, account, key",
+    )?;
+    let mut rows = st.query([accounts])?;
+    let mut result = Vec::new();
+    while result.len() < limit {
+        let Some(r) = rows.next()? else { break };
+        if let Some(item) = project(
+            r.get_ref(0)?.as_str()?,
+            r.get_ref(1)?.as_str()?,
+            r.get_ref(2)?.as_str()?,
+        ) {
+            result.push(item);
+        }
     }
+    Ok(result)
+}
+
+pub fn review(c: &Connection, account: &str, key: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT entry FROM prs WHERE account=?1 AND key=?2",
+        [account, key],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 /// Write the PRs that changed (key, JSON) and drop the removed ones, in one go.
@@ -210,6 +266,12 @@ pub fn write_prs(
         for k in removed {
             del.execute(params![account, k])?;
         }
+    }
+    if !changed.is_empty() || !removed.is_empty() {
+        tx.execute(
+            "INSERT OR REPLACE INTO kv VALUES('view_version',hex(randomblob(16)))",
+            [],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -456,6 +518,69 @@ mod tests {
     }
 
     /// Only what changed is written; a removed PR goes.
+    #[test]
+    fn view_filters_before_limiting_and_tracks_only_changes_to_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("view.db")).unwrap();
+        let initial = view_version(&conn).unwrap();
+        set(&conn, "heartbeat", "{}").unwrap();
+        assert_eq!(view_version(&conn).unwrap(), initial);
+        set(&conn, "config", "").unwrap();
+        let cfg = view_version(&conn).unwrap();
+        assert_ne!(cfg, initial);
+        set(&conn, "config", "language='en'").unwrap();
+        let updated = view_version(&conn).unwrap();
+        assert_ne!(cfg, updated);
+        write_prs(
+            &mut conn,
+            "a",
+            &[
+                (
+                    "one",
+                    r#"{"title":"old","queued_at":2,"status":"reviewing"}"#,
+                ),
+                ("two", r#"{"title":"new","posted_at":3,"direct_at":5}"#),
+                ("missing", r#"{"queued_at":6,"status":"queued"}"#),
+                (
+                    "legacy",
+                    r#"{"title":"legacy","posted_at":null,"queued_at":4}"#,
+                ),
+                ("bad", "invalid json"),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_ne!(updated, view_version(&conn).unwrap());
+        write_prs(
+            &mut conn,
+            "b",
+            &[(
+                "two",
+                r#"{"title":"other","direct_at":9,"status":"queued"}"#,
+            )],
+            &[],
+        )
+        .unwrap();
+        let accounts = r#"["a"]"#;
+        assert_eq!(active_count(&conn, accounts).unwrap(), 2);
+        assert_eq!(
+            recent(&conn, accounts, 2, |_, key, _| Some(key.to_owned())).unwrap(),
+            ["two", "legacy"]
+        );
+        assert!(review(&conn, "b", "two")
+            .unwrap()
+            .unwrap()
+            .contains("other"));
+        assert!(review(&conn, "b", "one").unwrap().is_none());
+        let version = view_version(&conn).unwrap();
+        write_prs(&mut conn, "a", &[], &["two"]).unwrap();
+        assert_ne!(version, view_version(&conn).unwrap());
+        assert_eq!(
+            recent(&conn, accounts, 1, |_, key, _| Some(key.to_owned())).unwrap(),
+            ["legacy"]
+        );
+    }
+
     #[test]
     fn prs_are_written_and_removed() {
         let dir = tempfile::tempdir().unwrap();

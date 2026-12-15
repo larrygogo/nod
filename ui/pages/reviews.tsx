@@ -161,7 +161,7 @@ export function ReviewsPage() {
         </div>
       </div>
       <div class="split-detail detail-surface">
-        {selected ? <><button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button><Detail r={selected} /></> : <>{home && <button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button>}<OverviewPane /></>}
+        {selected ? <><button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button><SelectedReview key={id(selected)} selected={selected} revision={ov.revision} /></> : <>{home && <button class="icon-btn back" aria-label={t("rv.title")} title={t("rv.title")} onClick={() => go("reviews", null as unknown as string)}><Icon name="chevron" size={16} /></button>}<OverviewPane /></>}
       </div>
       {hand && <HandDialog onClose={(k) => { setHand(false); if (typeof k === "string" && k) setWant(k); }} />}
     </div>
@@ -453,6 +453,24 @@ function AuthorMenu({ r }: { r: Row }) {
       </Dialog>
     )}
   </>;
+}
+
+function SelectedReview({ selected, revision }: { selected: Row; revision: string }) {
+  const [detail, setDetail] = useState<Row | null>(null);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setError("");
+    api.reviewDetail(selected.account, selected.key).then(
+      (row) => { if (active) setDetail(row); },
+      (e) => { if (active) setError(errText(e)); },
+    );
+    return () => { active = false; };
+  }, [selected.account, selected.key, revision, retry]);
+  if (error) return <Empty icon="info" action={<Button onClick={() => setRetry((n) => n + 1)}>{t("btn.retry")}</Button>}>{error}</Empty>;
+  if (!detail || detail.head !== selected.head) return <span class="spinner" />;
+  return <Detail r={detail} />;
 }
 
 export function Detail({ r }: { r: Row }) {

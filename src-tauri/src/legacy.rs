@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
@@ -36,13 +35,10 @@ pub fn systemd_path() -> PathBuf {
 }
 
 fn sh(args: &[&str]) -> Option<(bool, String)> {
-    let mut c = Command::new(args[0]);
-    c.args(&args[1..]).stdin(Stdio::null());
-    crate::util::hide(&mut c);
-    let o = c.output().ok()?;
+    let output = crate::util::run_raw(args, Default::default()).ok()?;
     Some((
-        o.status.success(),
-        String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+        output.status == Some(0) && !output.timed_out,
+        output.stdout + &output.stderr,
     ))
 }
 

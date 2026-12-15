@@ -5,23 +5,19 @@ use crate::supervisor;
 use crate::app::commands::view::*;
 
 /// The five latest reviews for the tray menu: the outcome in words and the title, with the review's (or PR's) link.
-pub(crate) fn recent_items(lang: &str) -> Vec<(String, String)> {
-    let mut rows: Vec<Row> = supervisor::load_all()
-        .iter()
-        .filter(|(_, _, e)| !e.title.is_empty())
-        .map(|(acc, k, e)| row(lang, acc, k, e))
-        .collect();
-    rows.sort_by(|a, b| b.at.total_cmp(&a.at));
-    rows.into_iter()
-        .take(5)
-        .map(|r| {
-            (
-                format!("{} · {}", tray_word(lang, &r), r.title),
-                r.review_url.unwrap_or(r.url),
-            )
-        })
+pub(crate) fn recent_items(reviews: &supervisor::Reviews) -> anyhow::Result<Vec<(String, String)>> {
+    let lang = &reviews.cfg.language;
+    let items = reviews.recent(5, |acc, k, e| {
+        let r = project_row(lang, acc, k, e, Projection::Tray);
+        (
+            format!("{} · {}", tray_word(lang, &r), r.title),
+            r.review_url.unwrap_or(r.url),
+        )
+    })?;
+    Ok(items
+        .into_iter()
         .filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://"))
-        .collect()
+        .collect())
 }
 
 /// A review's outcome in the window's words (ui/pages/reviews.tsx `statusLabel`, same order of checks), so the tray
@@ -38,10 +34,10 @@ pub(crate) fn tray_word(lang: &str, r: &Row) -> &'static str {
         _ if done && r.event.as_deref() == Some("APPROVE") => w("已 approve", "Approved"),
         _ if done && r.event.is_some() => w("未 approve", "Not approved"),
         "closed" if r.commented => w("未 approve", "Not approved"),
-        "closed" if r.summary.is_some() && r.pr_state == "merged" => {
+        "closed" if r.has_summary && r.pr_state == "merged" => {
             w("合并前未发出", "Merged before posting")
         }
-        "closed" if r.summary.is_some() => w("关闭前未发出", "Closed before posting"),
+        "closed" if r.has_summary => w("关闭前未发出", "Closed before posting"),
         "closed" => w("未发评审", "Not posted"),
         "queued" => w("排队中", "Queued"),
         "reviewing" => w("审查中", "Reviewing"),
@@ -74,6 +70,7 @@ pub(crate) fn tray_items_say_what_the_window_says() {
         status: status.into(),
         pr_state: "open".into(),
         event: event.map(Into::into),
+        has_summary: false,
         summary: None,
         findings: vec![],
         reasons: vec![],
@@ -171,6 +168,7 @@ pub(crate) fn tray_items_say_what_the_window_says() {
         tray_word(
             "en",
             &Row {
+                has_summary: true,
                 summary: Some("x".into()),
                 pr_state: "merged".into(),
                 ..r("closed", None)

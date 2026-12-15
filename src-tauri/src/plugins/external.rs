@@ -6,10 +6,10 @@
 //! in time, the call fails with a readable reason, the process is stopped, and the next call starts it again; nothing
 //! of this reaches the rest of Nod.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -153,7 +153,7 @@ pub fn find(name: &str) -> Result<Manifest> {
 struct Proc {
     child: Child,
     stdin: ChildStdin,
-    lines: Receiver<String>,
+    lines: Receiver<std::io::Result<String>>,
     stderr: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
@@ -205,10 +205,10 @@ impl Host {
             .spawn()
             .with_context(|| format!("cannot start plugin {} ({program})", m.name))?;
         let stdin = child.stdin.take().unwrap();
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(1);
         let out = child.stdout.take().unwrap();
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            for line in crate::util::bounded_lines(out, crate::util::STDOUT_LIMIT) {
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -218,7 +218,8 @@ impl Host {
         let tail = stderr.clone();
         let err = child.stderr.take().unwrap();
         std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            for line in crate::util::bounded_lines(err, crate::util::LOG_LINE_LIMIT) {
+                let line = line.unwrap_or_else(|e| e.to_string());
                 let mut t = tail.lock().unwrap();
                 t.push(line);
                 if t.len() > 20 {
@@ -296,8 +297,14 @@ impl Host {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!(
+                    "plugin {name}: no answer to {method} within {}s",
+                    timeout.as_secs()
+                );
+            }
             let line = match p.lines.recv_timeout(left) {
-                Ok(l) => l,
+                Ok(l) => l.with_context(|| format!("plugin {name} response"))?,
                 Err(RecvTimeoutError::Timeout) => {
                     bail!(
                         "plugin {name}: no answer to {method} within {}s",
