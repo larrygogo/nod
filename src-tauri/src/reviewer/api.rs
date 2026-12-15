@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use super::api_tools::{
     covered, is_low_value, opaque_section, pack, result_max, split_diff, FileDiff, Tools,
 };
-use super::{json_only, verdict_from_text, Engine};
+use super::{verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
 use crate::review::{build_prompt_with, Verdict};
@@ -275,7 +275,15 @@ pub fn message(
     let mut user = format!(
         "{}\n\n{}\n\n## diffstat.txt\n```\n{}\n```\n\n## commits.txt\n```\n{}\n```\n\n",
         build_prompt_with(cfg, pr, ctx, discussion, platform, line, prev.is_some()),
-        json_only(&cfg.language),
+        // Leave room for tool responses even in small context windows.
+        if cfg.language == "en" {
+            "JSON only. Required fields and types"
+        } else {
+            "只输出 JSON。必填字段及类型"
+        }
+        .to_owned()
+            + r#"
+{summary:string,approve_recommended:boolean,unable_reason:string,findings:[{issue_id:string,status:string,verification:string,severity:high|medium|low|nit,path:string,line:integer,title:string,body:string,introduced_by_pr:boolean}],resolved:[{issue_id:string,status:fixed|invalid,evidence:string}]}"#,
         read("diffstat.txt").trim(),
         read("commits.txt").trim(),
     );

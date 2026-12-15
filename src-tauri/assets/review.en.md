@@ -49,3 +49,5 @@ Follow the given JSON Schema:
 - `unable_reason`: if you cannot reach a trustworthy verdict (code unavailable, change too large to read, …), explain why and set `approve_recommended` to false; otherwise an empty string.
 
 Be direct and concrete; keep identifiers as they are. If there are no problems, `findings` is an empty array.
+
+Check author replies via reply_to against code. For medium/high, verification must give an input and explain why a counterexample fails. Drop disproved claims. New issues use status new and empty issue_id. Use resolved=[] without history.

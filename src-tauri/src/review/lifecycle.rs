@@ -1,0 +1,145 @@
+use super::{raised_before, Finding, Verdict};
+use anyhow::{ensure, Result};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+impl Finding {
+    fn subject(&self) -> (&str, &str) {
+        (
+            &self.path,
+            raised_before(&self.title).unwrap_or(&self.title).trim(),
+        )
+    }
+
+    pub(super) fn identity(&self) -> String {
+        if !self.issue_id.is_empty() {
+            return self.issue_id.clone();
+        }
+        let (path, title) = self.subject();
+        let digest = Sha256::digest(format!("{path}\0{title}\0{}", self.line));
+        format!("{digest:x}")[..16].to_owned()
+    }
+}
+
+/// Check the entire transition before the verdict can reach approval or publication.
+pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: bool) -> Result<()> {
+    if !v.unable_reason.trim().is_empty() {
+        return Ok(());
+    }
+    let ids: HashSet<_> = previous.iter().map(Finding::identity).collect();
+    let mut accounted = HashSet::new();
+    for r in &v.resolved {
+        ensure!(
+            ids.contains(&r.issue_id)
+                && accounted.insert(r.issue_id.clone())
+                && matches!(r.status.as_str(), "fixed" | "invalid")
+                && !r.evidence.trim().is_empty(),
+            "invalid or repeated resolution"
+        );
+    }
+    let mut active = HashSet::new();
+    for f in &mut v.findings {
+        let mut matches = previous.iter().filter(|old| old.subject() == f.subject());
+        let first = matches.next();
+        let exact = first.filter(|_| matches.next().is_none());
+        if f.issue_id.is_empty() {
+            if let Some(old) = exact {
+                f.issue_id = old.identity();
+            }
+        } else {
+            ensure!(ids.contains(&f.issue_id), "unknown previous issue");
+            if let Some(old) = exact {
+                ensure!(old.identity() == f.issue_id, "conflicting issue IDs");
+            }
+        }
+        let id = f.identity();
+        ensure!(active.insert(id.clone()), "duplicate finding");
+        if ids.contains(&id) {
+            ensure!(
+                accounted.insert(id.clone()),
+                "finding both resolved and open"
+            );
+            if f.status.is_empty() || f.status == "new" {
+                f.status = "still_open".into();
+            }
+            ensure!(
+                matches!(
+                    f.status.as_str(),
+                    "still_open" | "partially_fixed" | "disputed"
+                ),
+                "invalid open status"
+            );
+            if published && raised_before(&f.title).is_none() {
+                f.title.push_str(if en {
+                    " (raised in discussion)"
+                } else {
+                    "（已有评论提过）"
+                });
+            }
+        } else {
+            ensure!(
+                f.status.is_empty() || f.status == "new",
+                "missing previous issue ID"
+            );
+            f.status = "new".into();
+        }
+        f.issue_id = id;
+        if matches!(f.severity.as_str(), "medium" | "high") {
+            ensure!(
+                !f.verification.trim().is_empty(),
+                "missing counterexample check"
+            );
+        }
+    }
+    ensure!(accounted == ids, "previous finding missing from review");
+    if !previous.is_empty() {
+        let new = v.findings.iter().filter(|f| f.status == "new").count();
+        let open = v.findings.len() - new;
+        let fixed = v.resolved.iter().filter(|r| r.status == "fixed").count();
+        let invalid = v.resolved.len() - fixed;
+        v.summary = if en {
+            format!("{new} new, {open} still open, {fixed} fixed, {invalid} withdrawn.")
+        } else {
+            format!("新增 {new} 条，仍需关注 {open} 条，已修复 {fixed} 条，撤回误报 {invalid} 条。")
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::{
+        tests::{clean, finding},
+        Resolution,
+    };
+
+    #[test]
+    fn moved_issue_keeps_identity_and_cannot_also_be_fixed() {
+        let old = [finding("medium", true, 180)];
+        let mut v = clean();
+        v.findings.push(finding("medium", true, 201));
+        reconcile(&mut v, &old, true, true).unwrap();
+        assert_eq!(v.findings[0].issue_id, old[0].identity());
+        assert!(raised_before(&v.findings[0].title).is_some());
+        v.resolved.push(Resolution {
+            issue_id: old[0].identity(),
+            status: "fixed".into(),
+            evidence: "counted before returning".into(),
+        });
+        assert!(reconcile(&mut v, &old, true, true).is_err());
+        v.findings.clear();
+        reconcile(&mut v, &old, true, true).unwrap();
+        assert!(v.summary.contains("1 fixed"));
+    }
+
+    #[test]
+    fn rejects_missing_history_or_unverified_blocker() {
+        let old = [finding("medium", true, 1)];
+        let mut v = clean();
+        assert!(reconcile(&mut v, &old, true, false).is_err());
+        v.findings = old.to_vec();
+        v.findings[0].verification.clear();
+        assert!(reconcile(&mut v, &[], false, false).is_err());
+    }
+}

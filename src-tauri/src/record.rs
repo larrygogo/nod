@@ -30,6 +30,7 @@ pub struct Round {
     pub engine: String,
     pub summary: String,
     pub findings: Vec<review::Finding>,
+    pub resolved: Vec<review::Resolution>,
     /// The comments posted ahead of an approval that waited for CI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_url: Option<String>,
@@ -260,6 +261,14 @@ impl Entry {
         r.event = Some(event.into());
         r.url = Some(url.into());
         r.direct = direct;
+        // A manual approval accepts the risk for this commit only. A new head must recheck it.
+        if direct && event == "APPROVE" {
+            for finding in &mut r.findings {
+                if review::blocks_approval(finding) {
+                    finding.status = "accepted_risk".into();
+                }
+            }
+        }
     }
 
     /// A retry that is still waiting (out of quota, or a pause after an error).

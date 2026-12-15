@@ -461,7 +461,8 @@ impl Engine {
                 .reviewer
                 .checkout(pr, before.as_ref().map(|r| r.sha.as_str()))?;
             wt = Some(w.clone());
-            since = before
+            let history = before
+                .as_ref()
                 .filter(|r| {
                     review::Previous {
                         sha: r.sha.clone(),
@@ -471,11 +472,15 @@ impl Engine {
                     }
                     .write(&ctx)
                 })
-                .map(|r| r.sha);
+                .map(|r| r.sha.clone());
+            since = history
+                .clone()
+                .filter(|_| ctx.join(review::INCREMENTAL_PATCH).exists());
             if aborted() {
                 anyhow::bail!("aborted");
             }
-            let disc = self.forge.discussion(pr).unwrap_or_default();
+            let discussion = self.forge.discussion(pr).ok();
+            let disc = discussion.as_deref().unwrap_or_default();
             // an engine picked by hand for this commit goes first
             let cfg = match self
                 .store
@@ -496,11 +501,29 @@ impl Engine {
                 });
                 self.store.save();
             };
-            let asked = self
-                .reviewer
-                .ask(&cfg, pr, &w, &ctx, &disc, &mut failed, &started);
+            // One refresh catches replies that arrived while the model was reading the PR.
+            let mut ask = |text: &str| {
+                self.reviewer
+                    .ask(&cfg, pr, &w, &ctx, text, &mut failed, &started)
+            };
+            let mut asked = ask(disc);
+            if !aborted() && asked.as_ref().is_ok_and(|v| !v.findings.is_empty()) {
+                if let Ok(latest) = self.forge.discussion(pr) {
+                    if latest != disc && !latest.is_empty() {
+                        asked = ask(&latest);
+                    }
+                }
+            }
             self.store.with(&key, |e| e.running = None);
             let mut v = asked?;
+            let previous = before.as_ref().filter(|_| history.is_some());
+            let published = previous.is_some_and(|r| r.comment_url.is_some() || r.event.is_some());
+            review::reconcile(
+                &mut v,
+                previous.map_or(&[], |r| r.findings.as_slice()),
+                published,
+                self.lang() == "en",
+            )?;
             v.meta.since = since.clone().unwrap_or_default();
             if aborted() {
                 anyhow::bail!("aborted");
@@ -532,6 +555,7 @@ impl Engine {
                         model: v.meta.model.clone(),
                         summary: v.summary.clone(),
                         findings: v.findings.clone(),
+                        resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
                         unable: !v.unable_reason.trim().is_empty(),
                         since: v.meta.since.clone(),
@@ -1180,10 +1204,17 @@ impl Engine {
                 {
                     return Ok(Some(String::new()));
                 }
+                let published = e0.comment_sha == sha
+                    || (e0.sha == sha && e0.status == "posted")
+                    || e0.rounds.iter().any(|round| {
+                        round.sha == sha
+                            && (round.comment_url.is_some()
+                                || round.event.as_deref() == Some("COMMENT"))
+                    });
                 let full = e0
                     .verdict
                     .as_ref()
-                    .filter(|_| e0.verdict_sha == sha && e0.comment_sha != sha)
+                    .filter(|_| e0.verdict_sha == sha && !published)
                     .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
                     .map(|(v, d)| {
                         let footer = review::footer_text(
@@ -1209,7 +1240,7 @@ impl Engine {
                     })
                     .filter(|b| review::find_secrets(b).is_empty());
                 let body = full.unwrap_or_else(
-                    || serde_json::json!({"commit_id": sha, "event": "APPROVE", "body": t(&lang, "review.direct")}),
+                    || serde_json::json!({"commit_id": sha, "event": "APPROVE", "body": t(&lang, if published {"review.direct_note"} else {"review.direct"})}),
                 );
                 let (url, id) = self.forge.post_review(&pr, &body)?;
                 self.store.with(key, |e| {

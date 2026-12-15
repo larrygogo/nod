@@ -662,11 +662,20 @@ impl Forge for Gh {
             None,
         )? {
             parts.push(format!(
-                "[inline] {} {}:{}: {}",
+                "[inline id={} reply_to={}] {} {}:{}: {}",
+                c["id"],
+                c["in_reply_to_id"],
                 c["user"]["login"].as_str().unwrap_or(""),
                 c["path"].as_str().unwrap_or(""),
                 c["line"],
-                cut(&c, 300)
+                cut(
+                    &c,
+                    if c["in_reply_to_id"].is_number() {
+                        900
+                    } else {
+                        300
+                    }
+                )
             ));
         }
         Ok(crate::util::keep_last(

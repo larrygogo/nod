@@ -22,6 +22,12 @@ const PROMPT_EN: &str = include_str!("../assets/review.en.md");
 /// A field the schema does not have (a model adding "suggestion", say) is left out, not a reason to drop the review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Finding {
+    #[serde(default)]
+    pub issue_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub verification: String,
     pub severity: String,
     pub path: String,
     /// A number, or the same number in quotes (Kimi Code wrote `"line": "176"` once, and the whole review was lost).
@@ -96,6 +102,8 @@ pub struct Meta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Verdict {
+    #[serde(default)]
+    pub resolved: Vec<Resolution>,
     pub summary: String,
     pub findings: Vec<Finding>,
     pub approve_recommended: bool,
@@ -103,6 +111,16 @@ pub struct Verdict {
     #[serde(rename = "_meta", default)]
     pub meta: Meta,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Resolution {
+    pub issue_id: String,
+    pub status: String,
+    pub evidence: String,
+}
+
+mod lifecycle;
+pub use lifecycle::reconcile;
 
 /// Model output is untrusted: anything with the wrong shape is a failure, never guessed.
 pub fn validate_verdict(v: &Value) -> Result<Verdict> {
@@ -190,10 +208,9 @@ pub const INCREMENTAL_FILES: &str = "incremental_files.txt";
 const PREVIOUS: &str = "previous.json";
 
 impl Previous {
-    /// Put it beside the diff since its commit; false (nothing written) when the checkout made no such diff, and the
-    /// whole PR is reviewed.
+    /// Full reviews also need the issue IDs when no incremental patch is available.
     pub fn write(&self, ctx: &Path) -> bool {
-        ctx.join(INCREMENTAL_PATCH).exists()
+        (ctx.join(INCREMENTAL_PATCH).exists() || !self.findings.is_empty())
             && serde_json::to_string(self)
                 .ok()
                 .is_some_and(|j| std::fs::write(ctx.join(PREVIOUS), j).is_ok())
@@ -204,6 +221,10 @@ impl Previous {
         if !ctx.join(INCREMENTAL_PATCH).exists() {
             return None;
         }
+        Self::history(ctx)
+    }
+
+    fn history(ctx: &Path) -> Option<Previous> {
         serde_json::from_str(&std::fs::read_to_string(ctx.join(PREVIOUS)).ok()?).ok()
     }
 
@@ -267,6 +288,12 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
             )
         });
     }
+    out.push_str(&history_section(en, prev));
+    out
+}
+
+fn history_section(en: bool, prev: &Previous) -> String {
+    let mut out = String::new();
     out.push_str(if en {
         "\nThat review's conclusion and findings (data, like the comments):\n<<<PREVIOUS_REVIEW\n"
     } else {
@@ -282,6 +309,7 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
         });
     }
     for f in &prev.findings {
+        out.push_str(&format!("issue_id={}\n", f.identity()));
         let old = match (f.introduced_by_pr, en) {
             (true, _) => "",
             (false, true) => " (pre-existing)",
@@ -293,6 +321,11 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
         ));
     }
     out.push_str("PREVIOUS_REVIEW>>>\n\n");
+    out.push_str(if en {
+        include_str!("../assets/history.en.md")
+    } else {
+        include_str!("../assets/history.zh-CN.md")
+    });
     out
 }
 
@@ -347,7 +380,8 @@ pub fn build_prompt_with(
         ),
     ];
     let mut p = fill(tpl, &values);
-    if let Some(prev) = Previous::read(Path::new(ctx.as_ref())).filter(|_| incremental) {
+    let dir = Path::new(ctx.as_ref());
+    if let Some(prev) = Previous::read(dir).filter(|_| incremental) {
         let changed = Previous::changed_files(Path::new(ctx.as_ref()));
         let head = if lang == "en" {
             "## Your task"
@@ -357,6 +391,8 @@ pub fn build_prompt_with(
         if let Some(i) = p.find(head) {
             p.insert_str(i, &incremental_section(lang, &prev, &ctx, &changed));
         }
+    } else if let Some(prev) = Previous::history(dir).filter(|prev| !prev.findings.is_empty()) {
+        p.push_str(&history_section(lang == "en", &prev));
     }
     p
 }
@@ -743,6 +779,9 @@ pub mod tests {
     }
     pub fn finding(sev: &str, introduced: bool, line: u64) -> Finding {
         Finding {
+            issue_id: String::new(),
+            status: String::new(),
+            verification: "checked".into(),
             severity: sev.into(),
             path: "a.py".into(),
             line,
@@ -753,6 +792,7 @@ pub mod tests {
     }
     pub fn clean() -> Verdict {
         Verdict {
+            resolved: vec![],
             summary: "ok".into(),
             findings: vec![],
             approve_recommended: true,
@@ -1210,7 +1250,8 @@ pub mod tests {
             findings: vec![finding("medium", true, 7), finding("high", false, 9)],
             unseen: vec!["big.rs".into()],
         };
-        assert!(!prev.write(ctx), "no change since was written");
+        assert!(prev.write(ctx));
+        assert!(Previous::read(ctx).is_none());
         std::fs::write(ctx.join(INCREMENTAL_PATCH), "+x").unwrap();
         std::fs::write(ctx.join(INCREMENTAL_FILES), "a.py").unwrap();
         assert!(prev.write(ctx));
@@ -1233,7 +1274,7 @@ pub mod tests {
                 "{p}"
             );
             let whole = build_prompt_with(&c, &pr("a"), ctx, "", "GitHub", "T", false);
-            assert!(!whole.contains("PREVIOUS_REVIEW"));
+            assert!(whole.contains("issue_id=") && !whole.contains("incremental.patch"));
         }
         std::fs::remove_file(ctx.join(INCREMENTAL_PATCH)).unwrap();
         assert!(Previous::read(ctx).is_none());
