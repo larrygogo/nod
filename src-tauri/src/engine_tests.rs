@@ -848,6 +848,29 @@ fn no_ci_waits_from_when_the_commit_was_seen_and_not_in_a_repo_without_ci() {
 }
 
 #[test]
+fn direct_approval_after_posted_comment_only_sends_the_decision() {
+    let _one = one_at_a_time();
+    let (f, en, _d) = setup();
+    f.w().verdict = Some(bad());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).event.as_deref(), Some("COMMENT"));
+    en.direct_approve("o/r#1", HEAD);
+    en.direct_approve("o/r#1", HEAD);
+    assert_eq!(
+        e(&en).rounds.last().unwrap().findings[0].status,
+        "accepted_risk"
+    );
+    let w = f.w();
+    assert_eq!(w.bodies.len(), 2);
+    assert_eq!(w.bodies[1]["event"], "APPROVE");
+    assert!(w.bodies[1].get("comments").is_none());
+    assert!(!w.bodies[1]["body"]
+        .as_str()
+        .unwrap()
+        .contains(&bad().summary));
+}
+
+#[test]
 fn approving_directly_keeps_the_findings() {
     let _one = one_at_a_time();
     let (f, en, _d) = setup();
