@@ -3,7 +3,7 @@
 use crate::config;
 use crate::record::Entry;
 use crate::supervisor;
-use crate::worker;
+use crate::{util, worker};
 use serde_json::Value;
 use std::process::Stdio;
 
@@ -138,14 +138,17 @@ pub(crate) async fn dry_run(pr: String) -> Result<Value, String> {
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         // the child stops when its stdin closes: keep it open until it is done
         let _keep = child.stdin.take();
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let out = util::reader(child.stdout.take().unwrap(), util::STDOUT_LIMIT);
+        let err = util::reader(child.stderr.take().unwrap(), util::STDERR_LIMIT);
+        child.wait().map_err(|e| e.to_string())?;
+        let text = util::collect_output(out).map_err(|e| e.to_string())?;
+        let stderr = util::collect_output(err).map_err(|e| e.to_string())?;
         let v = text
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v["type"] == "result")
             .ok_or_else(|| {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = stderr.trim().to_string();
                 if err.is_empty() {
                     "the review did not produce a result".to_string()
                 } else {

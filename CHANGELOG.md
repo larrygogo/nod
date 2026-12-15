@@ -9,6 +9,12 @@ project uses [Semantic Versioning](https://semver.org/).
 
 - When a restart interrupts posting, Nod resumes the saved review on the first poll and checks the latest commit and CI status before posting.
 
+### Desktop reliability
+
+- Nod uses indexed queries for the tray and review list, reuses unchanged results, and loads the full review when you select a PR.
+- Nod limits subprocess output and rejects oversized review responses before parsing them.
+- On Windows, Nod can restart after a desktop crash and suppresses repeated restarts within five minutes. Allocation failures and aborting panics can produce a local diagnostic log and minidump in the data directory's `crashes` folder. The latest dump for each process role may contain sensitive stack data.
+
 ## [0.1.5] - 2026-12-13
 
 ### Reviews and approvals

@@ -2,7 +2,6 @@
 //! back-off when it dies. Also computes the status shown in the tray and window.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -198,7 +197,8 @@ impl Supervisor {
                 if let Some(out) = child.stdout.take() {
                     let cb = self.on_notify.clone();
                     thread::spawn(move || {
-                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        for line in crate::util::bounded_lines(out, 256 * 1024) {
+                            let Ok(line) = line else { continue };
                             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                                 if v["type"] == "notify" {
                                     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
@@ -212,7 +212,8 @@ impl Supervisor {
                     let me_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
                     let tail = me_tail.clone();
                     thread::spawn(move || {
-                        for line in BufReader::new(err).lines().map_while(Result::ok) {
+                        for line in crate::util::bounded_lines(err, crate::util::LOG_LINE_LIMIT) {
+                            let line = line.unwrap_or_else(|e| e.to_string());
                             let mut t = tail.lock().unwrap();
                             t.push_back(line);
                             if t.len() > 5 {
@@ -334,34 +335,23 @@ impl Supervisor {
         }
     }
 
-    pub fn status(&self) -> Status {
-        let entries = load_entries();
-        let active = entries
-            .iter()
-            .filter(|(_, e)| matches!(e.status.as_str(), "queued" | "reviewing"))
-            .count();
+    pub fn status(&self, reviews: &Reviews) -> Status {
+        let active = reviews.active;
         let hb = read_heartbeat();
         let last_poll = hb.as_ref().and_then(|v| v["at"].as_f64()).unwrap_or(0.0);
-        let g = self.lock();
-        // read once: this runs every two seconds while the window is open
-        let cfg = config::load_saved(false).ok();
-        let lang = cfg.as_ref().map(|c| c.language.clone()).unwrap_or_default();
-        // the account whose error is shown, and so the kind of code host to blame
+        let cfg = &reviews.cfg;
+        let lang = &cfg.language;
         let kind = hb
             .as_ref()
             .and_then(|v| v["account"].as_str())
-            .and_then(|id| {
-                cfg.as_ref()?
-                    .accounts()
-                    .into_iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.kind)
-            });
+            .and_then(|id| reviews.kinds.get(id));
+        let g = self.lock();
         // `from_heartbeat`: the error is the one the heartbeat records for that account, so its kind applies
         let base_with = |state, error: Option<String>, from_heartbeat: bool| {
             let (title, action) = match &error {
                 Some(e) => {
-                    let (t, a) = explain_for(&lang, e, kind.as_deref().filter(|_| from_heartbeat));
+                    let (t, a) =
+                        explain_for(lang, e, kind.map(String::as_str).filter(|_| from_heartbeat));
                     (Some(t), a)
                 }
                 None => (None, None),
@@ -396,7 +386,7 @@ impl Supervisor {
             );
         };
         let fresh = last_poll > now() - r.started.elapsed().as_secs_f64();
-        let poll = cfg.as_ref().map(|c| c.daemon.poll_seconds).unwrap_or(30.0);
+        let poll = cfg.daemon.poll_seconds;
         if let Some(v) = hb.as_ref().filter(|_| fresh) {
             let err = v["error"].as_str().unwrap_or_default();
             let fails = v["fails"].as_u64().unwrap_or(1);
@@ -442,23 +432,71 @@ fn read_heartbeat() -> Option<Value> {
     crate::db::value("heartbeat").and_then(|s| serde_json::from_str(&s).ok())
 }
 
-/// Every account's PRs: ((account id, kind), key, entry).
-pub fn load_all() -> Vec<((String, String), String, Entry)> {
-    let cfg = config::load_saved(false).unwrap_or_default();
-    let kinds: std::collections::HashMap<String, String> =
-        cfg.accounts().into_iter().map(|a| (a.id, a.kind)).collect();
-    crate::db::all_prs()
-        .into_iter()
-        .filter_map(|(acc, k, text)| {
-            let kind = kinds.get(&acc)?.clone();
-            let e = crate::record::parse_entry(&text).ok()?;
-            Some(((acc, kind), k, e))
-        })
-        .collect()
+/// Read a consistent snapshot for a tray tick or a window refresh. Only the selected
+/// records cross the SQLite boundary, and each is released after projection.
+pub struct Reviews {
+    conn: rusqlite::Connection,
+    pub cfg: config::Config,
+    kinds: std::collections::HashMap<String, String>,
+    accounts: String,
+    pub version: String,
+    active: usize,
 }
 
-pub fn load_entries() -> Vec<(String, Entry)> {
-    load_all().into_iter().map(|(_, k, e)| (k, e)).collect()
+impl Reviews {
+    pub fn open() -> anyhow::Result<Self> {
+        Self::from_connection(crate::db::open()?)
+    }
+
+    fn from_connection(conn: rusqlite::Connection) -> anyhow::Result<Self> {
+        use crate::db;
+        // The private connection rolls back the read transaction on drop.
+        conn.execute_batch("BEGIN DEFERRED")?;
+        let version = db::view_version(&conn)?;
+        let cfg = db::get(&conn, "config")
+            .and_then(|text| config::parse(&text).ok())
+            .unwrap_or_default();
+        let kinds: std::collections::HashMap<_, _> =
+            cfg.accounts().into_iter().map(|a| (a.id, a.kind)).collect();
+        let accounts = serde_json::to_string(&kinds.keys().collect::<Vec<_>>())?;
+        let active = db::active_count(&conn, &accounts)?;
+        Ok(Self {
+            conn,
+            cfg,
+            kinds,
+            accounts,
+            version,
+            active,
+        })
+    }
+
+    pub fn recent<T>(
+        &self,
+        limit: usize,
+        mut project: impl FnMut(&(String, String), &str, &Entry) -> T,
+    ) -> anyhow::Result<Vec<T>> {
+        crate::db::recent(&self.conn, &self.accounts, limit, |account, key, text| {
+            let kind = self.kinds.get(account)?;
+            let entry = crate::record::parse_entry(text).ok()?;
+            if entry.title.is_empty() {
+                return None;
+            }
+            Some(project(&(account.to_owned(), kind.clone()), key, &entry))
+        })
+    }
+
+    pub fn detail(&self, account: &str, key: &str) -> anyhow::Result<((String, String), Entry)> {
+        let kind = self
+            .kinds
+            .get(account)
+            .ok_or_else(|| anyhow::anyhow!("unknown account"))?;
+        let text = crate::db::review(&self.conn, account, key)?
+            .ok_or_else(|| anyhow::anyhow!("review no longer available"))?;
+        Ok((
+            (account.to_string(), kind.clone()),
+            crate::record::parse_entry(&text)?,
+        ))
+    }
 }
 
 #[cfg(test)]

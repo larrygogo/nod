@@ -1,7 +1,7 @@
 // Generated from the Rust types (src-tauri/src/bindings.rs). Do not edit: run
 // `NOD_WRITE_BINDINGS=1 cargo test bindings` in src-tauri after changing them.
 
-export type Overview = { version: string, configured: boolean, status: Status, rows: Array<Row>, legacy: Array<string>, old_install: boolean, autostart: boolean, };
+export type Overview = { revision: string, version: string, configured: boolean, status: Status, rows: Array<Row>, legacy: Array<string>, old_install: boolean, autostart: boolean, };
 
 export type Status = { 
 /**
@@ -76,7 +76,7 @@ ai_blocked: boolean,
 /**
  * On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
  */
-always: boolean, at: number, };
+always: boolean, at: number, has_summary: boolean, };
 
 export type FindingView = { severity: string, title: string, path: string, line: number, introduced_by_pr: boolean, };
 
@@ -89,7 +89,7 @@ sha: string, at: number, engine: string, summary: string, event: string | null, 
  * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
  * = not known.
  */
-input_tokens: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, };
+input_tokens: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, has_summary: boolean, };
 
 export type Check = { id: string, name: string, ok: boolean, 
 /**

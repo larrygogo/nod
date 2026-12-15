@@ -10,7 +10,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_autostart::ManagerExt;
 use ts_rs::TS;
 
-use crate::app::{lang, AppState};
+use crate::app::AppState;
 
 #[derive(Serialize, TS)]
 pub(crate) struct Row {
@@ -63,6 +63,7 @@ pub(crate) struct Row {
     /// On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
     pub(crate) always: bool,
     pub(crate) at: f64,
+    pub(crate) has_summary: bool,
 }
 
 /// A finding as the window shows it.
@@ -110,6 +111,7 @@ pub(crate) struct RoundView {
     pub(crate) cached_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
     pub(crate) partial_usage: bool,
+    pub(crate) has_summary: bool,
 }
 
 /// A round's token counts (input, cached, output). Rounds recorded before they kept them still have them on the
@@ -151,6 +153,38 @@ pub(crate) fn pr_state(e: &Entry) -> String {
 }
 
 pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> Row {
+    project_row(lang, acc, key, e, Projection::Detail)
+}
+
+#[derive(PartialEq)]
+pub(crate) enum Projection {
+    Tray,
+    List,
+    Detail,
+}
+
+pub(crate) fn project_row(
+    lang: &str,
+    acc: &(String, String),
+    key: &str,
+    e: &Entry,
+    projection: Projection,
+) -> Row {
+    let detail = projection == Projection::Detail;
+    // Counts, attribution and the presence of an AI summary drive the overview metrics.
+    let finding = |f: &crate::review::Finding| {
+        if detail {
+            FindingView::from(f)
+        } else {
+            FindingView {
+                severity: f.severity.clone(),
+                introduced_by_pr: f.introduced_by_pr,
+                title: String::new(),
+                path: String::new(),
+                line: 0,
+            }
+        }
+    };
     Row {
         account: acc.0.clone(),
         platform: acc.1.clone(),
@@ -174,11 +208,17 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
         status: e.status.clone(),
         pr_state: pr_state(e),
         event: e.event.clone(),
-        summary: e.verdict.as_ref().map(|v| v.summary.clone()),
+        has_summary: e.verdict.as_ref().is_some_and(|v| !v.summary.is_empty()),
+        summary: e
+            .verdict
+            .as_ref()
+            .filter(|_| detail)
+            .map(|v| v.summary.clone()),
         findings: e
             .verdict
             .as_ref()
-            .map(|v| v.findings.iter().map(FindingView::from).collect())
+            .filter(|_| projection != Projection::Tray)
+            .map(|v| v.findings.iter().map(finding).collect())
             .unwrap_or_default(),
         reasons: e.reasons.iter().map(|r| reason_text(lang, r)).collect(),
         review_url: e.review_url.clone(),
@@ -200,33 +240,41 @@ pub(crate) fn row(lang: &str, acc: &(String, String), key: &str, e: &Entry) -> R
         action_msg: e.action_msg.clone(),
         direct_busy: e.direct_busy,
         my_approvals: !e.approve_ids.is_empty() || e.direct_approve_id.is_some(),
-        rounds: e
-            .rounds
-            .iter()
-            .rev()
-            .map(|r| {
-                let (input_tokens, cached_tokens, output_tokens, partial_usage) = tokens(e, r);
-                RoundView {
-                    sha: r.sha.chars().take(7).collect(),
-                    at: r.at,
-                    engine: r.engine.clone(),
-                    summary: r.summary.clone(),
-                    event: r.event.clone(),
-                    url: r.url.clone(),
-                    comment_url: r.comment_url.clone(),
-                    direct: r.direct,
-                    withdrawn: r.withdrawn,
-                    model: r.model.clone(),
-                    error: r.error.clone(),
-                    tries: r.tries,
-                    findings: r.findings.iter().map(FindingView::from).collect(),
-                    input_tokens,
-                    cached_tokens,
-                    output_tokens,
-                    partial_usage,
-                }
-            })
-            .collect(),
+        rounds: if projection == Projection::Tray {
+            Vec::new()
+        } else {
+            e.rounds
+                .iter()
+                .rev()
+                .map(|r| {
+                    let (input_tokens, cached_tokens, output_tokens, partial_usage) = tokens(e, r);
+                    RoundView {
+                        sha: r.sha.chars().take(7).collect(),
+                        at: r.at,
+                        engine: r.engine.clone(),
+                        has_summary: !r.summary.is_empty(),
+                        summary: if detail {
+                            r.summary.clone()
+                        } else {
+                            String::new()
+                        },
+                        event: r.event.clone(),
+                        url: r.url.as_ref().filter(|_| detail).cloned(),
+                        comment_url: r.comment_url.as_ref().filter(|_| detail).cloned(),
+                        direct: r.direct,
+                        withdrawn: r.withdrawn,
+                        model: r.model.clone(),
+                        error: r.error.clone(),
+                        tries: r.tries,
+                        findings: r.findings.iter().map(finding).collect(),
+                        input_tokens,
+                        cached_tokens,
+                        output_tokens,
+                        partial_usage,
+                    }
+                })
+                .collect()
+        },
         earlier_approved: e.earlier_approval_counts(),
         commented: !e.sha.is_empty() && e.comment_sha == e.sha,
         direct: e.status == "direct_approved"
@@ -259,6 +307,7 @@ pub(crate) fn on_always(cfg: &config::Config, key: &str, author: &str) -> bool {
 
 #[derive(Serialize, TS)]
 pub(crate) struct Overview {
+    pub(crate) revision: String,
     pub(crate) version: &'static str,
     pub(crate) configured: bool,
     pub(crate) status: Status,
@@ -269,29 +318,46 @@ pub(crate) struct Overview {
 }
 
 #[tauri::command]
-pub(crate) fn overview(app: AppHandle, state: State<AppState>) -> Overview {
-    let lang = lang();
-    let cfg = config::load_saved(false).unwrap_or_default();
-    let mut rows: Vec<Row> = supervisor::load_all()
-        .iter()
-        .filter(|(_, _, e)| !e.title.is_empty())
-        .map(|(acc, k, e)| Row {
-            always: on_always(&cfg, k, &e.author),
-            ..row(&lang, acc, k, e)
-        })
-        .collect();
-    rows.sort_by(|a, b| b.at.total_cmp(&a.at));
-    rows.truncate(100);
+pub(crate) fn overview(
+    app: AppHandle,
+    state: State<AppState>,
+    known_revision: Option<String>,
+) -> Result<Overview, String> {
+    let reviews = supervisor::Reviews::open().map_err(|e| e.to_string())?;
+    let rows = if known_revision.as_ref() == Some(&reviews.version) {
+        // The window already has this snapshot. Its status still changes on heartbeat / pause.
+        Vec::new()
+    } else {
+        reviews
+            .recent(100, |acc, k, e| {
+                let mut r = project_row(&reviews.cfg.language, acc, k, e, Projection::List);
+                r.always = on_always(&reviews.cfg, k, &e.author);
+                r
+            })
+            .map_err(|e| e.to_string())?
+    };
+    let status = state.sup.status(&reviews);
+    let revision = reviews.version;
     let configured = supervisor::configured();
-    Overview {
+    Ok(Overview {
+        revision,
         version: env!("CARGO_PKG_VERSION"),
         configured,
-        status: state.sup.status(),
+        status,
         rows,
         legacy: state.legacy.lock().unwrap().clone(),
         old_install: !configured && migrate::old_install_found(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
-    }
+    })
+}
+
+#[tauri::command]
+pub(crate) fn review_detail(account: String, key: String) -> Result<Row, String> {
+    let reviews = supervisor::Reviews::open().map_err(|e| e.to_string())?;
+    let (acc, entry) = reviews.detail(&account, &key).map_err(|e| e.to_string())?;
+    let mut r = row(&reviews.cfg.language, &acc, &key, &entry);
+    r.always = on_always(&reviews.cfg, &key, &entry.author);
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -347,6 +413,21 @@ mod tests {
             ..Default::default()
         };
         let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
+        let list = project_row(
+            "en",
+            &("github".into(), "github".into()),
+            "a/b#1",
+            &e,
+            Projection::List,
+        );
+        assert!(list.has_summary && list.summary.is_none());
+        assert!(list
+            .rounds
+            .iter()
+            .all(|x| x.has_summary && x.summary.is_empty()));
+        assert_eq!(list.rounds[0].input_tokens, Some(1000));
+        assert_eq!(r.summary.as_deref(), Some("ok"));
+        assert_eq!(r.rounds[0].summary, "ok");
         let got: Vec<_> = r
             .rounds
             .iter()

@@ -119,7 +119,9 @@ pub fn carry_over(
         if autostart {
             let _ = std::process::Command::new("reg")
                 .args(["delete", RUN_KEY, "/v", OLD, "/f"])
-                .output();
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         let uninstaller = old_data.join("uninstall.exe");
         if uninstaller.exists() {
@@ -149,8 +151,10 @@ fn old_start_at_sign_in() -> bool {
     {
         std::process::Command::new("reg")
             .args(["query", RUN_KEY, "/v", OLD])
-            .output()
-            .is_ok_and(|o| o.status.success())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
     #[cfg(not(windows))]
     {
@@ -170,7 +174,9 @@ fn stop_old(old_data: &Path) {
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(crate::util::CREATE_NO_WINDOW)
-        .output();
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {

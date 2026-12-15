@@ -143,11 +143,18 @@ fn status_loop(app: AppHandle, t: tray::Tray) {
         .name("status".into())
         .spawn(move || {
             let mut last: Option<(Status, String)> = None;
-            let mut last_recent: Option<(Vec<(String, String)>, String)> = None;
+            let mut last_version = String::new();
             let mut last_update: Option<(Option<String>, String)> = None;
             loop {
-                let s = app.state::<AppState>().sup.status();
-                let l = lang();
+                let Ok(reviews) = supervisor::Reviews::open() else {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
+                let s = app.state::<AppState>().sup.status(&reviews);
+                let l = reviews.cfg.language.clone();
+                let recent = (reviews.version != last_version).then(|| recent_items(&reviews));
+                let version = reviews.version.clone();
+                drop(reviews);
                 let cur = (s.clone(), l.clone());
                 if last.as_ref() != Some(&cur) {
                     t.update(&l, &s);
@@ -159,10 +166,9 @@ fn status_loop(app: AppHandle, t: tray::Tray) {
                     t.set_update(&l, up.as_deref());
                     last_update = Some((up, l.clone()));
                 }
-                let recent = recent_items(&l);
-                if last_recent.as_ref() != Some(&(recent.clone(), l.clone())) {
-                    t.set_recent(&l, &recent);
-                    last_recent = Some((recent, l.clone()));
+                if let Some(Ok(items)) = recent {
+                    t.set_recent(&l, &items);
+                    last_version = version;
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -192,6 +198,7 @@ pub fn run(hidden: bool) {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             view::overview,
+            view::review_detail,
             settings::get_config,
             settings::catalog,
             settings::save_config,
@@ -238,6 +245,10 @@ pub fn run(hidden: bool) {
                 if let Err(e) = app.handle().autolaunch().enable() {
                     crate::warn!("rename: could not turn on start at sign-in: {e}");
                 }
+            }
+            #[cfg(windows)]
+            if let Err(error) = crate::recovery::arm() {
+                crate::warn!("could not start desktop recovery: {error}");
             }
             let sup = Supervisor::new(Arc::new(|title, body, url| {
                 osnotify::show(&title, &body, &url)

@@ -306,7 +306,9 @@ pub fn run(old_dir: Option<&Path>) -> Result<Vec<String>> {
                     "-Command",
                     &format!("Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false -ErrorAction SilentlyContinue"),
                 ])
-                .output();
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         msgs.push("removed the old scheduled tasks (if present)".into());
     }

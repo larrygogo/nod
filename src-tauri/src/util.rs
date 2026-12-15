@@ -283,11 +283,79 @@ impl Default for RunOpts<'_> {
     }
 }
 
-fn reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
+// Keep draining both pipes after overflow so a child can finish. A partial diff or
+// verdict must fail the call before any downstream parser can accept it.
+pub const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+pub const STDERR_LIMIT: usize = 2 * 1024 * 1024;
+pub const LOG_LINE_LIMIT: usize = 16 * 1024;
+
+fn capture(mut reader: impl Read, limit: usize) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        drop(bytes);
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("child output exceeded {limit} bytes"),
+        ));
+    }
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+pub fn reader(
+    reader: impl Read + Send + 'static,
+    limit: usize,
+) -> thread::JoinHandle<std::io::Result<String>> {
+    thread::spawn(move || capture(reader, limit))
+}
+
+pub fn collect_output(handle: thread::JoinHandle<std::io::Result<String>>) -> Result<String> {
+    Ok(handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("child output reader stopped"))??)
+}
+
+/// Read bounded lines and discard the rest of an oversized frame through its newline.
+/// A caller can skip a bad diagnostic, or reject a broken protocol message.
+pub fn bounded_lines(
+    reader: impl Read,
+    limit: usize,
+) -> impl Iterator<Item = std::io::Result<String>> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
+    let mut input = BufReader::new(reader);
+    std::iter::from_fn(move || {
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let n = input
+            .by_ref()
+            .take(limit as u64 + 2)
+            .read_until(b'\n', &mut buf)
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        } else if n > limit {
+            input.skip_until(b'\n').ok()?;
+        }
+        if buf.len() > limit {
+            return Some(Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("line exceeded {limit} bytes"),
+            )));
+        }
+        Some(
+            String::from_utf8(buf)
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid UTF-8 in child output")),
+        )
     })
 }
 
@@ -318,8 +386,8 @@ pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
         }
         drop(stdin);
     });
-    let out = reader(child.stdout.take().unwrap());
-    let err = reader(child.stderr.take().unwrap());
+    let out = reader(child.stdout.take().unwrap(), STDOUT_LIMIT);
+    let err = reader(child.stderr.take().unwrap(), STDERR_LIMIT);
     let start = Instant::now();
     let mut timed_out = false;
     let status = loop {
@@ -350,8 +418,8 @@ pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
     let _ = writer.join();
     Ok(Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: collect_output(out)?,
+        stderr: collect_output(err)?,
         timed_out,
     })
 }
@@ -507,4 +575,22 @@ pub fn safe_env(keep: &[&str]) -> std::collections::HashMap<String, String> {
             .any(|p| u.starts_with(p))
     };
     std::env::vars().filter(|(k, _)| !secret(k)).collect()
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_partial_output_and_resumes_after_oversized_lines() {
+        assert_eq!(capture(&b"abcd"[..], 4).unwrap(), "abcd");
+        assert!(capture(&b"abcde"[..], 4).is_err());
+        let mut lines = bounded_lines(&b"abcd\r\n123456789\nok\n\xff\nend"[..], 4);
+        assert_eq!(lines.next().unwrap().unwrap(), "abcd");
+        assert!(lines.next().unwrap().is_err());
+        assert_eq!(lines.next().unwrap().unwrap(), "ok");
+        assert!(lines.next().unwrap().is_err());
+        assert_eq!(lines.next().unwrap().unwrap(), "end");
+        assert!(lines.next().is_none());
+    }
 }

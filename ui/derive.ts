@@ -233,7 +233,7 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
       m.prSet.add(prKey);
     }
     // Chronological AI-reviewed rounds (skip bare human direct-approve entries with no AI review content).
-    const aiRounds = [...r.rounds].reverse().filter((x) => (x.summary || x.findings.length > 0) && (x.engine || r.engine));
+    const aiRounds = [...r.rounds].reverse().filter((x) => (x.has_summary || x.summary || x.findings.length > 0) && (x.engine || r.engine));
     for (let i = 0; i < aiRounds.length; i++) {
       const x = aiRounds[i];
       const eid = x.engine || r.engine;
