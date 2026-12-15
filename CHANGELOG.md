@@ -5,6 +5,10 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- When a restart interrupts posting, Nod resumes the saved review on the first poll and checks the latest commit and CI status before posting.
+
 ### Desktop reliability
 
 - Nod uses indexed queries for the tray and review list, reuses unchanged results, and loads the full review when you select a PR.
