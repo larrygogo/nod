@@ -23,6 +23,7 @@ pub fn load() -> Result<Config> {
     // validated only once the secrets are in: the saved settings hold none of those the keychain keeps
     let mut c = crate::config::load_saved(false)?;
     hydrate(&mut c);
+    c.isolate_invalid_channels();
     let mut c = c.validate()?;
     // Development aid: show "Approve now" on your own PRs so the button can be tested end to end.
     c.test_direct_button_on_own_pr =

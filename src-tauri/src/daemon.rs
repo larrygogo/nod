@@ -578,16 +578,27 @@ impl Daemon {
         let every = Duration::from_secs_f64(self.engine.cfg.daemon.poll_seconds);
         // when the current run of network failures began: one dropped connection is not worth a notification
         let mut offline_since: Option<f64> = None;
+        let mut delay = every;
         loop {
             match self.poll_once() {
                 Ok(()) => {
                     offline_since = None;
+                    delay = every;
                     write_health(&self.account, None);
                 }
                 Err(e) => {
                     let raw = format!("{e:#}");
                     error!("{}: poll failed: {raw}", self.account);
                     write_health(&self.account, Some(&raw));
+                    delay = if crate::forge::is_rate_limited(&raw) || crate::forge::is_network(&raw)
+                    {
+                        delay
+                            .saturating_mul(2)
+                            .min(Duration::from_secs(300))
+                            .max(every)
+                    } else {
+                        every
+                    };
                     match alert_for(&raw, &mut offline_since, now()) {
                         Some(Outage::Other) => self.engine.alert(&raw),
                         Some(Outage::Offline(min)) => self.engine.alert_offline(min, &raw),
@@ -596,7 +607,7 @@ impl Daemon {
                     }
                 }
             }
-            wait_for_work(&self.db, &self.account, every);
+            wait_for_work(&self.db, &self.account, delay);
         }
     }
 }
