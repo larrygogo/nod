@@ -12,6 +12,7 @@ import { AvatarEditor } from "../components/avatar-editor";
 import { GithubSignIn } from "../components/github-signin";
 import { Icon, Tile } from "../icons";
 import { t } from "../i18n";
+import { ApiParameters } from "./api-parameters";
 import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, errText, isAddress, InfoTip } from "../ui";
 
 // ------------------------------------------------------------------ shared pieces
@@ -831,11 +832,15 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
         </div>
       </div>
 
-      {params && <label class="field">
+      {params && <ApiParameters protocol={protocol} base={String(get("base_url") ?? "")}
+        models={pool.length ? pool.filter((d) => d.weight > 0).map((d) => d.model) : [model]}
+        raw={String(get("params") ?? "")} onChange={(value) => set("params", value)}>
+        <label class="field">
         <span class="field-label">{params.label}</span>
         <FieldInput f={params} value={get("params")} onChange={(v) => set("params", v)} />
         {params.help && <InfoTip text={params.help} />}
-      </label>}
+        </label>
+      </ApiParameters>}
     </div>
   );
 }

@@ -14,7 +14,10 @@ use super::registry::configured_model;
 pub fn pool_of(cfg: &Config, engine: &str) -> Vec<PoolModel> {
     let mut out: Vec<PoolModel> = vec![];
     for m in cfg.review.pool.get(engine).into_iter().flatten() {
-        if m.weight > 0 && !out.iter().any(|x| x.model == m.model) {
+        if m.weight > 0
+            && (cfg.api_for(engine).is_none() || !m.model.trim().is_empty())
+            && !out.iter().any(|x| x.model == m.model)
+        {
             out.push(m.clone());
         }
     }
@@ -87,6 +90,7 @@ pub fn review_order_with(
         order = rest;
     }
     front.extend(order);
+    front.retain(|p| cfg.api_for(&p.engine).is_none() || !p.model.trim().is_empty());
     front
 }
 

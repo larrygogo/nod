@@ -8,7 +8,7 @@
 //!
 //! There is no size setting. A review assumes the model's context has room for everything ([`OPEN_WINDOW`]; for a
 //! model loaded in a local Ollama, the context it was loaded with) and learns otherwise from the endpoint: a request
-//! refused as too long, or a reply that counted far fewer prompt tokens than were sent (Ollama cuts a long prompt
+//! refused as too long, or a local reply that counted far fewer prompt tokens than were sent (Ollama cuts a long prompt
 //! silently), narrows the window and the request is sent again. To stay inside the window, the oldest tool results
 //! are taken out of the conversation first (code read before diffs), then the diffs in the first message. What was
 //! learned is kept for the next review of the same endpoint and model. The only limit on a review is its time
@@ -32,15 +32,52 @@ use crate::review::{build_prompt_with, Verdict};
 
 pub struct Api;
 
+// Remember only rejected defaults for this process. User overrides always win.
+type ParameterScope = (String, String, String, &'static str);
+
+fn rejected_defaults() -> &'static Mutex<std::collections::HashSet<ParameterScope>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashSet<ParameterScope>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn rejects_tools(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let message = serde_json::from_str::<Value>(&text).unwrap_or_default();
+    let reason = message["error"]["message"].as_str().unwrap_or(&text);
+    let param = message["error"]["param"].as_str();
+    [
+        "no tools",
+        "does not support tools",
+        "doesn't support tools",
+        "tools not supported",
+        "tools are not supported",
+        "unsupported tools",
+        "unsupported parameter: 'tools'",
+        "unrecognized request argument supplied: tools",
+        "function calling is not supported",
+        "不支持工具",
+    ]
+    .iter()
+    .any(|s| reason.contains(s))
+        || (param == Some("tools")
+            && (reason.contains("unsupported") || reason.contains("not supported")))
+}
+
 /// The size of the model's context, in bytes of the request, until the endpoint shows otherwise: about 256k tokens,
 /// more than most models take, so in practice no limit.
 pub const OPEN_WINDOW: usize = 1024 * 1024;
 /// Bytes per token when a token count is turned into bytes (real text and code run 3–4).
 const BYTES_PER_TOKEN: usize = 3;
-/// A reply that counted fewer prompt tokens than one per this many bytes sent got a cut prompt.
+/// Local servers such as Ollama may silently truncate prompts. Remote usage counts
+/// vary with tokenization and gateway accounting, even for complete prompts.
 const CUT_RATIO: usize = 6;
 /// Below this many bytes sent a cut prompt is not looked for.
 const CUT_MIN: usize = 12 * 1024;
+
+fn suspect_truncation(url: &str, sent: usize, tokens: usize) -> bool {
+    tokens > 0 && sent > CUT_MIN && sent > tokens.saturating_mul(CUT_RATIO) && is_local(url)
+}
+
 /// A window smaller than this cannot hold a review.
 const MIN_WINDOW: usize = 2 * 1024;
 /// The window narrows at most this many times in one review.
@@ -1076,14 +1113,28 @@ fn converse(
     let mut stale = 0;
     let extra = cfg.review.api.extra()?;
     // temperature 0 unless review.api.params says otherwise
-    let mut temperature = !extra.contains_key("temperature");
+    let scope = |param: &'static str| {
+        let (url, model) = endpoint(cfg);
+        (url, model, cfg.review.api.protocol.clone(), param)
+    };
+    let mut temperature = !extra.contains_key("temperature")
+        && !rejected_defaults()
+            .lock()
+            .unwrap()
+            .contains(&scope("temperature"));
     // OpenAI routes requests with the same key to the same cache, and relays keep them on the same upstream account:
     // without it the requests of one review can land where the conversation so far was never cached
     let mut cache_key = matches!(
         cfg.review.api.protocol.as_str(),
         "" | "openai" | "openai-responses"
     )
-    .then(|| cache_key(pr));
+    .then(|| cache_key(pr))
+    .filter(|_| {
+        !rejected_defaults()
+            .lock()
+            .unwrap()
+            .contains(&scope("prompt_cache_key"))
+    });
     loop {
         if crate::util::stop_requested(&key) {
             bail!("the review was stopped");
@@ -1154,6 +1205,10 @@ fn converse(
                         crate::info!(
                             "{key}: the model does not take a temperature; asking again without it"
                         );
+                        rejected_defaults()
+                            .lock()
+                            .unwrap()
+                            .insert(scope("temperature"));
                         temperature = false;
                         late_sent = false;
                         continue;
@@ -1161,18 +1216,29 @@ fn converse(
                     // a server that does not know the cache key: without it, once
                     400 | 422 if cache_key.is_some() && text.contains("prompt_cache_key") => {
                         crate::info!("{key}: the API does not take prompt_cache_key; asking again without it");
+                        rejected_defaults()
+                            .lock()
+                            .unwrap()
+                            .insert(scope("prompt_cache_key"));
                         cache_key = None;
                         late_sent = false;
                         continue;
                     }
                     // tools not supported by this server: once, at the start
-                    400 if with_tools && !answered => return Ok(Ended::NoTools),
+                    400 | 422 if with_tools && !answered && rejects_tools(&text) => {
+                        return Ok(Ended::NoTools)
+                    }
                     // a server that rejects tool_choice "none": ask once more without the tools
-                    400 if with_tools && closing && ignored == 0 => {
+                    400 | 422
+                        if with_tools
+                            && closing
+                            && ignored == 0
+                            && text.contains("tool_choice") =>
+                    {
                         ignored = 1;
                         continue;
                     }
-                    400 if !with_tools && json_mode => {
+                    400 | 422 if !with_tools && json_mode && text.contains("response_format") => {
                         json_mode = false;
                         continue;
                     }
@@ -1204,7 +1270,7 @@ fn converse(
         // a server that cuts a long prompt silently (Ollama) still counts what it kept
         if let Some(n) = res["usage"]["prompt_tokens"].as_u64() {
             let n = n as usize;
-            if n > 0 && sent > CUT_MIN && sent > n * CUT_RATIO {
+            if suspect_truncation(&cfg.review.api.base_url, sent, n) {
                 crate::warn!(
                     "{key}: the API counted {n} prompt tokens for {} KB; it cut the prompt",
                     sent / 1024
@@ -1900,6 +1966,21 @@ mod tests {
 
     /// A model that refuses a temperature is asked again without it, still with the tools.
     #[test]
+    fn unsupported_model_does_not_disable_tools() {
+        let f = fake::serve(vec![(
+            ROUTE,
+            400,
+            r#"{"error":{"message":"unsupported model k3.1-pro"}}"#.into(),
+        )]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let error = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported model"));
+        assert_eq!(bodies(&f).len(), 1);
+    }
+
+    #[test]
     fn a_model_without_temperature_is_asked_again_without_it() {
         let f = fake::serve(vec![
             (
@@ -1918,6 +1999,13 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert_eq!(b[0]["temperature"], 0);
         assert!(b[1].get("temperature").is_none() && b[1]["tools"].is_array());
+        let cfg = config(&f.url, 0);
+        assert!(rejected_defaults().lock().unwrap().contains(&(
+            cfg.review.api.base_url.trim_end_matches('/').to_string(),
+            cfg.review.api.model,
+            cfg.review.api.protocol,
+            "temperature"
+        )));
     }
 
     /// review.api.params goes into every request; null takes a default out.
@@ -1943,11 +2031,7 @@ mod tests {
     #[test]
     fn a_chosen_temperature_is_kept_when_refused() {
         let refusal = r#"{"error":{"message":"temperature is unavailable on this model"}}"#;
-        let f = fake::serve(vec![
-            (ROUTE, 400, refusal.into()),
-            (ROUTE, 400, refusal.into()),
-            (ROUTE, 400, refusal.into()),
-        ]);
+        let f = fake::serve(vec![(ROUTE, 400, refusal.into())]);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
         let mut cfg = config(&f.url, 0);
         cfg.review.api.params = r#"{"temperature": 0.3}"#.into();
@@ -1955,7 +2039,9 @@ mod tests {
             .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
             .unwrap_err();
         assert!(e.to_string().contains("temperature is unavailable"));
-        assert!(bodies(&f).iter().all(|b| b["temperature"] == 0.3));
+        let sent = bodies(&f);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["temperature"], 0.3);
     }
 
     #[test]
@@ -2485,6 +2571,18 @@ mod tests {
         let b = bodies(&f);
         assert_eq!(b.len(), 3);
         assert!(size(&b[2]["messages"]) <= second);
+    }
+
+    #[test]
+    fn remote_usage_counts_do_not_shrink_the_window() {
+        // Two complete Grok prompts and the usage count from the failed review.
+        for tokens in [32_141, 9_761, 15_955] {
+            assert!(!suspect_truncation(
+                "https://relay.example/v1",
+                118 * 1024,
+                tokens
+            ));
+        }
     }
 
     /// Ollama cuts a long prompt silently; the prompt tokens it counted give it away, and the request goes again
