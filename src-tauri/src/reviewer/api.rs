@@ -160,7 +160,8 @@ fn start_window(cfg: &Config) -> usize {
 fn ollama_context(cfg: &Config) -> Option<usize> {
     let (base, model) = endpoint(cfg);
     let root = base.strip_suffix("/v1").unwrap_or(&base);
-    let v: Value = ureq::get(&format!("{root}/api/ps"))
+    let v: Value = agent()
+        .get(&format!("{root}/api/ps"))
         .timeout(Duration::from_secs(3))
         .call()
         .ok()?
@@ -447,7 +448,14 @@ fn not_connected(e: &ureq::Transport) -> bool {
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         ureq::AgentBuilder::new()
+            .tls_config(tls.into())
             .max_idle_connections_per_host(4)
             .build()
     })
