@@ -835,6 +835,7 @@ impl Engine {
             });
             info!("{key}: clean, waiting for CI ({waited:.0} min so far)");
             if e.status != "awaiting_ci" {
+                self.store.save();
                 self.refresh(key, None, true);
             }
             return Ok(());
@@ -910,6 +911,8 @@ impl Engine {
             }
             e.record_outcome(&pr.head, event, &url, false);
         });
+        // A restart during withdrawal or notification must see the receipt for this round.
+        self.store.save();
         info!("{key}: posted {event} {url}");
         let mut extra = String::new();
         if event != "APPROVE" {

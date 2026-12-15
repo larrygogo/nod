@@ -696,14 +696,18 @@ fn reviewing_a_failed_pr_again_on_request() {
 
 #[test]
 fn post_failure_keeps_verdict_then_gives_up() {
-    let (f, en, _d) = setup();
+    let (f, en, dir) = setup();
     f.w().post_fail = true;
     en.review_one(&f.pr());
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    d.poll_once().unwrap();
     assert_eq!(
         (e(&en).status.as_str(), e(&en).post_attempts),
-        ("reviewed", 1)
+        ("reviewed", 1),
+        "a failed post still waits before retrying"
     );
-    en.finish_safe("o/r#1");
+    en.store.with("o/r#1", |e| e.reviewed_at -= 301.0);
+    d.poll_once().unwrap();
     assert_eq!(e(&en).status, "failed");
 }
 
@@ -1191,6 +1195,76 @@ fn restart_requeues_unfinished() {
     d.requeue_unfinished();
     wait_for(|| e(&en).status == "posted");
     assert_eq!(f.w().posts, vec!["COMMENT"]);
+}
+
+/// Stop after saving a verdict and reopen the database just as a new worker would.
+fn restart_with_verdict(en: &Engine, dir: &tempfile::TempDir, verdict: Verdict) -> Arc<Daemon> {
+    let db = dir.path().join("nod.db");
+    en.store.with("o/r#1", |e| {
+        e.sha = HEAD.into();
+        e.verdict_sha = HEAD.into();
+        e.verdict = Some(verdict);
+        e.status = "reviewed".into();
+        e.reviewed_at = util::now();
+        e.attempts = 1;
+        e.push_round(Round {
+            sha: HEAD.into(),
+            ..Default::default()
+        });
+    });
+    en.store.try_save().unwrap();
+
+    let mut restarted = with_cfg(en, |_| {});
+    restarted.store = Arc::new(Store::open(Some(db.clone()), "github").unwrap());
+    let d = Daemon::with_db("github", restarted, db);
+    d.requeue_unfinished();
+    d
+}
+
+#[test]
+fn restart_posts_a_fresh_saved_verdict_once() {
+    let (f, en, dir) = setup();
+    let d = restart_with_verdict(&en, &dir, clean());
+    d.poll_once().unwrap();
+    assert_eq!(f.w().posts, ["APPROVE"]);
+    d.poll_once().unwrap();
+    assert_eq!(f.w().posts, ["APPROVE"]);
+    assert!(f.w().since.is_empty());
+    let saved = Store::open(Some(dir.path().join("nod.db")), "github")
+        .unwrap()
+        .get("o/r#1")
+        .unwrap();
+    assert_eq!(saved.status, "posted");
+    assert_eq!(saved.attempts, 1);
+    assert_eq!(saved.rounds.len(), 1);
+    assert_eq!(saved.rounds[0].event.as_deref(), Some("APPROVE"));
+}
+
+#[test]
+fn restart_rechecks_ci_before_approving_a_saved_verdict() {
+    let (f, en, dir) = setup();
+    f.w().ci = "pending".into();
+    let d = restart_with_verdict(&en, &dir, minor());
+    d.poll_once().unwrap();
+    assert_eq!(e(&d.engine).status, "awaiting_ci");
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    f.w().ci = "success".into();
+    d.poll_once().unwrap();
+    assert_eq!(f.w().posts, ["COMMENT", "APPROVE"]);
+    assert!(f.w().since.is_empty());
+}
+
+#[test]
+fn restart_discards_a_saved_verdict_after_a_push() {
+    let (f, en, dir) = setup();
+    f.w().pr_head = "bbbbbbb2".into();
+    let d = restart_with_verdict(&en, &dir, clean());
+    d.poll_once().unwrap();
+    assert!(f.w().posts.is_empty());
+    let next = e(&d.engine);
+    assert_eq!(next.status, "queued");
+    assert_eq!(next.sha, "bbbbbbb2");
+    assert!(next.verdict.is_none());
 }
 
 /// A review cut off by a restart (quitting Nod, saving settings) does not use up an attempt: an engine error after the

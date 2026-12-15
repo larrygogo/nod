@@ -317,12 +317,15 @@ impl Daemon {
     pub fn poll_once(&self) -> Result<()> {
         self.take_approvals();
         for key in self.store().keys() {
-            let Some(e) = self.store().get(&key) else {
-                continue;
-            };
-            // "reviewed" is finished by the worker itself; only pick up ones stuck for 5+ minutes.
-            let stuck = e.status == "reviewed" && now() - e.reviewed_at > 300.0;
-            if (e.status == "awaiting_ci" || stuck) && e.verdict.is_some() && !e.aborted {
+            let due = self.store().with(&key, |e| {
+                // The worker holds the PR through posting. After a restart the saved verdict has
+                // no worker, so resume it on the first poll. Keep the delay after a posting error.
+                let resume = e.status == "reviewed"
+                    && !self.running(&key)
+                    && (e.post_attempts == 0 || now() - e.reviewed_at > 300.0);
+                (e.status == "awaiting_ci" || resume) && e.verdict.is_some() && !e.aborted
+            });
+            if due {
                 self.engine.finish_safe(&key);
             }
         }
