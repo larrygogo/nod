@@ -3,6 +3,12 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- When a restart interrupts posting, Nod resumes the saved review on the first poll and checks the latest commit and CI status before posting.
+
 ## [0.1.5] - 2026-12-13
 
 ### Reviews and approvals
