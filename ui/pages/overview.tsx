@@ -4,7 +4,7 @@ import type { ApiEndpoint, ApiModel, Row } from "../api";
 import { accounts, activeChannels, api, enabledEngines } from "../api";
 import { useStore, stateLabel } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, cacheLabel, lang, t, tokenCount } from "../i18n";
+import { ago, cacheLabel, duration, lang, t, tokenCount } from "../i18n";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Fragment } from "preact";
 import { Button, Dialog, Note, Switch } from "../ui";
@@ -156,6 +156,8 @@ function Digest() {
  *  carries the week's totals. */
 function WeekBars({ rows }: { rows: Row[] }) {
   const d = daily(rows, 7);
+  const timed = d.reduce((sum, day) => sum + day.timed, 0);
+  const seconds = d.reduce((sum, day) => sum + day.seconds, 0);
   const max = Math.max(1, ...d.map((x) => x.approved + x.commented));
   const ok = d.reduce((a, x) => a + x.approved, 0), no = d.reduce((a, x) => a + x.commented, 0);
   // "周一" / "Mon", not the one-letter form: a lone "一" reads as a dash
@@ -177,6 +179,10 @@ function WeekBars({ rows }: { rows: Row[] }) {
       <figcaption class="week-legend">
         <span title={t("ov.legend_ok")}><i class="good" />{t("ov.legend_ok_n", { n: ok })}</span>
         <span title={t("ov.legend_no")}><i class="warn" />{t("ov.legend_no_n", { n: no })}</span>
+        {timed > 0 && <>
+          <span title={t("ov.time_tip", { n: timed })}>{t("ov.time_total", { time: duration(seconds) })}</span>
+          <span title={t("ov.time_tip", { n: timed })}>{t("ov.time_avg", { time: duration(Math.round(seconds / timed)) })}</span>
+        </>}
       </figcaption>
     </figure>
   );

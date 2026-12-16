@@ -43,10 +43,14 @@ export function allRounds(rows: Row[]) {
 /** The last `days` days, oldest first: how many reviews went up each day, split by whether Nod approved. A withdrawn
  *  approval does not count as one; a round still waiting for CI (comments up, no outcome yet) counts as neither. */
 export function daily(rows: Row[], days: number, now = Date.now() / 1000) {
-  const out = Array.from({ length: days }, (_, i) => ({ day: dayStart(now, days - 1 - i), approved: 0, commented: 0 }));
+  const out = Array.from({ length: days }, (_, i) => ({ day: dayStart(now, days - 1 - i), approved: 0, commented: 0, timed: 0, seconds: 0 }));
   for (const x of allRounds(rows)) {
     const i = Math.round((dayStart(x.at) - out[0].day) / DAY);
     if (i < 0 || i >= days) continue;
+    if (!x.error && x.duration_s != null) {
+      out[i].timed++;
+      out[i].seconds += x.duration_s;
+    }
     if (x.event === "APPROVE" && !x.withdrawn) out[i].approved++;
     else if (x.event === "COMMENT") out[i].commented++;
   }

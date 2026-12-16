@@ -63,6 +63,7 @@ pub(crate) struct Row {
     /// On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
     pub(crate) always: bool,
     pub(crate) at: f64,
+    pub(crate) queued_at: f64,
     pub(crate) has_summary: bool,
 }
 
@@ -108,6 +109,7 @@ pub(crate) struct RoundView {
     /// Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
     /// = not known.
     pub(crate) input_tokens: Option<u64>,
+    pub(crate) duration_s: Option<u64>,
     pub(crate) cached_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
     pub(crate) partial_usage: bool,
@@ -268,6 +270,7 @@ pub(crate) fn project_row(
                         tries: r.tries,
                         findings: r.findings.iter().map(finding).collect(),
                         input_tokens,
+                        duration_s: r.duration_s,
                         cached_tokens,
                         output_tokens,
                         partial_usage,
@@ -292,6 +295,7 @@ pub(crate) fn project_row(
                     .any(|f| f.introduced_by_pr && (f.severity == "high" || f.severity == "medium"))
         }),
         always: false,
+        queued_at: e.queued_at,
         at: e.posted_at.max(e.queued_at).max(e.direct_at),
     }
 }
@@ -376,6 +380,7 @@ mod tests {
         let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
         assert_eq!(r.reasons, vec!["CI failed"]);
         assert_eq!(r.at, 9.0);
+        assert_eq!(r.queued_at, 5.0);
     }
 
     /// A round shows what came from the prompt cache; one recorded before rounds kept the counts takes them from its

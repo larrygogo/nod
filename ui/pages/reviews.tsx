@@ -4,7 +4,7 @@ import type { ComponentChildren } from "preact";
 import { api, type Config, type Row } from "../api";
 import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
-import { ago, cacheLabel, t, type Key } from "../i18n";
+import { ago, cacheLabel, duration, t, type Key } from "../i18n";
 import { Button, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
@@ -542,7 +542,11 @@ export function Detail({ r }: { r: Row }) {
           <RepoMenu r={r} />
           {/* each later item carries its own "·", so a wrapped line never ends on a lone dot */}
           <span class="meta-item"><span class="sep">·</span><AuthorMenu r={r} /></span>
-          <span class="meta-item"><span class="sep">·</span>{ago(r.at)}</span>
+          {r.queued_at > 0 && (
+            <span class="meta-item" title={new Date(r.queued_at * 1000).toLocaleString()}>
+              <span class="sep">·</span>{t("rd.requested", { time: ago(r.queued_at) })}
+            </span>
+          )}
           {r.engine && <span class="meta-item detail-src" title={pname(r.engine)}><span class="sep">·</span><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span>}
           <span class="meta-item"><span class="sep">·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span></span>
           {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
@@ -581,7 +585,7 @@ export function Detail({ r }: { r: Row }) {
           <h3 class="round-meta">
             {latest && latest.sha === r.sha && <span class="muted small round-head">
               <span class="mono">{latest.sha}</span> · {ago(latest.at)}{who(latest) && <> · {who(latest)}</>} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
-              {cache(latest)}
+              {cache(latest)}{latest.duration_s != null && <> · {t("rd.duration", { time: duration(latest.duration_s) })}</>}
             </span>}
           </h3>
           {/* reviewing now: which engine and model are at it (the one before failed, when the next took over) */}
@@ -615,7 +619,7 @@ export function Detail({ r }: { r: Row }) {
                   <span class="muted">{ago(x.at)}</span>
                   {who(x) && <span class="muted round-who">{who(x)}</span>}
                   <span class={`state-label ${o.tone}`}>{o.text}</span>
-                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}{!x.error && cache(x)}</span>
+                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}{!x.error && cache(x)}{x.duration_s != null && <> · {t("rd.duration", { time: duration(x.duration_s) })}</>}</span>
                   <Icon name="chevron" size={14} />
                 </summary>
                 <div class="round-body">
