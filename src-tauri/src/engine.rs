@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::forge::{split_key as parse_key, Forge, Pr, PrStatus};
 use crate::i18n::{t, tf, NON_QUALITY_REASONS};
 use crate::notify::Notifier;
-use crate::record::{Entry, Note, Round, StateData};
+use crate::record::{Entry, Note, PendingProgress, Round, StateData};
 use crate::review::{self, Verdict};
 use crate::reviewer::Reviewer;
 use crate::util::{self, now, truncate};
@@ -444,6 +444,115 @@ impl Engine {
             "reviewing {key} @{} (attempt {attempts})",
             &pr.head[..8.min(pr.head.len())]
         );
+        let comment = self.start_progress(pr).unwrap_or_else(|err| {
+            warn!("{key}: could not announce review: {err}");
+            None
+        });
+        self.run_review(pr, attempts);
+        if let Some(id) = comment {
+            if let Err(err) = self.finish_progress(pr, Some(id)) {
+                warn!("{key}: could not update review progress: {err}");
+            }
+        }
+    }
+
+    fn start_progress(&self, pr: &Pr) -> Result<Option<u64>> {
+        if !self.cfg.review.progress_comment
+            || self.cfg.dry_run
+            || pr.state != "open"
+            || pr.draft
+            || !self.allowed(&pr.repo)
+        {
+            return Ok(None);
+        }
+        let key = pr.key();
+        let current = self.forge.find_progress(pr, &self.me)?;
+        // A restarted worker may be resuming a review whose announcement was edited manually.
+        if let Some((_, body)) = &current {
+            let changed = self.store.with(&key, |e| {
+                e.pending_progress
+                    .as_ref()
+                    .is_some_and(|p| p.start_text != *body)
+            });
+            if changed {
+                self.clear_progress(&key);
+                return Ok(None);
+            }
+        }
+        let id = current.map(|(id, _)| id);
+        let at = chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S %:z")
+            .to_string();
+        let text = tf(
+            self.lang(),
+            "progress.started",
+            &[("sha", short(&pr.head)), ("at", &at)],
+        );
+        // Record the intent first: even a lost POST response can be reconciled by reading the PR.
+        self.store.with(&key, |e| {
+            e.pending_progress = Some(PendingProgress {
+                sha: pr.head.clone(),
+                start_text: text.clone(),
+            });
+        });
+        self.store.try_save()?;
+        let written = self.forge.progress_comment(pr, id, &text)?;
+        if written.is_none() {
+            self.clear_progress(&key);
+        }
+        Ok(written)
+    }
+
+    fn clear_progress(&self, key: &str) {
+        self.store.with(key, |e| e.pending_progress = None);
+        self.store.save();
+    }
+
+    /// Both the worker and crash recovery must check for manual edits and later announcements.
+    fn finish_progress(&self, pr: &Pr, expected_id: Option<u64>) -> Result<()> {
+        let key = pr.key();
+        let Some(pending) = self.store.with(&key, |e| e.pending_progress.clone()) else {
+            return Ok(());
+        };
+        let current = self.forge.find_progress(pr, &self.me)?;
+        let Some((id, _)) = current.filter(|(id, body)| {
+            expected_id.is_none_or(|expected| expected == *id) && *body == pending.start_text
+        }) else {
+            self.clear_progress(&key);
+            return Ok(());
+        };
+        let sha = pending.sha.as_str();
+        let message = self.store.with(&key, |e| {
+            if e.sha != sha {
+                return "progress.stopped";
+            }
+            match e.status.as_str() {
+                "posted" => "progress.posted",
+                "reviewed" | "awaiting_ci" => "progress.reviewed",
+                "direct_approved" => "progress.direct",
+                "retry" => "progress.retry",
+                "failed" => "progress.failed",
+                _ => "progress.stopped",
+            }
+        });
+        let text = tf(self.lang(), message, &[("sha", short(sha))]);
+        self.forge.progress_comment(pr, Some(id), &text)?;
+        self.clear_progress(&key);
+        Ok(())
+    }
+
+    /// The daemon holds this PR while repairing an interrupted edit.
+    pub(crate) fn recover_progress(&self, key: &str) -> Result<()> {
+        let (repo, number) = parse_key(key)?;
+        if self.cfg.dry_run || !self.cfg.review.progress_comment || !self.allowed(&repo) {
+            return Ok(());
+        }
+        let pr = self.forge.fetch_pr(&repo, number)?;
+        self.finish_progress(&pr, None)
+    }
+
+    fn run_review(&self, pr: &Pr, attempts: u32) {
+        let key = pr.key();
         let aborted = || self.store.get(&key).is_some_and(|e| e.aborted);
         let mut wt = None;
         // Engine runs that gave no verdict (the first engine, when the fallback took over): each leaves a round.

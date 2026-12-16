@@ -394,6 +394,25 @@ impl Forge for Gitee {
         })
     }
 
+    fn find_progress(&self, pr: &Pr, _me: &str) -> Result<Option<(u64, String)>> {
+        let path = format!("{}/comments", Self::pull(&pr.repo, pr.number));
+        Ok(self
+            .my_comments(&path)?
+            .into_iter()
+            .find_map(|(file, body, _, id)| {
+                if !file.is_empty() || id == 0 {
+                    return None;
+                }
+                Some((id, super::progress_text(&body)?))
+            }))
+    }
+
+    fn progress_comment(&self, pr: &Pr, id: Option<u64>, text: &str) -> Result<Option<u64>> {
+        super::write_progress(pr, "pulls", id, text, |method, path, data| {
+            self.api.send(method, path, data)
+        })
+    }
+
     fn discussion(&self, pr: &Pr) -> Result<String> {
         let v = self.api.get(&format!(
             "{}/comments?per_page=100&direction=asc",
@@ -403,6 +422,9 @@ impl Forge for Gitee {
         for c in v.as_array().into_iter().flatten() {
             let who = c["user"]["login"].as_str().unwrap_or("");
             let body = crate::util::truncate(c["body"].as_str().unwrap_or(""), 600);
+            if super::is_progress(&body) {
+                continue;
+            }
             match c["path"].as_str().filter(|p| !p.is_empty()) {
                 Some(p) => parts.push(format!(
                     "[inline] {who} {p}:{}: {body}",
@@ -574,6 +596,7 @@ mod tests {
             ),
             ("POST /api/v5/repos/o/r/pulls/5/review", 201, "".into()),
             ("GET /api/v5/repos/o/r/pulls/5/comments", 200, "[]".into()),
+            ("PATCH /api/v5/repos/o/r/pulls/comments/77", 200, "{}".into()),
         ])
     }
 
@@ -608,6 +631,17 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.path.starts_with("/api/v5/repos/o/r/pulls")));
+    }
+
+    #[test]
+    fn progress_uses_pull_comments() {
+        let f = server(true);
+        let g = Gitee::new(&f.url, "tok");
+        let pr = g.fetch_pr("o/r", 5).unwrap();
+        assert_eq!(g.find_progress(&pr, "me").unwrap(), None);
+        let id = g.progress_comment(&pr, None, "reviewing").unwrap();
+        assert_eq!(id, Some(77));
+        g.progress_comment(&pr, id, "done").unwrap();
     }
 
     #[test]

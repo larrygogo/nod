@@ -27,6 +27,14 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("reason.engine_no_approve", "这个审查引擎隔离较弱，按设置不自动 approve", "this review engine is not isolated enough to approve (see its settings)"),
     ("reason.unseen", "AI 没有看到部分文件的改动", "the AI did not see the changes of some files"),
     ("reason.approve_author", "这个作者不在自动 approve 名单里", "this author is not on the auto-approve list"),
+    // PR progress comment
+    ("progress.started", "👀 Nod 于 {at} 开始审查提交 `{sha}`。", "👀 Nod started reviewing commit `{sha}` at {at}."),
+    ("progress.posted", "Nod 已发布提交 `{sha}` 的评审结果。", "Nod posted the review for commit `{sha}`."),
+    ("progress.reviewed", "Nod 已完成对提交 `{sha}` 的审查。", "Nod finished reviewing commit `{sha}`."),
+    ("progress.direct", "审查人已直接通过提交 `{sha}`。", "The reviewer approved commit `{sha}` directly."),
+    ("progress.retry", "提交 `{sha}` 的审查已暂停，Nod 将自动重试。", "Review of commit `{sha}` paused. Nod will retry automatically."),
+    ("progress.failed", "Nod 未能完成提交 `{sha}` 的评审。", "Nod could not complete the review for commit `{sha}`."),
+    ("progress.stopped", "Nod 已停止审查提交 `{sha}`。", "Nod stopped reviewing commit `{sha}`."),
     // GitHub review body
     ("review.approve", "**结论：Approve。** {summary}", "**Verdict: Approve.** {summary}"),
     ("review.comment", "**结论：只评论，未 approve。** {summary}", "**Verdict: comments only, not approved.** {summary}"),

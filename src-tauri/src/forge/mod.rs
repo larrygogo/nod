@@ -83,6 +83,14 @@ pub trait Forge: Send + Sync {
     fn ci_state(&self, pr: &Pr) -> Result<String>;
     fn pr_status(&self, repo: &str, number: u64) -> Result<PrStatus>;
     fn discussion(&self, pr: &Pr) -> Result<String>;
+    /// The current account's marked comment and its text, without the marker.
+    fn find_progress(&self, _pr: &Pr, _me: &str) -> Result<Option<(u64, String)>> {
+        Ok(None)
+    }
+    /// Create a progress comment or edit the given id. Optional for external hosts.
+    fn progress_comment(&self, _pr: &Pr, _id: Option<u64>, _text: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
     fn diff_lines(&self, pr: &Pr) -> Result<DiffLines>;
     /// Returns (html_url, review id).
     fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)>;
@@ -95,6 +103,52 @@ pub trait Forge: Send + Sync {
     fn head_ref(&self, number: u64) -> String {
         format!("refs/pull/{number}/head")
     }
+}
+
+const PROGRESS_MARK: &str = "<!-- nod:review-progress -->";
+
+fn is_progress(body: &str) -> bool {
+    body.trim_start().starts_with(PROGRESS_MARK)
+}
+
+fn progress_text(body: &str) -> Option<String> {
+    Some(
+        body.trim_start()
+            .strip_prefix(PROGRESS_MARK)?
+            .trim()
+            .replace("\r\n", "\n"),
+    )
+}
+
+fn my_progress(comments: &[Value], me: &str) -> Option<(u64, String)> {
+    comments.iter().find_map(|c| {
+        let author = c["user"]["login"].as_str()?;
+        if !author.eq_ignore_ascii_case(me) {
+            return None;
+        }
+        Some((c["id"].as_u64()?, progress_text(c["body"].as_str()?)?))
+    })
+}
+
+/// GitHub and Gitea use issue comments for PRs. Gitee has a separate pull comment endpoint.
+fn write_progress(
+    pr: &Pr,
+    resource: &str,
+    id: Option<u64>,
+    text: &str,
+    send: impl FnOnce(&str, &str, &Value) -> Result<Value>,
+) -> Result<Option<u64>> {
+    let base = format!("/repos/{}/{resource}", pr.repo);
+    let data = serde_json::json!({"body": format!("{PROGRESS_MARK}\n{text}")});
+    if let Some(id) = id {
+        send("PATCH", &format!("{base}/comments/{id}"), &data)?;
+        return Ok(Some(id));
+    }
+    let created = send("POST", &format!("{base}/{}/comments", pr.number), &data)?;
+    let id = created["id"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("missing progress comment id"))?;
+    Ok(Some(id))
 }
 
 /// GitHub asked to slow down (its secondary limit, or the hourly allowance used up): Nod pauses and carries on by

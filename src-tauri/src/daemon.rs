@@ -127,6 +127,13 @@ impl Daemon {
         Busy(self, key.to_string())
     }
 
+    /// The poll must skip active PRs, even when the worker is between posting and its last edit.
+    fn try_hold(&self, key: &str) -> Option<Busy<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.insert(key.to_string())
+            .then(|| Busy(self, key.to_string()))
+    }
+
     pub fn enqueue(&self, pr: Pr) {
         self.enqueue_if(pr, |_| true);
     }
@@ -317,16 +324,25 @@ impl Daemon {
     pub fn poll_once(&self) -> Result<()> {
         self.take_approvals();
         for key in self.store().keys() {
-            let due = self.store().with(&key, |e| {
+            let (due, pending) = self.store().with(&key, |e| {
                 // The worker holds the PR through posting. After a restart the saved verdict has
                 // no worker, so resume it on the first poll. Keep the delay after a posting error.
                 let resume = e.status == "reviewed"
                     && !self.running(&key)
                     && (e.post_attempts == 0 || now() - e.reviewed_at > 300.0);
-                (e.status == "awaiting_ci" || resume) && e.verdict.is_some() && !e.aborted
+                let due =
+                    (e.status == "awaiting_ci" || resume) && e.verdict.is_some() && !e.aborted;
+                (due, e.pending_progress.is_some() && e.status != "queued")
             });
             if due {
                 self.engine.finish_safe(&key);
+            }
+            if pending {
+                if let Some(_busy) = self.try_hold(&key) {
+                    if let Err(err) = self.engine.recover_progress(&key) {
+                        warn!("{key}: could not restore progress comment: {err}");
+                    }
+                }
             }
         }
         let mut todo = self.engine.collect_todo()?;

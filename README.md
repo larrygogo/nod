@@ -106,6 +106,7 @@ Nod（托盘里常驻） ──► 通知「审查中」（飞书卡片 / Webhoo
 | `approve.mode` | `auto` | `auto`（规则全部通过就 approve）或 `never`（只评论） |
 | `approve.repos` / `approve.authors` | 全部 | 只在这些仓库、只对这些作者自动 approve（例如 `dependabot[bot]`） |
 | `approve.exclude_repos` / `exclude_authors` | | 这些仓库或作者永远不自动 approve |
+| `review.progress_comment` | `false` | 在「设置 → 审查 → PR 评论」开启。Nod 会以你的身份在 GitHub、Gitee 或 Gitea 的 PR 上显示正在审查的提交，结束和重审时更新同一条评论。试审时跳过。 |
 | `review.model` | Claude Code 默认模型 | 例如小仓库可以换成更快的模型 |
 | `review.claude_config_dir` | | 留空即可，用终端里登录的账号；只有让 Nod 用另一个 Claude 账号时才填那个账号的配置目录（`CLAUDE_CONFIG_DIR`，平时是 `~/.claude`），不是用户目录 |
 | `review.engine` | `claude` | 默认审查引擎：`claude`、`codex`、`antigravity`、`kimi`、`api` 或 `ext:<插件名>` |

@@ -89,6 +89,13 @@ pub struct Pick {
 /// Rounds kept per PR (the oldest go first).
 const ROUNDS_KEPT: usize = 20;
 
+/// Saved before the first write. A crash can lose the response even if the host created the comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingProgress {
+    pub sha: String,
+    pub start_text: String,
+}
+
 /// One PR's record. Unknown fields are kept so older/newer versions can share a state file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -127,6 +134,8 @@ pub struct Entry {
     /// The commit whose review comments are already on the code host, posted while the approval waits for CI.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comment_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_progress: Option<PendingProgress>,
     /// While waiting for CI: when Nod stops waiting (unix seconds).
     #[serde(skip_serializing_if = "is_zero_f")]
     pub ci_deadline: f64,
