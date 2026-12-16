@@ -710,6 +710,10 @@ fn is_login_pattern(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '*')
 }
 
+fn http(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
 impl Config {
     /// Settings written by earlier versions, in their current form.
     pub fn upgrade(&mut self) {
@@ -764,6 +768,100 @@ impl Config {
                 author: String::new(),
             });
         }
+    }
+
+    fn validate_notifications(&self, errs: &mut Vec<String>) {
+        let active = self.notify.active();
+        let legacy = self.notify.channels.is_empty();
+        if legacy
+            && !CHANNELS.contains(&self.notify.channel.as_str())
+            && !self.notify.channel.starts_with("ext:")
+        {
+            errs.push(format!(
+                "notify.channel must be one of {CHANNELS:?}, got {:?}",
+                self.notify.channel
+            ));
+        }
+        for ch in &active {
+            if !CHANNELS.contains(&ch.as_str()) && !ch.starts_with("ext:") {
+                errs.push(format!("notify.channels: unknown channel {ch:?}"));
+            }
+        }
+        let on = |c: &str| active.iter().any(|x| x == c);
+        if on("feishu") {
+            let f = &self.notify.feishu;
+            if f.app_id.is_empty() {
+                errs.push("notify.feishu.app_id is required for the Feishu channel".into());
+            }
+            if self.feishu_secret().is_empty() {
+                errs.push(
+                    "notify.feishu.app_secret (or env NOD_FEISHU_APP_SECRET) is required".into(),
+                );
+            }
+            let r = feishu_recipient(&f.recipient);
+            let (t, id) = r.split_once(':').unwrap_or(("", ""));
+            if !RECIPIENT_TYPES.contains(&t) || id.is_empty() {
+                errs.push(format!(
+                    "notify.feishu.recipient must be an email address, an open_id (ou_…) or a union_id (on_…), or \"<type>:<id>\" (types: {})",
+                    RECIPIENT_TYPES.join(", ")
+                ));
+            }
+        }
+
+        if on("webhook") && !http(&self.notify.webhook.url) {
+            errs.push("notify.webhook.url must be an http(s) URL for the webhook channel".into());
+        }
+        for (name, robot) in [
+            ("feishu_bot", &self.notify.feishu_bot),
+            ("dingtalk", &self.notify.dingtalk),
+            ("wecom", &self.notify.wecom),
+            ("slack", &self.notify.slack),
+        ] {
+            if on(name) && !http(&robot.url) {
+                errs.push(format!(
+                    "notify.{name}.url must be the robot's http(s) webhook URL"
+                ));
+            }
+        }
+    }
+
+    // A missing keychain entry must not keep unrelated channels and reviews offline.
+    pub fn isolate_invalid_channels(&mut self) {
+        let active = self.notify.active();
+        let mut kept = Vec::new();
+        for channel in active {
+            self.notify.channels = vec![channel.clone()];
+            let mut errors = Vec::new();
+            self.validate_notifications(&mut errors);
+            if errors.is_empty() {
+                kept.push(channel);
+            } else {
+                crate::warn!(
+                    "skipping notification channel {channel}: {}",
+                    errors.join(", ")
+                );
+            }
+        }
+        self.notify.channels = kept;
+        self.notify.channel = "none".into();
+    }
+
+    pub fn validate_api_selection(&self) -> Result<()> {
+        for engine in self.enabled_engines() {
+            if let Some(api) = self.api_for(&engine) {
+                let pooled = self.review.pool.get(&engine).is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.weight > 0 && !item.model.trim().is_empty())
+                });
+                if api.model.trim().is_empty() && !pooled {
+                    return Err(anyhow!(
+                        "{engine}: select a model or disable the API engine"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(self) -> Result<Self> {
@@ -869,58 +967,7 @@ impl Config {
                 }
             }
         }
-        let active = self.notify.active();
-        let legacy = self.notify.channels.is_empty();
-        if legacy
-            && !CHANNELS.contains(&self.notify.channel.as_str())
-            && !self.notify.channel.starts_with("ext:")
-        {
-            errs.push(format!(
-                "notify.channel must be one of {CHANNELS:?}, got {:?}",
-                self.notify.channel
-            ));
-        }
-        for ch in &active {
-            if !CHANNELS.contains(&ch.as_str()) && !ch.starts_with("ext:") {
-                errs.push(format!("notify.channels: unknown channel {ch:?}"));
-            }
-        }
-        let on = |c: &str| active.iter().any(|x| x == c);
-        if on("feishu") {
-            let f = &self.notify.feishu;
-            if f.app_id.is_empty() {
-                errs.push("notify.feishu.app_id is required for the Feishu channel".into());
-            }
-            if self.feishu_secret().is_empty() {
-                errs.push(
-                    "notify.feishu.app_secret (or env NOD_FEISHU_APP_SECRET) is required".into(),
-                );
-            }
-            let r = feishu_recipient(&f.recipient);
-            let (t, id) = r.split_once(':').unwrap_or(("", ""));
-            if !RECIPIENT_TYPES.contains(&t) || id.is_empty() {
-                errs.push(format!(
-                    "notify.feishu.recipient must be an email address, an open_id (ou_…) or a union_id (on_…), or \"<type>:<id>\" (types: {})",
-                    RECIPIENT_TYPES.join(", ")
-                ));
-            }
-        }
-        let http = |u: &str| u.starts_with("http://") || u.starts_with("https://");
-        if on("webhook") && !http(&self.notify.webhook.url) {
-            errs.push("notify.webhook.url must be an http(s) URL for the webhook channel".into());
-        }
-        for (name, robot) in [
-            ("feishu_bot", &self.notify.feishu_bot),
-            ("dingtalk", &self.notify.dingtalk),
-            ("wecom", &self.notify.wecom),
-            ("slack", &self.notify.slack),
-        ] {
-            if on(name) && !http(&robot.url) {
-                errs.push(format!(
-                    "notify.{name}.url must be the robot's http(s) webhook URL"
-                ));
-            }
-        }
+        self.validate_notifications(&mut errs);
         let engine_ok =
             |e: &str| ENGINES.contains(&e) || e.starts_with("ext:") || self.api_for(e).is_some();
         let on = self.enabled_engines();
@@ -1092,6 +1139,28 @@ pub fn save(cfg: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bad_channel_does_not_disable_other_channels() {
+        let mut c = Config::default();
+        c.notify.channels = vec!["feishu".into(), "system".into()];
+        c.isolate_invalid_channels();
+        assert_eq!(c.notify.active(), ["system"]);
+    }
+
+    #[test]
+    fn empty_api_is_excluded_at_save_and_draw() {
+        let mut c = Config::default();
+        c.review.engines = Some(vec!["api".into(), "claude".into()]);
+        c.review.api.model = " ".into();
+        assert!(c.validate_api_selection().is_err());
+        assert_eq!(
+            crate::reviewer::draw::engines_in_order(&c, "o/r", "me"),
+            ["claude"]
+        );
+        c.review.api.model = "m".into();
+        assert!(c.validate_api_selection().is_ok());
+    }
 
     #[test]
     fn a_pool_and_a_picture_come_back_as_they_were_written() {

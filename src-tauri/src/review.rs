@@ -52,7 +52,11 @@ fn number_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
     match Value::deserialize(d)? {
         Value::Number(n) => n
             .as_u64()
-            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| *f >= 0.0 && f.fract() == 0.0 && *f < u64::MAX as f64)
+                    .map(|f| f as u64)
+            })
             .ok_or_else(|| D::Error::custom(format!("invalid line {n}"))),
         Value::String(s) => s
             .trim()

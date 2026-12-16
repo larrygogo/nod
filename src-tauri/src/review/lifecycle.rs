@@ -28,6 +28,10 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
     }
     let ids: HashSet<_> = previous.iter().map(Finding::identity).collect();
     let mut accounted = HashSet::new();
+    // Repeating identical evidence is harmless. Conflicting resolutions still fail.
+    let mut seen = HashSet::new();
+    v.resolved
+        .retain(|r| seen.insert((r.issue_id.clone(), r.status.clone(), r.evidence.clone())));
     for r in &v.resolved {
         ensure!(
             ids.contains(&r.issue_id)
@@ -129,6 +133,10 @@ mod tests {
         });
         assert!(reconcile(&mut v, &old, true, true).is_err());
         v.findings.clear();
+        v.resolved.push(v.resolved[0].clone());
+        let mut conflict = v.clone();
+        conflict.resolved[1].status = "invalid".into();
+        assert!(reconcile(&mut conflict, &old, true, true).is_err());
         reconcile(&mut v, &old, true, true).unwrap();
         assert!(v.summary.contains("1 fixed"));
     }

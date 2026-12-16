@@ -46,9 +46,9 @@ pub(crate) fn back_up_broken_config() {
 }
 
 pub(crate) fn parse_config(v: Value, clear: &[String]) -> Result<Config, String> {
-    from_window(v, clear)?
-        .validate()
-        .map_err(|e| format!("{e:#}"))
+    let c = from_window(v, clear)?;
+    c.validate_api_selection().map_err(|e| e.to_string())?;
+    c.validate().map_err(|e| format!("{e:#}"))
 }
 
 /// Save: secrets go to the keychain, everything else to the database; then reviewing restarts with the new settings.
@@ -109,6 +109,7 @@ pub(crate) async fn import_config(
     let mut c = config::parse(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{e:#}"))?;
     let previous = config::load_saved(false).unwrap_or_default();
     crate::vault::keep_unchanged(&mut c, &previous, &[]);
+    c.validate_api_selection().map_err(|e| e.to_string())?;
     let c = c.validate().map_err(|e| format!("{e:#}"))?;
     back_up_broken_config();
     let (disk, kept) = crate::vault::stash(&c, &previous);
