@@ -219,8 +219,12 @@ export function SettingsPage() {
         </Section>}
 
 
-        {tab === "review" && <Section title={t("set.footer")}>
+        {tab === "review" && <Section title={t("set.comments")}>
           <Card>
+            <Row label={t("set.progress_comment")} tip={t("set.progress_comment_help")}>
+              <Switch on={!!draft.review.progress_comment} label={t("set.progress_comment")}
+                onChange={(v) => edit((c) => { c.review.progress_comment = v; })} />
+            </Row>
             <Row label={t("set.footer")}>
               <Switch on={draft.review.footer_enabled !== false} label={t("set.footer")}
                 onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />

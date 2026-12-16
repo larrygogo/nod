@@ -33,6 +33,11 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 struct World {
     offline: bool,
     posts: Vec<String>,
+    progress: Vec<(Option<u64>, String)>,
+    progress_fail: bool,
+    progress_edit_fail: bool,
+    progress_body: Option<String>,
+    edit_during_review: bool,
     /// The reviews as posted, in order.
     bodies: Vec<Value>,
     post_delay_ms: u64,
@@ -120,6 +125,17 @@ impl Forge for Fake {
     fn discussion(&self, _: &Pr) -> Result<String> {
         Ok(String::new())
     }
+    fn find_progress(&self, _: &Pr, _: &str) -> Result<Option<(u64, String)>> {
+        Ok(self.w().progress_body.clone().map(|text| (42, text)))
+    }
+    fn progress_comment(&self, _: &Pr, id: Option<u64>, text: &str) -> Result<Option<u64>> {
+        let mut w = self.w();
+        w.progress.push((id, text.into()));
+        anyhow::ensure!(!w.progress_fail, "comment denied");
+        anyhow::ensure!(id.is_none() || !w.progress_edit_fail, "connection lost");
+        w.progress_body = Some(text.into());
+        Ok(Some(42))
+    }
     fn diff_lines(&self, _: &Pr) -> Result<DiffLines> {
         Ok(DiffLines::from([(
             "a.py".to_string(),
@@ -136,6 +152,9 @@ impl Forge for Fake {
             bail!("GitHub 502");
         }
         let mut w = self.w();
+        if w.edit_during_review {
+            w.progress_body = Some("edited by the reviewer".into());
+        }
         w.posts.push(review["event"].as_str().unwrap().to_string());
         w.bodies.push(review.clone());
         Ok((
@@ -278,10 +297,66 @@ fn wait_for(cond: impl Fn() -> bool) {
 fn issues_are_commented_not_approved() {
     let (f, en, _d) = setup();
     en.review_one(&f.pr());
+    assert!(f.w().progress.is_empty());
     assert_eq!(f.w().posts, vec!["COMMENT"]);
     assert_eq!(e(&en).status, "posted");
     assert_eq!(e(&en).reasons, vec!["high", "model_not_recommended"]);
     assert_eq!(f.w().updates.last().unwrap().1, "comment");
+}
+
+#[test]
+fn progress_comment_brackets_the_review_and_is_optional() {
+    let (f, en, _d) = setup();
+    let en = with_cfg(&en, |cfg| cfg.review.progress_comment = true);
+    en.review_one(&f.pr());
+    let progress = f.w().progress.clone();
+    assert_eq!(progress.len(), 2);
+    assert_eq!(progress[0].0, None);
+    assert!(progress[0].1.contains("开始审查") && progress[0].1.contains(HEAD));
+    assert_eq!(progress[1].0, Some(42));
+    assert!(progress[1].1.contains("已发布"));
+    f.w().progress_fail = true;
+    f.w().pr_head = "bbbbbbb2".into();
+    en.review_one(&f.pr());
+    assert_eq!(f.w().posts, vec!["COMMENT", "COMMENT"]);
+    assert_eq!(f.w().progress.len(), 3);
+}
+
+#[test]
+fn finishing_a_review_preserves_manual_progress_edits() {
+    let (f, en, _d) = setup();
+    let en = with_cfg(&en, |cfg| cfg.review.progress_comment = true);
+    f.w().edit_during_review = true;
+    en.review_one(&f.pr());
+    assert_eq!(
+        f.w().progress_body.as_deref(),
+        Some("edited by the reviewer")
+    );
+    assert_eq!(f.w().progress.len(), 1);
+    assert!(e(&en).pending_progress.is_none());
+    assert_eq!(f.w().posts, ["COMMENT"]);
+}
+
+#[test]
+fn progress_skips_dry_runs_and_keeps_errors_private() {
+    let (f, en, _d) = setup();
+    f.w().claude_fail = true;
+    f.w().fail_msg = "private details".into();
+    let en = with_cfg(&en, |cfg| {
+        cfg.review.progress_comment = true;
+        cfg.review.max_attempts = 2;
+    });
+    with_cfg(&en, |cfg| cfg.dry_run = true).review_one(&f.pr());
+    assert!(f.w().progress.is_empty());
+    f.w().pr_head = "bbbbbbb2".into();
+    en.review_one(&f.pr());
+    en.review_one(&f.pr());
+    let progress = f.w().progress.clone();
+    assert!(progress[1].1.contains("重试"));
+    assert!(progress[3].1.contains("未能完成"));
+    assert!(progress
+        .iter()
+        .all(|(_, text)| !text.contains("private details")));
 }
 
 /// [scope] authors decides whose requests start a review; a PR handed over by hand is reviewed anyway.
@@ -1094,6 +1169,7 @@ fn click(d: &Arc<Daemon>, who: &str) -> Result<Option<Value>> {
 fn click_during_checkout_stops_review() {
     let _one = one_at_a_time();
     let (f, en, _d) = setup();
+    let en = Arc::new(with_cfg(&en, |cfg| cfg.review.progress_comment = true));
     f.w().checkout_delay_ms = 1000;
     let d = daemon(&en);
     d.enqueue(f.pr());
@@ -1102,6 +1178,7 @@ fn click_during_checkout_stops_review() {
     thread::sleep(Duration::from_millis(2000));
     assert_eq!(f.w().posts, vec!["APPROVE"]);
     assert_eq!(e(&en).status, "direct_approved");
+    assert!(f.w().progress.last().unwrap().1.contains("直接通过"));
 }
 
 #[test]
@@ -1210,14 +1287,74 @@ fn awaiting_ci_and_click_do_not_interleave() {
 #[test]
 fn restart_requeues_unfinished() {
     let (f, en, _d) = setup();
+    let en = Arc::new(with_cfg(&en, |cfg| cfg.review.progress_comment = true));
+    f.w().progress_body = Some("before restart".into());
     en.store.with("o/r#1", |e| {
         e.sha = HEAD.into();
         e.status = "reviewing".into();
+        e.pending_progress = Some(crate::record::PendingProgress {
+            sha: HEAD.into(),
+            start_text: "before restart".into(),
+        });
     });
     let d = daemon(&en);
     d.requeue_unfinished();
-    wait_for(|| e(&en).status == "posted");
+    wait_for(|| e(&en).status == "posted" && e(&en).pending_progress.is_none());
     assert_eq!(f.w().posts, vec!["COMMENT"]);
+    let progress = f.w().progress.clone();
+    assert_eq!(progress.len(), 2);
+    assert!(progress.iter().all(|(id, _)| *id == Some(42)));
+}
+
+#[test]
+fn restart_repairs_an_interrupted_progress_edit_once_even_after_an_offline_poll() {
+    let (f, en, dir) = setup();
+    let en = with_cfg(&en, |cfg| cfg.review.progress_comment = true);
+    f.w().progress_edit_fail = true;
+    en.review_one(&f.pr());
+    let db = dir.path().join("nod.db");
+    let mut restarted = with_cfg(&en, |_| {});
+    restarted.store = Arc::new(Store::open(Some(db.clone()), "github").unwrap());
+    let d = Daemon::with_db("github", restarted, db.clone());
+    d.requeue_unfinished();
+    f.w().offline = true;
+    d.poll_once().unwrap();
+    assert_eq!(e(&d.engine).status, "posted");
+    assert!(e(&d.engine).pending_progress.is_some());
+    f.w().offline = false;
+    f.w().progress_edit_fail = false;
+    d.poll_once().unwrap();
+    d.poll_once().unwrap();
+    let w = f.w();
+    assert_eq!(w.posts, ["COMMENT"]);
+    assert_eq!(w.progress.len(), 3);
+    assert_eq!(w.progress[2].0, Some(42));
+    assert!(w.progress[2].1.contains("已发布"));
+    let saved = Store::open(Some(db), "github")
+        .unwrap()
+        .get("o/r#1")
+        .unwrap();
+    assert!(saved.pending_progress.is_none());
+}
+
+#[test]
+fn progress_recovery_skips_missing_or_changed_comments() {
+    let (f, en, _d) = setup();
+    let en = with_cfg(&en, |cfg| cfg.review.progress_comment = true);
+    for body in [None, Some("edited after the crash".into())] {
+        f.w().progress_body = body;
+        en.store.with("o/r#1", |e| {
+            e.sha = HEAD.into();
+            e.status = "closed".into();
+            e.pending_progress = Some(crate::record::PendingProgress {
+                sha: HEAD.into(),
+                start_text: "before restart".into(),
+            });
+        });
+        en.recover_progress("o/r#1").unwrap();
+        assert!(e(&en).pending_progress.is_none());
+        assert!(f.w().progress.is_empty());
+    }
 }
 
 /// Stop after saving a verdict and reopen the database just as a new worker would.

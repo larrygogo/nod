@@ -158,9 +158,23 @@ impl Forge for Gitea {
         })
     }
 
+    fn find_progress(&self, pr: &Pr, me: &str) -> Result<Option<(u64, String)>> {
+        let path = format!("/repos/{}/issues/{}/comments", pr.repo, pr.number);
+        Ok(super::my_progress(&self.page_all(&path)?, me))
+    }
+
+    fn progress_comment(&self, pr: &Pr, id: Option<u64>, text: &str) -> Result<Option<u64>> {
+        super::write_progress(pr, "issues", id, text, |method, path, data| {
+            self.api.send(method, path, data)
+        })
+    }
+
     fn discussion(&self, pr: &Pr) -> Result<String> {
         let mut parts = vec![];
         for c in self.page_all(&format!("/repos/{}/issues/{}/comments", pr.repo, pr.number))? {
+            if super::is_progress(c["body"].as_str().unwrap_or_default()) {
+                continue;
+            }
             parts.push(format!(
                 "[comment] {}: {}",
                 c["user"]["login"].as_str().unwrap_or(""),
@@ -308,6 +322,9 @@ mod tests {
                 json!([{"id": 41, "state": "APPROVED", "body": "ok", "user": {"login": "me"}}]).to_string(),
             ),
             ("POST /api/v1/repos/o/r/pulls/3/reviews/41/dismissals", 200, "{}".into()),
+            ("GET /api/v1/repos/o/r/issues/3/comments", 200, "[]".into()),
+            ("POST /api/v1/repos/o/r/issues/3/comments", 201, json!({"id": 78}).to_string()),
+            ("PATCH /api/v1/repos/o/r/issues/comments/78", 200, "{}".into()),
         ])
     }
 
@@ -323,6 +340,17 @@ mod tests {
         assert_eq!((st.additions, st.changed_files), (Some(4), Some(2)));
         assert_eq!(g.diff_lines(&pr).unwrap()["a.go"].len(), 2);
         assert!(f.seen.lock().unwrap().iter().all(|r| r.auth == "token tok"));
+    }
+
+    #[test]
+    fn progress_uses_issue_comments() {
+        let f = server();
+        let g = Gitea::new(&f.url, "tok");
+        let pr = g.fetch_pr("o/r", 3).unwrap();
+        assert_eq!(g.find_progress(&pr, "me").unwrap(), None);
+        let id = g.progress_comment(&pr, None, "reviewing").unwrap();
+        assert_eq!(id, Some(78));
+        g.progress_comment(&pr, id, "done").unwrap();
     }
 
     #[test]

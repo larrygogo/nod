@@ -630,6 +630,20 @@ impl Forge for Gh {
         Ok(st)
     }
 
+    fn find_progress(&self, pr: &Pr, me: &str) -> Result<Option<(u64, String)>> {
+        let path = format!(
+            "repos/{}/issues/{}/comments?per_page=100",
+            pr.repo, pr.number
+        );
+        Ok(super::my_progress(&self.get_all(&path, None)?, me))
+    }
+
+    fn progress_comment(&self, pr: &Pr, id: Option<u64>, text: &str) -> Result<Option<u64>> {
+        super::write_progress(pr, "issues", id, text, |method, path, data| {
+            self.json(method, path, Some(data))
+        })
+    }
+
     fn discussion(&self, pr: &Pr) -> Result<String> {
         let mut parts = vec![];
         let base = format!("repos/{}", pr.repo);
@@ -638,6 +652,9 @@ impl Forge for Gh {
             &format!("{base}/issues/{}/comments?per_page=100", pr.number),
             None,
         )? {
+            if super::is_progress(c["body"].as_str().unwrap_or_default()) {
+                continue;
+            }
             parts.push(format!(
                 "[comment] {}: {}",
                 c["user"]["login"].as_str().unwrap_or(""),
@@ -1115,6 +1132,62 @@ mod tests {
             e.contains("not found") && !crate::forge::is_network(&e),
             "{e}"
         );
+    }
+
+    #[test]
+    fn progress_reuses_only_my_comment_and_stays_out_of_discussion() {
+        let marked = format!("{}\nreviewing", crate::forge::PROGRESS_MARK);
+        let f = fake::serve(vec![
+            (
+                "GET /repos/o/r/issues/3/comments",
+                200,
+                json!([
+                    {"id": 8, "user": {"login": "alice"}, "body": marked},
+                    {"id": 9, "user": {"login": "me"}, "body": "keep this"}
+                ])
+                .to_string(),
+            ),
+            (
+                "POST /repos/o/r/issues/3/comments",
+                201,
+                json!({"id":10}).to_string(),
+            ),
+            ("PATCH /repos/o/r/issues/comments/10", 200, "{}".into()),
+            (
+                "GET /repos/o/r/issues/3/comments",
+                200,
+                json!([
+                    {"id": 8, "user": {"login": "alice"}, "body": marked},
+                    {"id": 9, "user": {"login": "me"}, "body": "keep this"},
+                    {"id": 10, "user": {"login": "Me"}, "body": marked}
+                ])
+                .to_string(),
+            ),
+            ("GET /repos/o/r/pulls/3/reviews", 200, "[]".into()),
+            ("GET /repos/o/r/pulls/3/comments", 200, "[]".into()),
+        ]);
+        let g = gh(&f, "progress");
+        assert_eq!(g.find_progress(&pr(), "me").unwrap(), None);
+        let id = g.progress_comment(&pr(), None, "reviewing").unwrap();
+        assert_eq!(id, Some(10));
+        g.progress_comment(&pr(), id, "done").unwrap();
+        let (existing, text) = g.find_progress(&pr(), "me").unwrap().unwrap();
+        assert_eq!(text, "reviewing");
+        assert_eq!(
+            g.progress_comment(&pr(), Some(existing), "again").unwrap(),
+            id
+        );
+        assert_eq!(g.discussion(&pr()).unwrap(), "[comment] me: keep this");
+        let seen = f.seen.lock().unwrap();
+        let writes: Vec<_> = seen.iter().filter(|r| r.method != "GET").collect();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(&writes[0].body).unwrap()["body"],
+            marked
+        );
+        assert!(writes[1..]
+            .iter()
+            .all(|r| r.method == "PATCH" && r.path.ends_with("/10")));
     }
 
     #[test]
