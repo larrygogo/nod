@@ -5,7 +5,21 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-16
+
+### Model settings
+
+- Choose reasoning effort, temperature and output limits in the plugin settings. Advanced JSON remains available for custom parameters.
+- Nod adapts to unsupported API parameters and isolates invalid notification channels so other channels keep working.
+
+### Reviews and approvals
+
+- Nod tracks findings across revisions, preserves their PR links outside diff hunks and requires verification notes for medium and high severity findings.
+- Approving a previously reviewed commit no longer posts the same inline comments again.
+
 ### Fixed
+
+- The reviewer now trusts system certificates alongside bundled roots for API connections.
 
 - When a restart interrupts posting, Nod resumes the saved review on the first poll and checks the latest commit and CI status before posting.
 
