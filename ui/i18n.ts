@@ -104,6 +104,11 @@ const zh = {
   "ov.week_ok": "approve 了 {ok} 个",
   "ov.week_held": "，拦下 {n} 个高风险",
   "ov.week_end": "。",
+  "rd.requested": "{time}发起审查",
+  "rd.duration": "耗时 {time}",
+  "ov.time_total": "累计审查 {time}",
+  "ov.time_avg": "每轮平均 {time}",
+  "ov.time_tip": "最近 7 天有耗时记录的 {n} 轮成功审查",
   "ov.week_none": "最近 7 天没有审查。",
   "ov.more_needs": "还有 {n} 个",
   "ov.now_reviewing": "正在审 {k}",
@@ -693,6 +698,11 @@ const en: typeof zh = {
   "ov.week_ok": "and approved {ok} for you",
   "ov.week_held": ", holding back {n} with a high-severity issue",
   "ov.week_end": ".",
+  "rd.requested": "Review requested {time}",
+  "rd.duration": "Took {time}",
+  "ov.time_total": "Review time {time}",
+  "ov.time_avg": "Avg. per round {time}",
+  "ov.time_tip": "Successful rounds timed in the last 7 days: {n}",
   "ov.week_none": "No reviews in the last 7 days.",
   "ov.more_needs": "{n} more",
   "ov.now_reviewing": "Reviewing {k}",
@@ -1185,6 +1195,12 @@ export function setLang(l: string) {
   current = l === "en" ? "en" : "zh-CN";
   document.documentElement.lang = current;
 }
+export const duration = (s: number) => {
+  const zh = lang().startsWith("zh");
+  const minutes = Math.floor(s / 60);
+  return (minutes ? minutes + (zh ? "分" : "m ") : "") + (s % 60) + (zh ? "秒" : "s");
+};
+
 export function lang() {
   return current;
 }

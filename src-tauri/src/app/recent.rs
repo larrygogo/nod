@@ -91,6 +91,7 @@ pub(crate) fn tray_items_say_what_the_window_says() {
         direct: false,
         ai_blocked: false,
         always: false,
+        queued_at: 0.0,
         at: 0.0,
     };
     assert_eq!(

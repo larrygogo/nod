@@ -559,6 +559,7 @@ impl Engine {
                         unseen: v.meta.unseen.clone(),
                         unable: !v.unable_reason.trim().is_empty(),
                         since: v.meta.since.clone(),
+                        duration_s: Some(v.meta.duration_s),
                         input_tokens: v.meta.input_tokens,
                         cached_tokens: v.meta.cached_tokens,
                         output_tokens: v.meta.output_tokens,
