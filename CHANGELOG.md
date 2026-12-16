@@ -5,6 +5,14 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-16
+
+### Review timing
+
+- Open a review to see when it was requested and how long each round took.
+- The overview shows total review time and average time per round over the last seven days. Both figures count
+  successful rounds with a recorded duration.
+
 ## [0.1.6] - 2026-12-16
 
 ### Model settings
