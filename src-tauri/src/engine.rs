@@ -665,16 +665,26 @@ impl Engine {
                     }
                 }
             }
-            self.store.with(&key, |e| e.running = None);
+            let running = self.store.with(&key, |e| e.running.take());
             let mut v = asked?;
             let previous = before.as_ref().filter(|_| history.is_some());
             let published = previous.is_some_and(|r| r.comment_url.is_some() || r.event.is_some());
-            review::reconcile(
+            if let Err(err) = review::reconcile(
                 &mut v,
                 previous.map_or(&[], |r| r.findings.as_slice()),
                 published,
                 self.lang() == "en",
-            )?;
+            ) {
+                // The router got a verdict, so only earlier failures are on record.
+                let (engine, model) = running.unzip();
+                failed.push(crate::reviewer::Failed {
+                    engine: engine.unwrap_or(v.meta.engine),
+                    // An engine using its default may report the model only in the verdict.
+                    model: model.filter(|m| !m.is_empty()).unwrap_or(v.meta.model),
+                    error: format!("{err:#}"),
+                });
+                return Err(err);
+            }
             v.meta.since = since.clone().unwrap_or_default();
             trace::emit(pr, "review.verdict", || trace::verdict(&v));
             if aborted() {
@@ -769,13 +779,15 @@ impl Engine {
                 });
                 // Every failed review leaves a round: per engine that ran, or, when none got to run (the checkout
                 // failed), one for the engine that would have.
-                let primary = self.reviewer.primary(&self.cfg, pr);
-                // the engines that ran and failed, for the "waiting for …" note
-                let ran: Vec<String> = failed.iter().map(|f| f.engine.clone()).collect();
-                let (failed, first_wait, note) = self.store.with(&key, |e| {
-                    if failed.is_empty() {
-                        e.record_failure(&pr.head, &primary.engine, &primary.model, &text);
-                    }
+                if failed.is_empty() {
+                    let primary = self.reviewer.primary(&self.cfg, pr);
+                    failed.push(crate::reviewer::Failed {
+                        engine: primary.engine,
+                        model: primary.model,
+                        error: text.clone(),
+                    });
+                }
+                let (gave_up, first_wait, note) = self.store.with(&key, |e| {
                     for f in &failed {
                         e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
                     }
@@ -807,16 +819,11 @@ impl Engine {
                 });
                 self.store.save();
                 if first_wait {
-                    let ids = if ran.is_empty() {
-                        vec![primary.engine.clone()]
-                    } else {
-                        ran.clone()
-                    };
-                    let id = ids[0].clone();
+                    let id = &failed[0].engine;
                     let sep = if self.lang() == "en" { ", " } else { "、" };
-                    let mut names: Vec<String> = ids
+                    let mut names: Vec<String> = failed
                         .iter()
-                        .map(|i| crate::reviewer::registry::display_name(i))
+                        .map(|f| crate::reviewer::registry::display_name(&f.engine))
                         .collect();
                     names.dedup();
                     let engine = names.join(sep);
@@ -829,7 +836,7 @@ impl Engine {
                                 ("engine", &engine),
                                 (
                                     "fix",
-                                    &crate::reviewer::registry::signin_fix(self.lang(), &id),
+                                    &crate::reviewer::registry::signin_fix(self.lang(), id),
                                 ),
                             ],
                         )
@@ -842,7 +849,7 @@ impl Engine {
                     };
                     self.note(&key, "wait", &msg, None);
                 }
-                if failed && !self.cfg.dry_run && review::always_approve(&self.cfg, pr, &self.me) {
+                if gave_up && !self.cfg.dry_run && review::always_approve(&self.cfg, pr, &self.me) {
                     // on the always-approve list: approve even though the review did not finish
                     match self.approve_without_review(pr, &text) {
                         Ok(()) => return,
@@ -851,7 +858,7 @@ impl Engine {
                         }
                     }
                 }
-                if failed {
+                if gave_up {
                     let msg = tf(
                         self.lang(),
                         "note.review_failed",
