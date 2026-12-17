@@ -40,6 +40,10 @@ away from the language model and from the code under review.
 
 ## Limits
 
+- An incremental review requires the same merge base and a previous head reachable from the new commit.
+  When either condition fails, Nod reviews the full PR diff and carries forward earlier findings.
+  API search results identify partial coverage so the reviewer can check missing context directly.
+
 - A successful prompt injection can still make the model *say* a change is clean. The fixed rules limit the damage
   (high/medium findings or failing CI block approval), but a cleverly hidden backdoor that the model misses would be
   approved with `approve.mode = "auto"`. Use `approve.mode = "never"`, or restrict auto-approval to low-risk repositories

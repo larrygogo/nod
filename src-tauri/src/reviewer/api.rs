@@ -28,7 +28,7 @@ use super::api_tools::{
 use super::{verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
-use crate::review::{build_prompt_with, Verdict};
+use crate::review::{build_prompt_with, trace, Verdict};
 
 pub struct Api;
 
@@ -84,6 +84,9 @@ const MIN_WINDOW: usize = 2 * 1024;
 const MAX_NARROW: usize = 12;
 /// Turns in a row in which the model only asked again for what it already got, before it is asked for its verdict.
 const STALE_TURNS: usize = 3;
+/// Once the model has had several tool exchanges, ask it to batch remaining
+/// questions. The tools stay available for follow-up evidence.
+const BATCH_REMINDER_TURN: usize = 5;
 /// What a short answer to a call that was not run takes (the message around the text).
 const SHORT_ANSWER: usize = 320;
 /// Room kept beside a tool result for the messages around it (the "not run" answers of the same turn).
@@ -377,6 +380,11 @@ pub fn message(
             .collect();
         list_files(&mut user, &sizes, en);
     }
+    // Only use patch content already supplied. Never displace a diff or a tool response.
+    let checks = crate::review::checks::for_diff(if prev.is_some() { &since } else { &p.text }, en);
+    if user.len() + checks.len() + 2 * rmax <= space * 9 / 10 {
+        user.push_str(&checks);
+    }
     Prepared {
         user,
         files,
@@ -663,6 +671,13 @@ fn same_args(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => a.trim() == b.trim(),
     }
+}
+
+fn cached_tokens(usage: &Value) -> Option<u64> {
+    usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
+        .or_else(|| usage["cached_tokens"].as_u64())
 }
 
 fn size(v: &Value) -> usize {
@@ -1075,6 +1090,15 @@ fn converse(
         rmax,
         incremental,
     );
+    trace::emit(pr, "api.context", || {
+        json!({
+            "model": cfg.review.api.model, "protocol": cfg.review.api.protocol,
+            "tools": with_tools, "incremental": incremental, "window_bytes": window,
+            "prompt_bytes": prep.user.len(), "files": prep.files.len(),
+            "included": prep.included.len(), "previous": prep.before.len(),
+            "discussion_bytes": discussion.len()
+        })
+    });
     let mut t = Talk {
         cfg,
         pr,
@@ -1190,18 +1214,61 @@ fn converse(
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_secs(60))
         };
-        let res = match post(cfg, &body, timeout) {
+        trace::emit(pr, "api.request", || {
+            json!({
+                "request": requests, "messages_bytes": sent, "window_bytes": t.window,
+                "tool_rounds": t.turns, "closing": closing, "timeout_ms": timeout.as_millis()
+            })
+        });
+        let request_started = Instant::now();
+        let result = post(cfg, &body, timeout);
+        trace::emit(pr, "api.response", || {
+            let mut data =
+                json!({"request": requests, "elapsed_ms": request_started.elapsed().as_millis()});
+            match &result {
+                Ok(response) => {
+                    let choice = &response["choices"][0];
+                    let usage = &response["usage"];
+                    let finish = choice["finish_reason"]
+                        .as_str()
+                        .filter(|s| {
+                            matches!(*s, "stop" | "length" | "tool_calls" | "content_filter")
+                        })
+                        .unwrap_or("other");
+                    data["finish"] = json!(finish);
+                    data["tool_calls"] = json!(choice["message"]["tool_calls"]
+                        .as_array()
+                        .map_or(0, Vec::len));
+                    data["input_tokens"] = json!(usage["prompt_tokens"].as_u64());
+                    data["output_tokens"] = json!(usage["completion_tokens"].as_u64());
+                    data["cached_tokens"] = json!(cached_tokens(usage));
+                }
+                Err(ureq::Error::Status(code, _)) => data["http_error"] = json!(code),
+                Err(_) => data["transport_error"] = json!(true),
+            }
+            data
+        });
+        let retry = |reason: &'static str| {
+            trace::emit(
+                pr,
+                "api.retry",
+                || json!({"request": requests, "reason": reason}),
+            );
+        };
+        let res = match result {
             Ok(v) => v,
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
                 if too_long(code, &text) {
                     t.narrow(after_refusal(&text, sent), &key)?;
+                    retry("context_limit");
                     late_sent = false;
                     continue;
                 }
                 match code {
                     // a model that takes no temperature (newer reasoning models): the default goes, once
                     400 | 422 if temperature && text.to_lowercase().contains("temperature") => {
+                        retry("unsupported_temperature");
                         crate::info!(
                             "{key}: the model does not take a temperature; asking again without it"
                         );
@@ -1215,6 +1282,7 @@ fn converse(
                     }
                     // a server that does not know the cache key: without it, once
                     400 | 422 if cache_key.is_some() && text.contains("prompt_cache_key") => {
+                        retry("unsupported_prompt_cache_key");
                         crate::info!("{key}: the API does not take prompt_cache_key; asking again without it");
                         rejected_defaults()
                             .lock()
@@ -1226,7 +1294,8 @@ fn converse(
                     }
                     // tools not supported by this server: once, at the start
                     400 | 422 if with_tools && !answered && rejects_tools(&text) => {
-                        return Ok(Ended::NoTools)
+                        retry("unsupported_tools");
+                        return Ok(Ended::NoTools);
                     }
                     // a server that rejects tool_choice "none": ask once more without the tools
                     400 | 422
@@ -1235,10 +1304,12 @@ fn converse(
                             && ignored == 0
                             && text.contains("tool_choice") =>
                     {
+                        retry("unsupported_tool_choice");
                         ignored = 1;
                         continue;
                     }
                     400 | 422 if !with_tools && json_mode && text.contains("response_format") => {
+                        retry("unsupported_response_format");
                         json_mode = false;
                         continue;
                     }
@@ -1252,6 +1323,7 @@ fn converse(
                 if with_tools && answered && !broke_off && !late_sent =>
             {
                 crate::warn!("{key}: an API request broke off ({e}); asking for the verdict");
+                retry("transport_interrupted");
                 broke_off = true;
                 if !closing {
                     closing = true;
@@ -1276,6 +1348,7 @@ fn converse(
                     sent / 1024
                 );
                 t.narrow(n * BYTES_PER_TOKEN * 9 / 10, &key)?;
+                retry("prompt_truncated");
                 late_sent = false;
                 continue;
             }
@@ -1290,11 +1363,7 @@ fn converse(
         }
         // OpenAI's field; DeepSeek and Moonshot name it their own way
         let u = &res["usage"];
-        if let Some(c) = u["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
-            .or_else(|| u["cached_tokens"].as_u64())
-        {
+        if let Some(c) = cached_tokens(u) {
             *cached.get_or_insert(0) += c;
         }
         // a server that answers an error with status 200 (some relays do): say what it said
@@ -1331,10 +1400,6 @@ fn converse(
                         "不能再调用工具了。现在只回复 JSON 结论。".to_string()
                     }
                 } else {
-                    crate::info!(
-                        "{key}: the model calls {name} {}",
-                        crate::util::truncate(&args, 200)
-                    );
                     // a call the model already got the result of (still above, or taken out after it got it): not run
                     // again, which in a small context would push out what it got next and go round in circles
                     let same = |x: &Call| x.name == name && same_args(&x.args, &args);
@@ -1349,14 +1414,14 @@ fn converse(
                             (true, true) => "Not run again: you got its result earlier; it was taken out to fit your context. Go on with what you have not seen yet and rely on your notes.",
                             (true, false) => "没有再执行：你之前已经拿到过它的结果，为了放进上下文已移出。请继续看还没看过的内容，这部分靠你的笔记。",
                         };
-                        crate::info!("{key}: {name} not run again: the model got it earlier");
+                        trace::tool(pr, requests, &name, "duplicate", 0, Duration::ZERO);
                         t.msgs.push(
                             json!({"role": "tool", "tool_call_id": c["id"], "content": text}),
                         );
                         continue;
                     }
                     if !t.make_room(name == "get_diff", calls.len() - i - 1) {
-                        crate::info!("{key}: {name} not run: no room left in this turn");
+                        trace::tool(pr, requests, &name, "deferred", 0, Duration::ZERO);
                         t.msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": if en {
                             "Not run: the results of this turn already fill your context. Ask for it again in your next turn."
                         } else {
@@ -1367,7 +1432,21 @@ fn converse(
                     if ran.insert(format!("{name} {args}")) {
                         fresh = true;
                     }
+                    let tool_started = Instant::now();
                     let out = t.tools.call(&name, &args);
+                    let status = if out.starts_with("error:") {
+                        "error"
+                    } else {
+                        "ok"
+                    };
+                    trace::tool(
+                        pr,
+                        requests,
+                        &name,
+                        status,
+                        out.len(),
+                        tool_started.elapsed(),
+                    );
                     t.calls.push(Call {
                         idx: t.msgs.len(),
                         name,
@@ -1396,6 +1475,17 @@ fn converse(
                 } else {
                     "你一直在重复要已经给过的内容。请根据已经看到的内容，现在只回复 JSON 结论；没看到的文件如果可能影响结论，在 unable_reason 里说明。"
                 }}));
+            } else if !closing && t.turns == BATCH_REMINDER_TURN {
+                trace::emit(
+                    pr,
+                    "api.batch_reminder",
+                    || json!({"request": requests, "turn": t.turns}),
+                );
+                t.msgs.push(json!({"role":"user","content": if en {
+                    "Check which changed files and earlier issues still need evidence. If coverage is complete, give the concise JSON verdict now. Otherwise batch independent lookups for the remaining questions in one turn. Use existing results for facts already checked. Record essential gaps in unable_reason."
+                } else {
+                    "核对还有哪些改动文件和历史问题缺证据。已覆盖就直接给精简 JSON 结论。还有具体疑点时，把独立查询放在同一轮，已核实的事实复用已有结果。影响判断的证据缺口写入 unable_reason。"
+                }}));
             }
             continue;
         }
@@ -1421,11 +1511,17 @@ fn converse(
             }
             // cut off by the output limit: asking again gets the same cut
             Err(e) if finish == "length" => {
+                trace::emit(
+                    pr,
+                    "api.truncated",
+                    || json!({"request": requests, "reply_bytes": text.len()}),
+                );
                 bail!("the reply was cut off at the model's output limit (finish_reason: length) before the verdict was complete: {e}")
             }
             Err(e) if fixed => return Err(e),
             Err(_) => {
                 // once: ask again for the JSON alone
+                retry("invalid_verdict");
                 fixed = true;
                 closing = true;
                 t.msgs.push(json!({"role": "assistant", "content": text}));
@@ -1778,6 +1874,106 @@ mod tests {
     }
 
     #[test]
+    fn review_debug_log_is_opt_in_and_excludes_payloads() {
+        // The logger belongs to the whole process. Use the actual file writer in
+        // isolated children so other tests keep their original logging settings.
+        const CHILD: &str = "NOD_TEST_LOG_MODE";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let settings = if mode == "on" {
+                "[review]\ndebug = true"
+            } else {
+                "[review]"
+            };
+            let saved = crate::config::parse(settings).unwrap();
+            let reloaded = crate::config::parse(&crate::config::dumps(&saved)).unwrap();
+            assert_eq!(reloaded.review.debug, mode == "on");
+            crate::util::setup_logging(reloaded.review.debug, true);
+            let server = fake::serve(vec![
+                (ROUTE, 400, "temperature unsupported: private-error".into()),
+                (
+                    ROUTE,
+                    200,
+                    call("c1", "search", json!({"pattern":"hidden-pattern"})),
+                ),
+                (ROUTE, 200, reply(&verdict(true))),
+            ]);
+            let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+            let pr = pr("alice");
+            let v = Api
+                .ask(
+                    &config(&server.url, 0),
+                    &pr,
+                    &wt,
+                    &ctx,
+                    "private-discussion",
+                    "GitHub",
+                )
+                .unwrap();
+            trace::emit(&pr, "review.verdict", || trace::verdict(&v));
+            assert_eq!(
+                trace::reason_codes(&["unable:private details".into()]),
+                ["unable"]
+            );
+            return;
+        }
+        for mode in ["off", "on"] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "reviewer::api::tests::review_debug_log_is_opt_in_and_excludes_payloads",
+                ])
+                .env(CHILD, mode)
+                .env("NOD_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let log = fs::read_to_string(dir.path().join("autoreview.log")).unwrap();
+            for private in [
+                "hidden-pattern",
+                "private-error",
+                "private-discussion",
+                "sk-test",
+                "line 0 of src/main.rs",
+            ] {
+                assert!(!log.contains(private));
+            }
+            let events: Vec<Value> = log
+                .lines()
+                .filter_map(|s| s.split_once(" DEBUG "))
+                .map(|(_, event)| serde_json::from_str(event).unwrap())
+                .collect();
+            if mode == "off" {
+                assert!(events.is_empty());
+            } else {
+                assert!(events.iter().all(|e| e["pr"] == "acme/app#1"));
+                #[cfg(windows)]
+                assert!(events.iter().all(|e| e["process_private_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)));
+                assert!(events.iter().any(|e| e["event"] == "api.retry"
+                    && e["data"]["request"] == 1
+                    && e["data"]["reason"] == "unsupported_temperature"));
+                assert!(events
+                    .iter()
+                    .any(|e| e["event"] == "api.tool" && e["data"]["tool"] == "search"));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["event"] == "api.response")
+                        .count(),
+                    3
+                );
+                assert_eq!(events.last().unwrap()["event"], "review.verdict");
+            }
+        }
+    }
+
+    #[test]
     fn a_small_change_goes_whole_into_the_message_and_tools_are_offered() {
         let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
@@ -1877,7 +2073,12 @@ mod tests {
         assert!(t["content"].as_str().unwrap().contains("2\t    run();"));
         assert_eq!(after1[after1.len() - 2]["tool_calls"][0]["id"], "c1");
         // a path out of the checkout was refused
-        let t5 = b[5]["messages"].as_array().unwrap().last().unwrap().clone();
+        let t5 = b[5]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c5")
+            .unwrap();
         assert!(
             t5["content"].as_str().unwrap().starts_with("error:"),
             "{t5}"
@@ -1886,6 +2087,39 @@ mod tests {
         assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
         assert_eq!(v.meta.unseen_minor, ["Cargo.lock"]);
         assert_eq!(v.meta.turns, Some(6));
+    }
+
+    #[test]
+    fn suggested_checks_follow_the_patch_under_review() {
+        let diff = "diff --git a/dialog.tsx b/dialog.tsx\n--- a/dialog.tsx\n+++ b/dialog.tsx\n@@ -1 +1 @@\n+<div onMouseEnter={show} onKeyDown={dismiss} />\n";
+        let (_d, _wt, ctx) = setup(diff);
+        let cfg = config("http://localhost", 30);
+        let make = |incremental, space| {
+            message(
+                &cfg,
+                &pr("alice"),
+                &ctx,
+                "",
+                "GitHub",
+                true,
+                space,
+                4096,
+                incremental,
+            )
+        };
+        let full = make(false, 128_000);
+        assert!(full.user.contains("Trace hover"));
+        let tight = make(false, 10_000);
+        assert!(!tight.user.contains("Trace hover"));
+        fs::write(ctx.join(crate::review::INCREMENTAL_PATCH), "+unrelated\n").unwrap();
+        fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "dialog.tsx").unwrap();
+        let prev = crate::review::Previous {
+            sha: "abc12345".into(),
+            ..Default::default()
+        };
+        assert!(prev.write(&ctx));
+        assert!(!make(true, 128_000).user.contains("Trace hover"));
+        assert!(make(false, 128_000).user.contains("Trace hover"));
     }
 
     /// A newer commit after a review: the change since goes into the message with the diffs of the files it touches;
@@ -2423,6 +2657,37 @@ mod tests {
             assert!(n <= 20 * 1024, "{n}");
         }
         assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
+    }
+
+    #[test]
+    fn batching_hint_leaves_follow_up_tools_available() {
+        let mut responses = (0..BATCH_REMINDER_TURN + 1)
+            .map(|i| {
+                (
+                    ROUTE,
+                    200,
+                    call(
+                        &format!("c{i}"),
+                        "search",
+                        json!({"pattern":format!("term{i}")}),
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        responses.push((ROUTE, 200, reply(&verdict(true))));
+        let f = fake::serve(responses);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        Api.ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        let sent = bodies(&f);
+        for (turn, body) in sent.iter().enumerate() {
+            assert_eq!(body["tool_choice"], "auto");
+            let count = body["messages"]
+                .to_string()
+                .matches("batch independent")
+                .count();
+            assert_eq!(count, usize::from(turn >= BATCH_REMINDER_TURN));
+        }
     }
 
     /// Live (24 KB window): the model asked for the same diffs about 160 times each for 25 minutes. After a few turns

@@ -141,6 +141,7 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `approve.mode` | `auto` | `auto` (approve when every rule passes) or `never` (comment only) |
 | `approve.repos` / `approve.authors` | all | auto-approve only in these repositories / for these authors (e.g. `dependabot[bot]`) |
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
+| `review.debug` | `false` | Enable **Review debug logging** in Settings → General and save. **Show log** locates `autoreview.log`. Filter `DEBUG` lines by PR or commit to inspect timings, API usage, retry reasons, tool outcomes and approval decisions. Windows also samples the review worker's private memory. |
 | `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
 | `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |

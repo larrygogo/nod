@@ -127,9 +127,9 @@ impl Workspace {
         self.root.join("repos").join(self.prefix(pr))
     }
 
-    /// `since`: the commit the last review looked at; when the change since then is small next to the whole PR, its
-    /// diff goes beside the others (see [`write_incremental`]).
-    pub fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+    /// When the previous review still applies and the update is small, include the
+    /// incremental diff beside the full diff (see [`write_incremental`]).
+    pub fn checkout(&self, pr: &Pr, since: Option<ReviewPoint<'_>>) -> Result<(PathBuf, PathBuf)> {
         fs::create_dir_all(self.root.join("repos"))?;
         fs::create_dir_all(self.root.join("work"))?;
         let mirror = self.mirror(pr);
@@ -235,14 +235,18 @@ impl Workspace {
                 env.as_ref(),
             )?,
         )?;
-        if let Some(prev) = since.filter(|s| *s != pr.head) {
-            match write_incremental(&wt, &ctx, prev, env.as_ref()) {
+        if let Some(prev) = since.filter(|s| s.head != pr.head) {
+            match write_incremental(&wt, &ctx, prev, &base, env.as_ref()) {
                 Ok(true) => {
-                    crate::info!("{}: reviewing the change since {}", pr.key(), short(prev))
+                    crate::info!(
+                        "{}: reviewing the change since {}",
+                        pr.key(),
+                        short(prev.head)
+                    )
                 }
                 Ok(false) => {}
                 // the whole change is reviewed as before
-                Err(e) => crate::warn!("{}: no diff since {}: {e:#}", pr.key(), short(prev)),
+                Err(e) => crate::warn!("{}: no diff since {}: {e:#}", pr.key(), short(prev.head)),
             }
         }
         Ok((wt, ctx))
@@ -290,18 +294,26 @@ fn short(sha: &str) -> &str {
     &sha[..8.min(sha.len())]
 }
 
-/// Write the change from `prev` to the checkout's HEAD, in the files the PR changes (a merge of the target branch
-/// brings changes to other files that are not the PR's), as `incremental.patch` with its files listed. Returns false
-/// when `prev` is not known here or the change since it is not small next to the whole diff.
+#[derive(Clone, Copy)]
+pub struct ReviewPoint<'a> {
+    pub head: &'a str,
+    pub merge_base: &'a str,
+}
+
+/// Reuse a review only along the same history and against the same base. A merge can
+/// change a caller outside the PR and invalidate what we concluded about the PR itself.
 fn write_incremental(
     wt: &Path,
     ctx: &Path,
-    prev: &str,
+    prev: ReviewPoint<'_>,
+    base: &str,
     env: Option<&HashMap<String, String>>,
 ) -> Result<bool> {
-    // gone after a force push, once git cleaned it up
+    if prev.merge_base.is_empty() || prev.merge_base != base {
+        return Ok(false);
+    }
     if git(
-        &["cat-file", "-e", &format!("{prev}^{{commit}}")],
+        &["merge-base", "--is-ancestor", prev.head, "HEAD"],
         wt,
         120,
         env,
@@ -315,18 +327,18 @@ fn write_incremental(
         .into_iter()
         .map(|f| f.path)
         .collect();
-    let since: Vec<api_tools::FileDiff> =
-        api_tools::split_diff(&git(&["diff", "-U8", prev, "HEAD"], wt, 600, env)?)
-            .into_iter()
-            .filter(|f| mine.contains(&f.path))
-            .collect();
-    let patch: String = since.iter().map(|f| f.text.as_str()).collect();
+    let patch = git(&["diff", "-U8", prev.head, "HEAD"], wt, 600, env)?;
     if patch.len() * 10 > whole.len() * INCREMENTAL_MAX {
         return Ok(false);
     }
+    // Reverting a change can remove a file from the PR while changing a dependency.
+    let since = api_tools::split_diff(&patch);
+    if since.iter().any(|f| !mine.contains(&f.path)) {
+        return Ok(false);
+    }
     let files: Vec<&str> = since.iter().map(|f| f.path.as_str()).collect();
-    fs::write(ctx.join(INCREMENTAL_PATCH), &patch)?;
     fs::write(ctx.join(INCREMENTAL_FILES), files.join("\n"))?;
+    fs::write(ctx.join(INCREMENTAL_PATCH), &patch)?;
     Ok(true)
 }
 
@@ -341,7 +353,7 @@ pub struct Failed {
 
 pub trait Reviewer: Send + Sync {
     /// Returns (checkout, context dir with diff/commit files). `since` = the commit the last review looked at.
-    fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)>;
+    fn checkout(&self, pr: &Pr, since: Option<ReviewPoint<'_>>) -> Result<(PathBuf, PathBuf)>;
     /// `started(engine, model)` is called as each engine begins, so the window can say which one is at it.
     #[allow(clippy::too_many_arguments)]
     fn ask(
@@ -599,7 +611,7 @@ pub trait Engine {
 }
 
 impl Reviewer for Router {
-    fn checkout(&self, pr: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+    fn checkout(&self, pr: &Pr, since: Option<ReviewPoint<'_>>) -> Result<(PathBuf, PathBuf)> {
         self.ws.checkout(pr, since)
     }
 
@@ -752,7 +764,11 @@ mod tests {
             .unwrap()
         };
         whole(&ctx);
-        assert!(write_incremental(&wt, &ctx, &reviewed, None).unwrap());
+        let point = |head| ReviewPoint {
+            head,
+            merge_base: &base,
+        };
+        assert!(write_incremental(&wt, &ctx, point(&reviewed), &base, None).unwrap());
         assert_eq!(
             fs::read_to_string(ctx.join(INCREMENTAL_FILES)).unwrap(),
             "a.rs"
@@ -764,14 +780,90 @@ mod tests {
         );
         // a commit that is not here: the whole PR
         let gone = "0123456789abcdef0123456789abcdef01234567";
-        assert!(!write_incremental(&wt, &ctx, gone, None).unwrap());
+        assert!(!write_incremental(&wt, &ctx, point(gone), &base, None).unwrap());
+        // The last round also changed c.rs. Reverting just that file removes it from
+        // the current PR diff and must not produce an empty incremental review.
+        let with_c = commit(&[("c.rs", lines("C", 5))], "include caller");
+        commit(&[("c.rs", lines("c", 5))], "revert caller");
+        whole(&ctx);
+        assert!(!write_incremental(&wt, &ctx, point(&with_c), &base, None).unwrap());
         // most of the PR rewritten since: the whole PR
         commit(
             &[("a.rs", lines("x", 50)), ("b.rs", lines("y", 50))],
             "rewrite",
         );
         whole(&ctx);
-        assert!(!write_incremental(&wt, &ctx, &head, None).unwrap());
+        assert!(!write_incremental(&wt, &ctx, point(&head), &base, None).unwrap());
+
+        // A force-pushed sibling with the same tree still requires a fresh review.
+        g(&["checkout", "-q", "--detach", &base]);
+        commit(
+            &[("a.rs", lines("A", 50)), ("b.rs", lines("B", 50))],
+            "new history",
+        );
+        whole(&ctx);
+        assert!(!write_incremental(&wt, &ctx, point(&reviewed), &base, None).unwrap());
+    }
+
+    #[test]
+    fn merging_an_upstream_caller_invalidates_the_review_of_the_callee() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path();
+        let ctx = tempfile::tempdir().unwrap();
+        let g = |args: &[&str]| git(args, wt, 60, None).unwrap().trim().to_owned();
+        let commit = |path, content: &str| {
+            fs::write(wt.join(path), content).unwrap();
+            g(&["add", path]);
+            g(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                path,
+            ]);
+            g(&["rev-parse", "HEAD"])
+        };
+        g(&["init", "-q"]);
+        commit("provider.js", "more(1)");
+        let base = commit(
+            "more.js",
+            "function more(cursor) { return cursor !== null; }",
+        );
+        g(&["checkout", "-qb", "topic"]);
+        let reviewed = commit(
+            "more.js",
+            "function more(cursor) { return Boolean(cursor); }",
+        );
+        g(&["checkout", "-q", "--detach", &base]);
+        let upstream = commit("provider.js", "more(0)");
+        g(&["checkout", "-q", "topic"]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "-q",
+            "--no-edit",
+            &upstream,
+        ]);
+        let diff = g(&["diff", "-U8", &upstream, "HEAD"]);
+        assert!(diff.contains("more.js") && !diff.contains("provider.js"));
+        fs::write(ctx.path().join("diff.patch"), diff).unwrap();
+        for previous in [&base[..], ""] {
+            let point = ReviewPoint {
+                head: &reviewed,
+                merge_base: previous,
+            };
+            assert!(!write_incremental(wt, ctx.path(), point, &upstream, None).unwrap());
+            assert!(!ctx.path().join(INCREMENTAL_PATCH).exists());
+        }
     }
 
     /// Regression (code review): a dry run from the window used the worker's directories, and checking out deleted

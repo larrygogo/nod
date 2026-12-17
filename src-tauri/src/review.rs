@@ -123,7 +123,9 @@ pub struct Resolution {
     pub evidence: String,
 }
 
+pub(crate) mod checks;
 mod lifecycle;
+pub(crate) mod trace;
 pub use lifecycle::reconcile;
 
 /// Model output is untrusted: anything with the wrong shape is a failure, never guessed.
@@ -274,9 +276,9 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
     };
     if changed.is_empty() {
         out.push_str(if en {
-            "\nThe newer commits change none of the PR's files (a merge of the target branch, say): check the findings below.\n"
+            "\nThe newer commits have the same file contents as the last reviewed commit. Check the findings below.\n"
         } else {
-            "\n新提交没有改动 PR 改过的文件（比如只是合并了目标分支）：核实下面的问题即可。\n"
+            "\n新提交的文件内容与上轮审查时相同，请核实下面的问题。\n"
         });
     }
     if !prev.unseen.is_empty() {
@@ -343,7 +345,9 @@ pub fn build_prompt(
     platform: &str,
     tools: &str,
 ) -> String {
-    build_prompt_with(cfg, pr, ctx, discussion, platform, tools, true)
+    let mut prompt = build_prompt_with(cfg, pr, ctx, discussion, platform, tools, true);
+    prompt.push_str(&checks::from_context(ctx, cfg.language == "en"));
+    prompt
 }
 
 /// [`build_prompt`]; `incremental` = false reviews the whole PR even when the last review could be built on (the API

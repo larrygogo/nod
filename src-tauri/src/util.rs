@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +23,6 @@ struct Logger {
     /// by name every half minute makes the other one follow within that time instead of writing into the old copy.
     opened: std::time::Instant,
     stderr: bool,
-    verbose: bool,
 }
 
 const LOG_MAX: u64 = 5_000_000;
@@ -39,6 +39,11 @@ fn rotate(path: &std::path::Path) {
 }
 
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+pub fn debug_enabled() -> bool {
+    VERBOSE.load(Ordering::Relaxed)
+}
 
 pub fn setup_logging(verbose: bool, to_file: bool) {
     let file = if to_file {
@@ -61,13 +66,17 @@ pub fn setup_logging(verbose: bool, to_file: bool) {
     };
     // A detached daemon's stderr goes to daemon.out; don't duplicate the log file there.
     let stderr = !to_file || std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let _ = LOGGER.set(Mutex::new(Logger {
-        file,
-        path,
-        opened: std::time::Instant::now(),
-        stderr,
-        verbose,
-    }));
+    if LOGGER
+        .set(Mutex::new(Logger {
+            file,
+            path,
+            opened: std::time::Instant::now(),
+            stderr,
+        }))
+        .is_ok()
+    {
+        VERBOSE.store(verbose, Ordering::Relaxed);
+    }
 }
 
 pub fn log(level: &str, msg: &str) {
@@ -78,7 +87,7 @@ pub fn log(level: &str, msg: &str) {
         return;
     };
     let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
-    if level == "DEBUG" && !l.verbose {
+    if level == "DEBUG" && !debug_enabled() {
         return;
     }
     let line = format!(

@@ -36,14 +36,12 @@ fn exit_with_parent() {
 /// Runs the worker; returns the process exit code.
 pub fn main(args: &[String]) -> i32 {
     exit_with_parent();
+    let cfg = crate::vault::load();
+    util::setup_logging(cfg.as_ref().is_ok_and(|c| c.review.debug), true);
     let r = match args.first().map(String::as_str) {
-        Some(ARG_WORKER) => {
-            util::setup_logging(false, true);
-            run_worker()
-        }
+        Some(ARG_WORKER) => cfg.and_then(run_worker),
         Some(ARG_DRY_RUN) => {
-            util::setup_logging(false, true);
-            dry_run(args.get(1).map(String::as_str).unwrap_or_default())
+            cfg.and_then(|c| dry_run(c, args.get(1).map(String::as_str).unwrap_or_default()))
         }
         _ => return 2,
     };
@@ -58,16 +56,14 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-fn run_worker() -> Result<()> {
-    let mut cfg = crate::vault::load()?;
+fn run_worker(mut cfg: Config) -> Result<()> {
     // Development aid (see CONTRIBUTING.md): review but never write to GitHub or send notifications.
     cfg.dry_run = std::env::var("NOD_DRY_RUN").is_ok_and(|v| v == "1");
     daemon::run(cfg)
 }
 
 /// Review one PR as the worker would, but write nothing to GitHub and keep the result apart from the real state.
-fn dry_run(pr: &str) -> Result<()> {
-    let mut cfg: Config = crate::vault::load()?;
+fn dry_run(mut cfg: Config, pr: &str) -> Result<()> {
     cfg.dry_run = true;
     let (acc, repo, n) = resolve(&cfg, pr)?;
     let mut engine = daemon::build_engine(cfg, &acc, Store::open(None, "dry-run")?)?;

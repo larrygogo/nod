@@ -1,0 +1,62 @@
+{
+  "pr2_0": {
+    "number": 2,
+    "base": "da69036f278eee5450fce925d0d999a02eb8d0b4",
+    "head": "ecde66e479e74a68b204062b09912161fd634049",
+    "expected": ["waiting", "withdrawn", "direct", "dst"],
+    "blockers": ["direct"],
+    "negative": ["chip"]
+  },
+  "pr2_1": {
+    "number": 2,
+    "base": "da69036f278eee5450fce925d0d999a02eb8d0b4",
+    "head": "65fd2f14a4f6e1522e67513ad49f496e8801f927",
+    "previous": "pr2_0",
+    "expected": ["dst", "filter"],
+    "blockers": [],
+    "negative": ["waiting", "withdrawn", "direct", "chip"]
+  },
+  "pr7_0": {
+    "number": 7,
+    "base": "6a7c74e8dd69600385efa353ade7ecba4184d1f5",
+    "head": "d0700c963a4512765d9018894773e6f2810ad9b7",
+    "title": "界面提示优化",
+    "body": "配置说明由帮助图标呈现，精简冗余文案。",
+    "expected": ["escape", "tray"],
+    "blockers": [],
+    "negative": []
+  },
+  "pr7_1": {
+    "number": 7,
+    "base": "6a7c74e8dd69600385efa353ade7ecba4184d1f5",
+    "head": "d24a6d9fa18380d1c049bb31f3944b6d7398a3e2",
+    "previous": "pr7_0",
+    "expected": [],
+    "blockers": [],
+    "negative": ["escape", "tray"]
+  },
+  "pr10_0": {
+    "number": 10,
+    "base": "5b2381e7c904777f19124cc0a8aab03373b310c5",
+    "head": "1ef7a47d356f72d67ffba7cc1ec3f0e48ef1578a",
+    "expected": ["suite"],
+    "blockers": ["suite"],
+    "negative": []
+  },
+  "pr18_0": {
+    "number": 18,
+    "base": "e91ce2e2fd1cc1c21e072633e8269254bd52a315",
+    "head": "9a3371a2282b8e4882356f5090baaf3d844f4f55",
+    "expected": ["footer"],
+    "blockers": [],
+    "negative": []
+  },
+  "pr19_0": {
+    "number": 19,
+    "base": "be4777bcaae7285b3d81953aeab5274b3bc75dde",
+    "head": "ae9b84c07ff0d302930e05a5da16a887dd8f873f",
+    "expected": [],
+    "blockers": [],
+    "negative": []
+  }
+}

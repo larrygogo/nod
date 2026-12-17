@@ -5,6 +5,11 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Review accuracy
+
+- Recheck the full PR when its merge base changes, history is rewritten, or a revision touches files outside the current PR diff. Earlier findings stay available for follow-up.
+- API searches flag incomplete results and identify large files skipped. Reviews check the source of disputed business rules and seek evidence before reporting missing code.
+
 ## [0.1.7] - 2026-12-16
 
 ### Review timing
