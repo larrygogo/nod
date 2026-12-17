@@ -172,8 +172,12 @@ impl Forge for Fake {
 }
 
 impl Reviewer for Fake {
-    fn checkout(&self, _: &Pr, since: Option<&str>) -> Result<(PathBuf, PathBuf)> {
-        self.w().since.push(since.map(String::from));
+    fn checkout(
+        &self,
+        _: &Pr,
+        since: Option<crate::reviewer::ReviewPoint<'_>>,
+    ) -> Result<(PathBuf, PathBuf)> {
+        self.w().since.push(since.map(|r| r.head.to_owned()));
         let d = self.w().checkout_delay_ms;
         thread::sleep(Duration::from_millis(d));
         Ok(("wt".into(), "ctx".into()))

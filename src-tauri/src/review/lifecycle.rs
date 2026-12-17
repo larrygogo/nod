@@ -101,11 +101,17 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
         let open = v.findings.len() - new;
         let fixed = v.resolved.iter().filter(|r| r.status == "fixed").count();
         let invalid = v.resolved.len() - fixed;
-        v.summary = if en {
+        let counts = if en {
             format!("{new} new, {open} still open, {fixed} fixed, {invalid} withdrawn.")
         } else {
             format!("新增 {new} 条，仍需关注 {open} 条，已修复 {fixed} 条，撤回误报 {invalid} 条。")
         };
+        // Keep the reviewer's explanation, including any unresolved business rule.
+        if !v.summary.starts_with(&counts) {
+            v.summary = format!("{counts}\n{}", v.summary.trim())
+                .trim_end()
+                .to_owned();
+        }
     }
     Ok(())
 }
@@ -139,6 +145,17 @@ mod tests {
         assert!(reconcile(&mut conflict, &old, true, true).is_err());
         reconcile(&mut v, &old, true, true).unwrap();
         assert!(v.summary.contains("1 fixed"));
+    }
+
+    #[test]
+    fn followup_keeps_the_open_question_alongside_counts() {
+        let old = [finding("medium", true, 1)];
+        let mut v = clean();
+        v.summary = "Confirm whether the chart counts withdrawn approvals.".into();
+        v.findings = old.to_vec();
+        reconcile(&mut v, &old, true, true).unwrap();
+        assert!(v.summary.contains("1 still open"));
+        assert!(v.summary.contains("withdrawn approvals"));
     }
 
     #[test]

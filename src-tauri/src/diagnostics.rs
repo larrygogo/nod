@@ -91,21 +91,29 @@ pub fn install(role: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn process_memory() -> Option<PROCESS_MEMORY_COUNTERS_EX> {
+    let mut process = PROCESS_MEMORY_COUNTERS_EX::default();
+    // SAFETY: the caller owns the Win32 buffer and supplies its full size.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut process).cast(),
+            size_of_val(&process) as u32,
+        )
+    };
+    (ok != 0).then_some(process)
+}
+
 fn record(reason: &str, size: usize, align: usize) {
     let Some(r) = REPORTER.get() else { return };
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut process = PROCESS_MEMORY_COUNTERS_EX::default();
+    let process = process_memory().unwrap_or_default();
     let mut system = PERFORMANCE_INFORMATION::default();
     let mut frames = [null_mut(); 48];
     // SAFETY: output buffers have the Win32 layouts and lengths supplied below.
     let (tid, depth) = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&raw mut process).cast(),
-            size_of_val(&process) as u32,
-        );
         GetPerformanceInfo(&mut system, size_of_val(&system) as u32);
         let count =
             RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), null_mut());

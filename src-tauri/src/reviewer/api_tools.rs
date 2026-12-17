@@ -382,7 +382,7 @@ impl Tools {
             ),
             f(
                 "search",
-                "Search the checkout's text files for a string (or a regular expression with regex=true). Returns path:line: text, at most 100 matches.",
+                "Search up to 100 text matches. For partial results, narrow the path or read the relevant file.",
                 json!({
                     "pattern": {"type": "string"},
                     "path": {"type": "string", "description": "directory or file to search in, default the root"},
@@ -603,39 +603,75 @@ impl Tools {
         let re =
             regex_lite::Regex::new(&src).map_err(|e| format!("bad regular expression: {e}"))?;
         let start = self.resolve(path)?;
+        let scope = self.rel(&start);
+        let scope = if scope.is_empty() { "." } else { &scope };
         let mut stack = vec![start];
         let (mut hits, mut scanned) = (vec![], 0usize);
-        let mut more = false;
+        let mut directories = BTreeSet::new();
+        let mut skipped = SearchSkips::default();
+        let mut limit = None;
         'walk: while let Some(p) = stack.pop() {
             if p.is_dir() {
-                let Ok(rd) = fs::read_dir(&p) else { continue };
-                // each entry checked again: a link or junction inside must not lead out of the checkout
+                if !directories.insert(p.clone()) {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&p) else {
+                    skipped.unreadable += 1;
+                    continue;
+                };
+                // Resolve each child before traversal, including links and junctions.
                 let mut kids: Vec<PathBuf> = rd
-                    .flatten()
-                    .filter_map(|e| self.inside(&e.path()).map(|_| e.path()))
+                    .filter_map(|entry| {
+                        let Ok(entry) = entry else {
+                            skipped.unreadable += 1;
+                            return None;
+                        };
+                        if entry.file_name().eq_ignore_ascii_case(".git") {
+                            return None;
+                        }
+                        let inside = self.inside(&entry.path());
+                        if inside.is_none() {
+                            skipped.unavailable += 1;
+                        }
+                        inside
+                    })
                     .collect();
                 kids.sort();
                 kids.reverse();
                 stack.extend(kids);
                 continue;
             }
-            scanned += 1;
-            if scanned > SEARCH_FILES_MAX {
-                more = true;
+            if scanned == SEARCH_FILES_MAX {
+                limit = Some("file limit reached");
                 break;
             }
-            if fs::metadata(&p).map_or(true, |m| m.len() > SEARCH_FILE_BYTES) {
+            scanned += 1;
+            let Ok(meta) = fs::metadata(&p) else {
+                skipped.unreadable += 1;
+                continue;
+            };
+            if meta.len() > SEARCH_FILE_BYTES {
+                skipped.large += 1;
+                if skipped.examples.len() < 3 {
+                    skipped
+                        .examples
+                        .push(self.rel(&p).chars().take(120).collect());
+                }
                 continue;
             }
-            let Ok(bytes) = fs::read(&p) else { continue };
+            let Ok(bytes) = fs::read(&p) else {
+                skipped.unreadable += 1;
+                continue;
+            };
             if binary(&bytes) {
+                skipped.binary += 1;
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
             for (i, l) in text.lines().enumerate() {
                 if re.is_match(l) {
                     if hits.len() == SEARCH_MAX {
-                        more = true;
+                        limit = Some("more matches not shown");
                         break 'walk;
                     }
                     let l = l.trim();
@@ -647,14 +683,64 @@ impl Tools {
                 }
             }
         }
-        if hits.is_empty() {
-            return Ok("no matches".into());
+        Ok(skipped.describe(scope, scanned, limit, &hits))
+    }
+}
+
+#[derive(Default)]
+struct SearchSkips {
+    large: usize,
+    binary: usize,
+    unreadable: usize,
+    unavailable: usize,
+    examples: Vec<String>,
+}
+
+impl SearchSkips {
+    fn describe(
+        &self,
+        scope: &str,
+        scanned: usize,
+        limit: Option<&str>,
+        hits: &[String],
+    ) -> String {
+        let mut gaps = Vec::new();
+        if let Some(reason) = limit {
+            gaps.push(reason.to_owned());
         }
-        let mut out = hits.join("\n");
-        if more {
-            out.push_str("\n[more matches not shown; narrow the pattern or the path]");
+        if self.large > 0 {
+            gaps.push(format!(
+                "{} over {} bytes, e.g. {:?}",
+                self.large, SEARCH_FILE_BYTES, self.examples
+            ));
         }
-        Ok(out)
+        if self.unreadable > 0 {
+            gaps.push(format!("{} unreadable entries", self.unreadable));
+        }
+        if self.unavailable > 0 {
+            gaps.push(format!("{} inaccessible paths", self.unavailable));
+        }
+        let result = if hits.is_empty() {
+            "no matches in searched text".to_owned()
+        } else {
+            hits.join("\n")
+        };
+        if gaps.is_empty() && !hits.is_empty() {
+            return result;
+        }
+        // Put the warning first so the response size limit cannot cut it off.
+        let summary = if gaps.is_empty() {
+            "text search".to_owned()
+        } else {
+            format!(
+                "partial search, {}. Narrow the path or read the file",
+                gaps.join(", ")
+            )
+        };
+        format!(
+            "[{summary} | scope {scope:?}, {scanned} files visited, {} binary skipped]\n{result}",
+            self.binary
+        )
     }
 }
 
@@ -788,7 +874,10 @@ diff --git \"a/\\344\\270\\255.rs\" \"b/\\344\\270\\255.rs\"\n--- \"a/\\344\\270
         let r = t.call("list_dir", &json!({"path": ".."}).to_string());
         assert!(r.starts_with("error:"), "{r}");
         let r = t.call("search", &json!({"pattern": "secret"}).to_string());
-        assert_eq!(r, "no matches");
+        assert!(
+            r.contains("no matches in searched text") && r.contains("1 binary skipped"),
+            "{r}"
+        );
     }
 
     /// Regression (redteam-1): on Windows the 8.3 name `GIT~1` and the stream syntax `.git::$INDEX_ALLOCATION` read
@@ -822,9 +911,10 @@ diff --git \"a/\\344\\270\\255.rs\" \"b/\\344\\270\\255.rs\"\n--- \"a/\\344\\270
             .output()
             .is_ok_and(|o| o.status.success());
         assert!(ok, "could not create a junction");
-        assert_eq!(
-            t.call("search", &json!({"pattern": "TOPSECRET"}).to_string()),
-            "no matches"
+        let result = t.call("search", &json!({"pattern": "TOPSECRET"}).to_string());
+        assert!(
+            result.contains("partial search") && !result.contains("TOPSECRET"),
+            "{result}"
         );
         assert!(t
             .call("read_file", &json!({"path": "ext/s.txt"}).to_string())
@@ -896,6 +986,41 @@ c
             &r[r.len() - 200..]
         );
         assert!(t.call("rm", "{}").contains("unknown tool"));
+    }
+
+    #[test]
+    fn missing_from_a_partial_search_is_not_proof_of_absence() {
+        let (d, mut t) = checkout();
+        let source = format!(
+            "{}\nfn quote_arg() {{}}",
+            " ".repeat(SEARCH_FILE_BYTES as usize)
+        );
+        fs::write(d.path().join("wt/src/large.rs"), source).unwrap();
+        let args = json!({"pattern": "quote_arg", "path": "src"});
+        let result = t.call("search", &args.to_string());
+        assert!(
+            result.contains("partial search") && result.contains("src/large.rs"),
+            "{result}"
+        );
+        let read = t.call(
+            "read_file",
+            &json!({"path":"src/large.rs","start_line":2}).to_string(),
+        );
+        assert!(read.contains("fn quote_arg"), "{read}");
+        let result = t.call(
+            "search",
+            &json!({"pattern":"needle","path":"src"}).to_string(),
+        );
+        assert!(
+            result.contains("partial search") && result.contains("fn needle"),
+            "{result}"
+        );
+        let capped =
+            SearchSkips::default().describe(".", SEARCH_FILES_MAX, Some("file limit reached"), &[]);
+        assert!(
+            capped.contains("partial search") && capped.contains("file limit"),
+            "{capped}"
+        );
     }
 
     #[test]

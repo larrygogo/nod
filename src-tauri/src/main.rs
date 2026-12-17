@@ -32,6 +32,8 @@ mod record;
 mod recovery;
 mod rename;
 mod review;
+#[cfg(feature = "review-bench")]
+mod review_bench;
 mod reviewer;
 mod secrets;
 mod supervisor;
@@ -43,6 +45,14 @@ mod worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "review-bench")]
+    if args.first().is_some_and(|a| a == "--review-bench") {
+        if let Err(error) = review_bench::review_snapshot() {
+            eprintln!("Benchmark failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(windows)]
     {
         if args.first().is_some_and(|arg| arg == recovery::WATCH) {

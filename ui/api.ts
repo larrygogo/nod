@@ -19,7 +19,7 @@ export interface Config {
   language: string;
   forges?: Account[];
   plugins?: Record<string, Record<string, unknown>>;
-  review: Record<string, any> & { engines?: string[] | null; per_repo: { repo: string; engine: string }[] };
+  review: Record<string, any> & { debug?: boolean; engines?: string[] | null; per_repo: { repo: string; engine: string }[] };
   scope: { repos: string[]; exclude_repos: string[]; authors?: string[]; exclude_authors?: string[]; team_requests: boolean };
   approve: { mode: string; repos: string[]; authors: string[]; exclude_repos: string[]; exclude_authors: string[]; always?: { repo: string; author: string }[] };
   daemon: { poll_seconds: number; refresh_seconds: number };

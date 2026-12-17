@@ -29,6 +29,8 @@ NOD_CONFIG_DIR=/tmp/rw/config NOD_HOME=/tmp/rw/data NOD_DRY_RUN=1 bunx tauri dev
 
 With these overrides the app also leaves an installed command-line edition's background service alone.
 
+For offline accuracy scoring and live historical PR replays, see the [review benchmark](tests/review_bench/README.md).
+
 ## Layout
 
 | | |

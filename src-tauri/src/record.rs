@@ -25,6 +25,9 @@ pub struct Note {
 #[serde(default)]
 pub struct Round {
     pub sha: String,
+    /// The common ancestor used to generate diff.patch. Older reviews lack this checkpoint.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub merge_base: String,
     /// When the verdict came (or the approval, for one given without a review).
     pub at: f64,
     pub engine: String,

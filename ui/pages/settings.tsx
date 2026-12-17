@@ -172,6 +172,13 @@ export function SettingsPage() {
                 await refresh();
               }} />
             </Row>
+            <Row label={t("set.review_debug")} help={t("set.review_debug_help")}>
+              <Button kind="ghost" small icon="file" onClick={async () => {
+                try { await api.open("log"); } catch (e) { toast(String(e), "bad"); }
+              }}>{t("set.show_log")}</Button>
+              <Switch on={!!draft.review.debug} label={t("set.review_debug")}
+                onChange={(v) => edit((c) => { c.review.debug = v; })} />
+            </Row>
           </Card>
         </Section>}
 

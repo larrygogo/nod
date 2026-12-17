@@ -12,14 +12,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::forge::{split_key as parse_key, Forge, Pr, PrStatus};
 use crate::i18n::{t, tf, NON_QUALITY_REASONS};
 use crate::notify::Notifier;
 use crate::record::{Entry, Note, PendingProgress, Round, StateData};
-use crate::review::{self, Verdict};
+use crate::review::{self, trace, Verdict};
 use crate::reviewer::Reviewer;
 use crate::util::{self, now, truncate};
 use crate::{error, info, paths, warn};
@@ -421,6 +421,7 @@ impl Engine {
     // ------------------------------------------------------------ reviewing
 
     pub fn review_one(&self, pr: &Pr) {
+        let started_at = std::time::Instant::now();
         let key = pr.key();
         let mut scoped = pr.clone();
         scoped.run_key = Some(self.store.run_key(&key, &pr.head));
@@ -444,6 +445,12 @@ impl Engine {
             "reviewing {key} @{} (attempt {attempts})",
             &pr.head[..8.min(pr.head.len())]
         );
+        trace::emit(pr, "review.start", || {
+            json!({
+                "attempt": attempts, "dry_run": self.cfg.dry_run,
+                "timeout_min": self.cfg.review.timeout_min
+            })
+        });
         let comment = self.start_progress(pr).unwrap_or_else(|err| {
             warn!("{key}: could not announce review: {err}");
             None
@@ -454,6 +461,12 @@ impl Engine {
                 warn!("{key}: could not update review progress: {err}");
             }
         }
+        trace::emit(pr, "review.end", || {
+            json!({
+                "attempt": attempts, "elapsed_ms": started_at.elapsed().as_millis(),
+                "status": self.store.get(&key).map(|e| e.status)
+            })
+        });
     }
 
     fn start_progress(&self, pr: &Pr) -> Result<Option<u64>> {
@@ -559,6 +572,7 @@ impl Engine {
         let mut failed: Vec<crate::reviewer::Failed> = Vec::new();
         // the commit this review built on, when it looked only at what changed since
         let mut since: Option<String> = None;
+        let mut merge_base = String::new();
         let result: Result<Verdict> = (|| {
             // a newer commit of a PR reviewed before: when the change since then is small, the engine looks at that
             // and checks the earlier findings, instead of reading the whole PR again
@@ -566,10 +580,19 @@ impl Engine {
                 .store
                 .get(&key)
                 .and_then(|e| e.reviewed_before(&pr.head).cloned());
-            let (w, ctx) = self
-                .reviewer
-                .checkout(pr, before.as_ref().map(|r| r.sha.as_str()))?;
+            let checkout_started = std::time::Instant::now();
+            let (w, ctx) = self.reviewer.checkout(
+                pr,
+                before.as_ref().map(|r| crate::reviewer::ReviewPoint {
+                    head: &r.sha,
+                    merge_base: &r.merge_base,
+                }),
+            )?;
             wt = Some(w.clone());
+            merge_base = std::fs::read_to_string(ctx.join("merge_base.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
             let history = before
                 .as_ref()
                 .filter(|r| {
@@ -585,6 +608,15 @@ impl Engine {
             since = history
                 .clone()
                 .filter(|_| ctx.join(review::INCREMENTAL_PATCH).exists());
+            trace::emit(pr, "review.context", || {
+                json!({
+                    "elapsed_ms": checkout_started.elapsed().as_millis(),
+                    "merge_base": merge_base, "since": since,
+                    "previous_findings": before.as_ref().map(|r| r.findings.len()),
+                    "diff_bytes": fs::metadata(ctx.join("diff.patch")).ok().map(|m| m.len()),
+                    "incremental_bytes": fs::metadata(ctx.join(review::INCREMENTAL_PATCH)).ok().map(|m| m.len())
+                })
+            });
             if aborted() {
                 anyhow::bail!("aborted");
             }
@@ -605,6 +637,11 @@ impl Engine {
             };
             // the window shows which engine and model are at it
             let started = |name: &str, model: &str| {
+                trace::emit(
+                    pr,
+                    "engine.start",
+                    || json!({"engine": name, "model": model}),
+                );
                 self.store.with(&key, |e| {
                     e.running = Some((name.to_string(), model.to_string()))
                 });
@@ -619,6 +656,11 @@ impl Engine {
             if !aborted() && asked.as_ref().is_ok_and(|v| !v.findings.is_empty()) {
                 if let Ok(latest) = self.forge.discussion(pr) {
                     if latest != disc && !latest.is_empty() {
+                        trace::emit(pr, "review.discussion_changed", || {
+                            json!({
+                                "before_bytes": disc.len(), "after_bytes": latest.len()
+                            })
+                        });
                         asked = ask(&latest);
                     }
                 }
@@ -634,6 +676,7 @@ impl Engine {
                 self.lang() == "en",
             )?;
             v.meta.since = since.clone().unwrap_or_default();
+            trace::emit(pr, "review.verdict", || trace::verdict(&v));
             if aborted() {
                 anyhow::bail!("aborted");
             }
@@ -659,6 +702,7 @@ impl Engine {
                     }
                     e.push_round(Round {
                         sha: pr.head.clone(),
+                        merge_base,
                         at: now(),
                         engine: v.meta.engine.clone(),
                         model: v.meta.model.clone(),
@@ -717,6 +761,12 @@ impl Engine {
                 error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
                 let trouble = crate::reviewer::classify(&text, now());
+                trace::emit(pr, "review.error", || {
+                    json!({
+                        "category": format!("{trouble:?}"), "failed_engines": failed.len(),
+                        "attempt": attempts
+                    })
+                });
                 // Every failed review leaves a round: per engine that ran, or, when none got to run (the checkout
                 // failed), one for the engine that would have.
                 let primary = self.reviewer.primary(&self.cfg, pr);
@@ -915,6 +965,13 @@ impl Engine {
             ci = "none_wait".into();
         }
         let (event, reasons) = review::decide(&self.cfg, &pr, &verdict, &ci, &self.me);
+        trace::emit(&pr, "review.decision", || {
+            json!({
+                "ci": ci, "event": event, "reasons": trace::reason_codes(&reasons),
+                "always_approve": review::always_approve(&self.cfg, &pr, &self.me),
+                "dry_run": self.cfg.dry_run
+            })
+        });
         self.store.with(key, |e| e.reasons = reasons.clone());
         let only_ci = reasons == ["ci_pending"] || reasons == ["ci_none_wait"];
         let commented = e.comment_sha == pr.head;
