@@ -5,10 +5,25 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-17
+
+### Review progress
+
+- Enable **Show review progress on the PR** in Settings → Reviewing → PR comments to show which commit Nod is
+  reviewing on GitHub, Gitee or Gitea. Nod updates the same comment when the review ends or runs again.
+- After a restart, Nod resumes interrupted reviews and catches up on pending comment updates. It preserves manual
+  edits and skips progress comments during dry runs.
+
 ### Review accuracy
 
 - Recheck the full PR when its merge base changes, history is rewritten, or a revision touches files outside the current PR diff. Earlier findings stay available for follow-up.
 - API searches flag incomplete results and identify large files skipped. Reviews check the source of disputed business rules and seek evidence before reporting missing code.
+
+### Diagnostics
+
+- Enable **Review debug logging** in Settings → General to trace timings, API usage, tool calls, retries and
+  approval decisions by PR and commit. On Windows, the log also records the review worker's private memory usage.
+- Contributors can replay seven snapshots from five past PRs to compare review accuracy, runtime and memory use.
 
 ## [0.1.7] - 2026-12-16
 
