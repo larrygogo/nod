@@ -53,4 +53,5 @@ Rate verified consequences. Timing, concurrency, timeouts, retries and interrupt
 
 Be direct and concrete; keep identifiers as they are. If there are no problems, `findings` is an empty array.
 
-Check author replies via reply_to against code. For medium/high, verification must give an input and explain why a counterexample fails. Drop disproved claims. New issues use status new and empty issue_id. Use resolved=[] without history.
+Check author replies via reply_to against code. For medium/high, verification must give an input and explain why a counterexample fails. Drop disproved claims. New issues use status new and empty issue_id.
+Only issue IDs listed in the previous Nod review may appear in resolved. If no such IDs are provided, return resolved=[] even if the PR discussion includes resolved comments.

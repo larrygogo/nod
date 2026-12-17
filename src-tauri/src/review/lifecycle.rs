@@ -23,6 +23,11 @@ impl Finding {
 
 /// Check the entire transition before the verdict can reach approval or publication.
 pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: bool) -> Result<()> {
+    // Only earlier Nod findings can be closed. A first review may mention resolved
+    // discussion threads here, which have no bearing on the current findings.
+    if previous.is_empty() {
+        v.resolved.clear();
+    }
     if !v.unable_reason.trim().is_empty() {
         return Ok(());
     }
@@ -145,6 +150,19 @@ mod tests {
         assert!(reconcile(&mut conflict, &old, true, true).is_err());
         reconcile(&mut v, &old, true, true).unwrap();
         assert!(v.summary.contains("1 fixed"));
+    }
+
+    #[test]
+    fn followup_rejects_an_unrelated_resolution_even_when_all_findings_are_present() {
+        let old = [finding("medium", true, 1)];
+        let mut v = clean();
+        v.findings = old.to_vec();
+        v.resolved.push(Resolution {
+            issue_id: "discussion-123".into(),
+            status: "fixed".into(),
+            evidence: "The author replied.".into(),
+        });
+        assert!(reconcile(&mut v, &old, true, true).is_err());
     }
 
     #[test]

@@ -47,6 +47,7 @@ struct World {
     since: Vec<Option<String>>,
     claude_proc: bool,
     verdict: Option<Verdict>,
+    prior_failure: Option<crate::reviewer::Failed>,
     pr_head: String,
     pr_author: String,
     pr_draft: bool,
@@ -189,8 +190,8 @@ impl Reviewer for Fake {
         _: &Path,
         _: &Path,
         _: &str,
-        _: &mut Vec<crate::reviewer::Failed>,
-        _: &dyn Fn(&str, &str),
+        failed: &mut Vec<crate::reviewer::Failed>,
+        started: &dyn Fn(&str, &str),
     ) -> Result<Verdict> {
         let (proc_, fail, msg) = {
             let w = self.w();
@@ -218,7 +219,15 @@ impl Reviewer for Fake {
         } else {
             thread::sleep(Duration::from_millis(30));
         }
-        Ok(self.w().verdict.clone().unwrap())
+        let verdict = self.w().verdict.clone().unwrap();
+        if let Some(prior) = self.w().prior_failure.clone() {
+            started(&prior.engine, &prior.model);
+            failed.push(prior);
+        }
+        if !verdict.meta.engine.is_empty() {
+            started(&verdict.meta.engine, "");
+        }
+        Ok(verdict)
     }
     fn cleanup(&self, _: &Pr, _: &Path) {}
 }
@@ -582,6 +591,60 @@ fn clean_pr_is_approved_and_remembered() {
             .contains("规则全部通过"),
         "says why it approved"
     );
+}
+
+#[test]
+fn first_review_keeps_findings_and_drops_unrelated_resolutions() {
+    let (f, en, _d) = setup();
+    let mut v = bad();
+    v.resolved.push(crate::review::Resolution {
+        issue_id: "discussion-123".into(),
+        status: "fixed".into(),
+        evidence: "The author replied in the thread.".into(),
+    });
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+
+    let entry = e(&en);
+    assert_eq!(entry.status, "posted");
+    assert_eq!(f.w().posts, vec!["COMMENT"]);
+    assert_eq!(entry.rounds.len(), 1);
+    assert!(entry.rounds[0].resolved.is_empty());
+    assert_eq!(entry.rounds[0].findings[0].status, "new");
+    assert!(entry.reasons.iter().any(|reason| reason == "high"));
+}
+
+#[test]
+fn invalid_verdict_is_attributed_to_the_engine_that_returned_it() {
+    for failover in [false, true] {
+        let (f, en, _d) = setup();
+        if failover {
+            f.w().prior_failure = Some(crate::reviewer::Failed {
+                engine: "claude".into(),
+                model: "opus".into(),
+                error: "timeout".into(),
+            });
+        }
+        let mut v = bad();
+        v.meta.engine = "api:second".into();
+        v.meta.model = "review-model".into();
+        v.findings[0].verification.clear();
+        f.w().verdict = Some(v);
+        en.review_one(&f.pr());
+
+        let entry = e(&en);
+        assert_eq!(entry.status, "retry");
+        assert!(entry.running.is_none());
+        assert!(f.w().posts.is_empty());
+        assert_eq!(entry.rounds.len(), if failover { 2 } else { 1 });
+        if failover {
+            assert_eq!(entry.rounds[0].error.as_deref(), Some("timeout"));
+        }
+        let round = entry.rounds.last().unwrap();
+        assert_eq!(round.engine, "api:second");
+        assert_eq!(round.model, "review-model");
+        assert_eq!(round.error.as_deref(), Some("missing counterexample check"));
+    }
 }
 
 #[test]
