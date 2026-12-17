@@ -5,6 +5,15 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-17
+
+### Fixed
+
+- Reviews now finish when a model reports resolved comments but Nod has no prior findings to close. This fixes
+  unnecessary retries and failures with the message `invalid or repeated resolution`.
+- Review history now names the engine and model that returned an invalid verdict, including when a fallback
+  engine took over.
+
 ## [0.1.8] - 2026-12-17
 
 ### Review progress
