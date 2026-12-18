@@ -392,6 +392,13 @@ fn message_for_batch(
     if let Some(b) = batch {
         user.push_str(&batch_banner(en, b));
     }
+    let previous_unseen = prev.as_ref().map_or_else(BTreeSet::new, |p| {
+        p.unseen
+            .iter()
+            .chain(p.unseen_minor.iter())
+            .cloned()
+            .collect()
+    });
     let (now, before): (Vec<FileDiff>, Vec<FileDiff>) = if let Some(b) = batch {
         let now: Vec<FileDiff> = files
             .iter()
@@ -406,12 +413,12 @@ fn message_for_batch(
         (now, before)
     } else {
         match &prev {
-            Some(p) => {
+            Some(_) => {
                 let changed = crate::review::Previous::changed_files(ctx);
                 files
                     .iter()
                     .cloned()
-                    .partition(|f| changed.contains(&f.path) || p.unseen.contains(&f.path))
+                    .partition(|f| changed.contains(&f.path) || previous_unseen.contains(&f.path))
             }
             None => (files.clone(), vec![]),
         }
@@ -831,8 +838,8 @@ struct Outcome {
     seen: BTreeSet<String>,
 }
 
-/// Sort the changed files the model did not see: low-value and really binary ones are listed only; the rest hold
-/// the approval. A file git showed only as "Binary files … differ" was never seen, whatever the message held.
+/// Sort the changed files the model did not see. The low-value and binary categories are retained for reporting,
+/// while every changed file still has to be fetched before the review can finish.
 fn unseen(tools: &Tools, seen: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
     let (mut hold, mut minor) = (vec![], vec![]);
     for f in tools.files() {
@@ -1187,21 +1194,14 @@ impl Talk<'_> {
         s.extend(self.seen_inline.iter().cloned());
         s
     }
-    /// Changed files in `self.tools.files()` whose diff is non-opaque, non-low-value and not yet completely seen.
-    /// In batch mode (`batch_scope` is Some), restricted to the current batch's files.
+    /// Changed files in `self.tools.files()` whose diff is not yet completely seen. In batch mode (`batch_scope` is
+    /// Some), restricted to the current batch's files.
     fn remaining_unseen(&self, batch_scope: Option<&BTreeSet<String>>) -> Vec<String> {
         let seen = self.seen();
-        let (hold, _) = unseen(&self.tools, &seen);
+        let (mut hold, minor) = unseen(&self.tools, &seen);
+        hold.extend(minor);
         hold.into_iter()
-            .filter(|p| {
-                batch_scope.is_none_or(|scope| scope.contains(p))
-                    && self
-                        .tools
-                        .files()
-                        .iter()
-                        .find(|f| &f.path == p)
-                        .is_some_and(|f| !opaque_section(&f.text))
-            })
+            .filter(|p| batch_scope.is_none_or(|scope| scope.contains(p)))
             .collect()
     }
 }
@@ -1255,9 +1255,7 @@ fn plan_batches(
     }
     let pending: Vec<&FileDiff> = files
         .iter()
-        .filter(|f| {
-            !already_covered.contains(&f.path) && !is_low_value(&f.path) && !opaque_section(&f.text)
-        })
+        .filter(|f| !already_covered.contains(&f.path))
         .collect();
     let total_bytes: usize = pending.iter().map(|f| f.text.len()).sum();
     if pending.len() < BATCH_MIN_LEFTOVER_FILES
@@ -1458,7 +1456,7 @@ fn merge_batch_outcomes(
 
     let tools = Tools::new(wt, all_files.to_vec(), result_max(OPEN_WINDOW));
     let (unseen_hold, unseen_minor) = unseen(&tools, &combined_seen);
-    if !unseen_hold.is_empty() {
+    if !unseen_hold.is_empty() || !unseen_minor.is_empty() {
         approve_recommended = false;
     }
     let sep = if en { " " } else { "；" };
@@ -1972,8 +1970,7 @@ fn converse(
                 let unstarted = remaining
                     .iter()
                     .any(|p| !t.seen_ranges.iter().any(|(sp, _, _)| sp == p));
-                let early_stop =
-                    !verdict.unable_reason.trim().is_empty() || (t.turns > 0 && unstarted);
+                let early_stop = !verdict.unable_reason.trim().is_empty() || unstarted;
                 if with_tools
                     && !closing
                     && early_stop
@@ -2102,8 +2099,13 @@ impl Api {
         if incremental {
             if let Some(prev) = crate::review::Previous::read(ctx) {
                 let changed = crate::review::Previous::changed_files(ctx);
+                let previous_unseen = prev
+                    .unseen
+                    .iter()
+                    .chain(prev.unseen_minor.iter())
+                    .collect::<BTreeSet<_>>();
                 for f in &files {
-                    if !changed.contains(&f.path) && !prev.unseen.contains(&f.path) {
+                    if !changed.contains(&f.path) && !previous_unseen.contains(&f.path) {
                         covered_before.insert(f.path.clone());
                     }
                 }
@@ -2313,6 +2315,18 @@ impl Engine for Api {
                 }
             },
         };
+        if !o.unseen.is_empty() || !o.unseen_minor.is_empty() {
+            let mut files = o.unseen;
+            files.extend(o.unseen_minor);
+            let count = files.len();
+            let listed = files.into_iter().take(24).collect::<Vec<_>>().join(", ");
+            let suffix = if count > 24 {
+                format!(" and {} more", count - 24)
+            } else {
+                String::new()
+            };
+            bail!("review did not cover {count} changed file(s): {listed}{suffix}");
+        }
         let mut v = o.verdict;
         // the model's own "_meta", if it wrote one, is not trusted
         v.meta = Default::default();
@@ -2767,11 +2781,11 @@ mod tests {
             (ROUTE, 200, reply(&verdict(true))),
         ]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 140), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+            .unwrap_err();
         let b = bodies(&f);
-        assert_eq!(b.len(), 6);
+        assert_eq!(b.len(), 7);
         let first = b[0]["messages"][1]["content"].as_str().unwrap();
         // whole files only: src/big.rs is listed as left out, not cut in half
         assert!(
@@ -2799,10 +2813,10 @@ mod tests {
             t5["content"].as_str().unwrap().starts_with("error:"),
             "{t5}"
         );
-        // every page of src/big.rs was fetched: seen; Cargo.lock never: listed, not blocking
-        assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
-        assert_eq!(v.meta.unseen_minor, ["Cargo.lock"]);
-        assert_eq!(v.meta.turns, Some(6));
+        // Every page of src/big.rs was fetched. Cargo.lock was never fetched, so the complete-review contract rejects
+        // the result and names the uncovered file instead of allowing a partial verdict through.
+        assert!(err.to_string().contains("Cargo.lock"), "{err}");
+        assert_eq!(b.len(), 7);
     }
 
     #[test]
@@ -2858,9 +2872,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(prev.write(&ctx));
-            let v = Api
-                .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
-                .unwrap();
+            let result = Api.ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub");
             let user = bodies(&f)[0]["messages"][1]["content"]
                 .as_str()
                 .unwrap()
@@ -2869,9 +2881,11 @@ mod tests {
             assert!(user.contains("PREVIOUS_REVIEW") && user.contains("+line 2 of src/main.rs"));
             assert!(!user.contains("+line 0 of src/big.rs"));
             if unseen_before {
-                assert_eq!(v.meta.unseen, ["src/big.rs"]);
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("src/big.rs"), "{err}");
                 assert!(!user.contains("newer commits do not touch"));
             } else {
+                let v = result.unwrap();
                 assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
                 assert!(
                     user.contains("newer commits do not touch them")
@@ -2905,13 +2919,13 @@ mod tests {
 
     #[test]
     fn a_diff_the_model_never_fetched_is_recorded_as_unseen() {
-        let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 2000);
+        let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 1000);
         let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
-        assert_eq!(v.meta.unseen, ["src/big.rs"]);
+            .unwrap_err();
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
     }
 
     /// A model that refuses a temperature is asked again without it, still with the tools.
@@ -3015,9 +3029,9 @@ mod tests {
             ),
         ]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+            .unwrap_err();
         let b = bodies(&f);
         assert!(b[0]["tools"].is_array());
         assert!(b[1]["tools"].is_null() && b[1]["response_format"]["type"] == "json_object");
@@ -3030,7 +3044,7 @@ mod tests {
         );
         // whole files only, and the request stayed within the window
         assert!(size(&b[2]["messages"]) <= 30 * 1024);
-        assert_eq!(v.meta.unseen, ["src/big.rs"]);
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
     }
 
     /// There is no limit on rounds or bytes sent: the model reads as long as it wants (within the time limit). The
@@ -3164,14 +3178,14 @@ mod tests {
         seq.push((ROUTE, 200, reply(&verdict(true))));
         let n = seq.len();
         let f = fake::serve(seq);
-        let diff: String = names.iter().map(|p| diff_of(p, 700)).collect();
+        let diff: String = names.iter().map(|p| diff_of(p, 500)).collect();
         let (_d, wt, ctx) = setup(&diff);
         for name in &names {
             fs::write(wt.join(name), "line 1 of\n".repeat(50)).unwrap();
         }
-        Api.ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+        let result = Api.ask(&config(&f.url, 384), &pr("alice"), &wt, &ctx, "", "GitHub");
         let b = bodies(&f);
+        result.unwrap();
         assert_eq!(b.len(), n);
         let first = |x: &Value| x["messages"][1].to_string();
         let changes = b
@@ -3459,16 +3473,16 @@ mod tests {
             .collect();
         seq.push((ROUTE, 200, reply(&verdict(true))));
         let f = fake::serve(seq);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 260), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+            .unwrap_err();
         let b = bodies(&f);
         let first = b[0]["messages"][1]["content"].as_str().unwrap();
         assert!(first.contains("+line 3799 of src/mid.rs") && !first.contains("END_MARKER"));
         let results: String = tool_results(b.last().unwrap()).concat();
         assert!(results.contains("END_MARKER") && !results.contains("output cut"));
-        assert_eq!(v.meta.unseen, ["src/other.rs"]);
-        // only the first page: unseen, so no approval
+        assert!(err.to_string().contains("src/other.rs"), "{err}");
+        // Only the first page of src/data.rs: the complete-review contract rejects the partial result.
         let f = fake::serve(vec![
             (
                 ROUTE,
@@ -3477,10 +3491,14 @@ mod tests {
             ),
             (ROUTE, 200, reply(&verdict(true))),
         ]);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 260), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
-        assert_eq!(v.meta.unseen, ["src/data.rs", "src/other.rs"]);
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("src/data.rs") && text.contains("src/other.rs"),
+            "{err}"
+        );
     }
 
     /// Regression (redteam-1): in a small window, a PR description of a few KB left no room for a single tool call.
@@ -3532,10 +3550,11 @@ mod tests {
             (ROUTE, 200, reply(&verdict(true))),
         ]);
         let (_d, wt, ctx) = setup(&diff);
-        let cfg = config(&f.url, 0);
-        let v = Api
+        let mut cfg = config(&f.url, 0);
+        cfg.review.timeout_min = 0.5;
+        let err = Api
             .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+            .unwrap_err();
         let b = bodies(&f);
         assert_eq!(b.len(), 2);
         let sent = size(&b[0]["messages"]);
@@ -3545,10 +3564,12 @@ mod tests {
         assert!(b[1]["tools"].is_array(), "still with tools");
         let user = b[1]["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("- src/big.rs ("));
-        assert_eq!(v.meta.unseen, ["src/big.rs"]);
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
         // learned
-        Api.ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+        let err = Api
+            .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
         let b = bodies(&f);
         assert_eq!(b.len(), 3);
         assert!(size(&b[2]["messages"]) <= second);
@@ -3579,18 +3600,19 @@ mod tests {
         .to_string();
         let f = fake::serve(vec![(ROUTE, 200, cut), (ROUTE, 200, fine)]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
-            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+        let mut cfg = config(&f.url, 0);
+        cfg.review.timeout_min = 0.5;
+        let err = Api
+            .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
         let b = bodies(&f);
         assert_eq!(b.len(), 2);
         assert!(size(&b[0]["messages"]) > 90 * 1024);
         let n = size(&b[1]["messages"]) + size(&b[1]["tools"]);
         assert!(n <= 4096 * BYTES_PER_TOKEN, "{n}");
-        assert_eq!(
-            v.meta.unseen,
-            ["src/big.rs"],
-            "the cut verdict was not used"
+        assert!(
+            err.to_string().contains("src/big.rs"),
+            "the cut verdict was not used: {err}"
         );
 
         // loaded in Ollama with 8192 tokens: the first request already fits
@@ -3600,11 +3622,14 @@ mod tests {
             ("GET /api/ps", 200, ps),
             (ROUTE, 200, reply(&verdict(true))),
         ]);
-        Api.ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+        let err = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
         let b = bodies(&f);
-        assert_eq!(b.len(), 1);
-        assert!(size(&b[0]["messages"]) + size(&b[0]["tools"]) <= 8192 * BYTES_PER_TOKEN);
+        assert!(!b.is_empty());
+        let last = b.last().unwrap();
+        assert!(size(&last["messages"]) + size(&last["tools"]) <= 8192 * BYTES_PER_TOKEN);
     }
 
     #[test]
@@ -3774,20 +3799,14 @@ Binary files a/{p} and b/{p} differ
             }
             routes.push((ROUTE, 200, reply(&verdict(true))));
             let f = fake::serve(routes);
-            let v = Api
+            let err = Api
                 .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
-                .unwrap();
-            assert_eq!(
-                v.meta.unseen,
-                ["src/auth.rs", "img/fake.png"],
-                "tools: {with_tools}"
-            );
-            assert_eq!(v.meta.unseen_minor, ["img/logo.png", "img/gone.png"]);
-            let c = Config::default();
-            assert_eq!(
-                crate::review::decide(&c, &pr("alice"), &v, "success", "me").0,
-                "COMMENT"
-            );
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("src/auth.rs"), "tools: {with_tools}, {text}");
+            assert!(text.contains("img/fake.png"), "tools: {with_tools}, {text}");
+            assert!(text.contains("img/logo.png"), "tools: {with_tools}, {text}");
+            assert!(text.contains("img/gone.png"), "tools: {with_tools}, {text}");
         }
     }
 
@@ -4019,11 +4038,22 @@ approve_recommended: {} unable: {:?}",
                 )
             })
             .collect();
-        seq.push((
-            ROUTE,
-            200,
-            call("d1", "get_diff", json!({"paths": ["src/big.rs"]})),
-        ));
+        for (id, page) in [
+            ("d1", 1),
+            ("d2", 2),
+            ("d3", 3),
+            ("d4", 4),
+            ("d5", 5),
+            ("d6", 6),
+            ("d7", 7),
+            ("d8", 8),
+        ] {
+            seq.push((
+                ROUTE,
+                200,
+                call(id, "get_diff", json!({"path": "src/big.rs", "page": page})),
+            ));
+        }
         seq.push((ROUTE, 200, reply(&verdict(true))));
         let f = fake::serve(seq);
         let (_d, wt, ctx) = setup(&diff);
@@ -4052,8 +4082,7 @@ approve_recommended: {} unable: {:?}",
         let diff = diff_of("src/main.rs", 3)
             + &diff_of("src/mid.rs", 1800)
             + &diff_of("src/extra_a.rs", 250)
-            + &diff_of("src/extra_b.rs", 250)
-            + &diff_of("Cargo.lock", 2000);
+            + &diff_of("src/extra_b.rs", 250);
         let unable = json!({
             "summary": "partial",
             "findings": [],
@@ -4107,13 +4136,12 @@ approve_recommended: {} unable: {:?}",
             (ROUTE, 200, reply(&unable)),
         ]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 30), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
+            .unwrap_err();
         // Nudged once; second reply made zero progress on unseen count, so accepted immediately.
         assert_eq!(bodies(&f).len(), 2);
-        assert_eq!(v.unable_reason, "still cannot read");
-        assert_eq!(v.meta.unseen, ["src/big.rs"]);
+        assert!(err.to_string().contains("src/big.rs"), "{err}");
     }
 
     #[test]
@@ -4190,10 +4218,7 @@ approve_recommended: {} unable: {:?}",
 
     #[test]
     fn silent_early_stop_with_unstarted_files_is_nudged() {
-        let diff = diff_of("src/main.rs", 3)
-            + &diff_of("src/mid.rs", 1800)
-            + &diff_of("src/extra_a.rs", 250)
-            + &diff_of("Cargo.lock", 2000);
+        let diff = diff_of("src/main.rs", 3) + &diff_of("src/extra_a.rs", 5000);
         // Model does 1 search turn, then returns a clean verdict (empty unable_reason) without fetching extra_a.rs.
         let f = fake::serve(vec![
             (ROUTE, 200, call("s1", "search", json!({"pattern": "main"}))),
@@ -4206,12 +4231,11 @@ approve_recommended: {} unable: {:?}",
             (ROUTE, 200, reply(&verdict(true))),
         ]);
         let (_d, wt, ctx) = setup(&diff);
-        let v = Api
+        let err = Api
             .ask(&config(&f.url, 120), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
-        assert_eq!(bodies(&f).len(), 4);
-        assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
-        assert!(v.approve_recommended);
+            .unwrap_err();
+        assert!(err.to_string().contains("src/extra_a.rs"), "{err}");
+        assert!(bodies(&f).len() >= 3);
     }
 
     #[test]
@@ -4330,11 +4354,23 @@ approve_recommended: {} unable: {:?}",
             // Second batch fails with non-retried HTTP 500
             (ROUTE, 500, "internal error".into()),
         ]);
-        let v = Api
-            .ask(&config(&f.url, 512), &pr("alice"), &wt, &ctx, "", "GitHub")
-            .unwrap();
-        assert!(!v.approve_recommended);
-        assert!(v.unable_reason.contains("Batch 2/"), "{}", v.unable_reason);
-        assert!(!v.meta.unseen.is_empty());
+        let o = Api::try_batched(
+            &config(&f.url, 512),
+            &pr("alice"),
+            &wt,
+            &ctx,
+            "",
+            "GitHub",
+            Instant::now(),
+        )
+        .unwrap()
+        .expect("the oversized PR should use batches");
+        assert!(!o.verdict.approve_recommended);
+        assert!(
+            o.verdict.unable_reason.contains("Batch 2/"),
+            "{}",
+            o.verdict.unable_reason
+        );
+        assert!(!o.unseen.is_empty());
     }
 }

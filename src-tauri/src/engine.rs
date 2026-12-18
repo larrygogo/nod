@@ -601,6 +601,7 @@ impl Engine {
                         summary: r.summary.clone(),
                         findings: r.findings.clone(),
                         unseen: r.unseen.clone(),
+                        unseen_minor: r.unseen_minor.clone(),
                     }
                     .write(&ctx)
                 })
@@ -720,6 +721,7 @@ impl Engine {
                         findings: v.findings.clone(),
                         resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
+                        unseen_minor: v.meta.unseen_minor.clone(),
                         unable: !v.unable_reason.trim().is_empty(),
                         since: v.meta.since.clone(),
                         duration_s: Some(v.meta.duration_s),

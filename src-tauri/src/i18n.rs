@@ -53,7 +53,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ),
     ("review.since", "只审了 `{sha}` 之后的新提交，上一轮的问题已重新核实。", "Reviewed the commits since `{sha}`; the earlier findings were checked again."),
     ("review.unseen", "**AI 没有看到这些文件的改动，需要人工看：** {files}", "**The AI did not see the changes of these files; a person has to look at them:** {files}"),
-    ("review.unseen_minor", "没看的低价值文件（lockfile、压缩产物、快照，不影响 approve）：{files}", "Low-value files it did not look at (lock files, minified bundles, snapshots; they do not hold the approval): {files}"),
+    ("review.unseen_minor", "尚未覆盖的低价值文件（lockfile、压缩产物、快照）：{files}", "Low-value files not yet covered (lock files, minified bundles, snapshots): {files}"),
     ("review.and_more", " 等，还有 {n} 个", " and {n} more"),
     ("review.pre_existing", "老问题 {n} 条：不是本 PR 引入的，不影响 approve", "{n} pre-existing issue(s): not introduced by this PR, they do not hold the approval"),
     ("review.old_mark", "[老问题]", "[pre-existing]"),
