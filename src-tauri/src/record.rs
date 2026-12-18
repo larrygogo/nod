@@ -59,6 +59,10 @@ pub struct Round {
     /// still has to look at them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<String>,
+    /// Low-value changed files the engine never saw. These also require coverage before a later incremental review
+    /// may treat the unchanged part of the PR as already reviewed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen_minor: Vec<String>,
     /// The engine said it could not give a trustworthy verdict: a later review starts over instead of building on it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unable: bool,

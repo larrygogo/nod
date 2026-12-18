@@ -86,7 +86,7 @@ pub struct Meta {
     /// so it does not lead to an approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<String>,
-    /// Low-value changed files (lock files, minified bundles, snapshots) it never saw: listed, not holding approval.
+    /// Low-value changed files (lock files, minified bundles, snapshots) it never saw. They also hold completion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen_minor: Vec<String>,
     /// Input tokens of all the engine's requests, and how many of them the endpoint read from its prompt cache (when
@@ -205,6 +205,9 @@ pub struct Previous {
     pub findings: Vec<Finding>,
     /// Changed files that review never saw: they still have to be looked at.
     pub unseen: Vec<String>,
+    /// Low-value changed files that review never saw. They also have to be looked at by a later incremental review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen_minor: Vec<String>,
 }
 
 /// Files in the context directory of a review that builds on the last one: the change since its commit, the files
@@ -281,16 +284,18 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
             "\n新提交的文件内容与上轮审查时相同，请核实下面的问题。\n"
         });
     }
-    if !prev.unseen.is_empty() {
+    let mut unseen = prev.unseen.clone();
+    unseen.extend(prev.unseen_minor.iter().cloned());
+    if !unseen.is_empty() {
         out.push_str(&if en {
             format!(
                 "\nThat review did not see the changes of these files; review them as well: {}\n",
-                prev.unseen.join(", ")
+                unseen.join(", ")
             )
         } else {
             format!(
                 "\n上一轮没看到这些文件的改动，这次要一并审：{}\n",
-                prev.unseen.join("、")
+                unseen.join("、")
             )
         });
     }
@@ -481,7 +486,7 @@ pub fn decide(
     if v.meta.no_approve {
         r.push("engine_no_approve".into());
     }
-    if !v.meta.unseen.is_empty() {
+    if !v.meta.unseen.is_empty() || !v.meta.unseen_minor.is_empty() {
         r.push("unseen".into());
     }
     match ci {
@@ -876,22 +881,24 @@ pub mod tests {
     }
 
     /// An engine that did not see the whole change (API engine, diff too big, the model never fetched the rest) does
-    /// not lead to an approval, and the review says which files a person has to look at. Low-value files it skipped
-    /// are listed but do not hold the approval.
+    /// not lead to an approval, and the review says which files still need coverage.
     #[test]
     fn changes_the_engine_did_not_see_hold_the_approval() {
         let c = Config::default();
         let p = pr("alice");
         let mut v = clean();
         v.meta.unseen_minor = vec!["Cargo.lock".into()];
-        assert_eq!(reasons(&v, "success", "me", &c, &p), ("APPROVE", vec![]));
-        let r = build_review("zh-CN", &p, &v, "APPROVE", &[], &DiffLines::new(), None);
+        assert_eq!(
+            reasons(&v, "success", "me", &c, &p),
+            ("COMMENT", vec!["unseen".to_string()])
+        );
+        let (event, rs) = reasons(&v, "success", "me", &c, &p);
+        let r = build_review("zh-CN", &p, &v, event, &rs, &DiffLines::new(), None);
         let body = r["body"].as_str().unwrap();
         assert!(
-            body.contains("没看的低价值文件") && body.contains("`Cargo.lock`"),
+            body.contains("`Cargo.lock`") && body.contains("尚未覆盖的低价值文件"),
             "{body}"
         );
-        assert!(!body.contains("需要人工看"));
 
         v.meta.unseen = (0..25).map(|i| format!("src/f{i}.rs")).collect();
         let (event, rs) = reasons(&v, "success", "me", &c, &p);
@@ -1257,6 +1264,7 @@ pub mod tests {
             summary: "SUMMARY-1".into(),
             findings: vec![finding("medium", true, 7), finding("high", false, 9)],
             unseen: vec!["big.rs".into()],
+            unseen_minor: vec![],
         };
         assert!(prev.write(ctx));
         assert!(Previous::read(ctx).is_none());
