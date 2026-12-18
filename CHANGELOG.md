@@ -5,11 +5,15 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-18
+
 ### Review coverage
 
 - Large pull requests whose pending diffs exceed a single API context window are now split into module-grouped batches (migrations, persistence, auth and config first, then runtime code, then tests and docs) and merged into one verdict, avoiding repeated cache evictions and partial reviews. Remaining batches adapt if the endpoint reports a smaller context window, and transient 502/503/504 gateway errors are retried briefly before failing a review.
 - `get_diff` now accepts a `paths` array to fetch several small changed files in one tool call while tracking exact coverage for each file returned.
 - The mid-review batching reminder no longer tells models to conclude or write `unable_reason` while unread diffs remain; when a model still gives up early with unread files and ample review time left, Nod nudges it to continue reading before accepting an incomplete verdict.
+- Reviews now require every changed PR file to be covered, including low-value files, opaque diffs, lockfiles, snapshots, compressed artifacts and binary changes. Incomplete coverage blocks completion and approval.
+- Incremental reviews persist unseen minor files so files missed in an earlier run cannot be treated as reviewed later.
 
 ## [0.1.9] - 2026-12-17
 
