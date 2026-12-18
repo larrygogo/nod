@@ -5,8 +5,8 @@
 //! (`..`, absolute paths, drive prefixes, links resolved outside it) and `.git` are refused with an error text the
 //! model reads, never served.
 //!
-//! Each `get_diff` call records which bytes of the file's diff it returned ([`Tools::last_range`]); the engine counts a
-//! file as seen when the diffs still in the conversation cover all of it ([`covered`]). Reading the current file is not
+//! Each `get_diff` call records which bytes of each file's diff it returned ([`Tools::last_ranges`]); the engine
+//! counts a file as seen when the diffs delivered cover all of it ([`covered`]). Reading the current file is not
 //! seeing the change.
 
 use std::collections::{BTreeSet, HashMap};
@@ -175,24 +175,108 @@ pub fn split_diff(patch: &str) -> Vec<FileDiff> {
     out
 }
 
-/// The diffs that fit into `budget` bytes, whole files only: ordinary files first in git's order, low-value ones
-/// after them; a file that does not fit is skipped and smaller ones after it may still go in.
+/// Test, fixture, and documentation paths that are useful context but lower priority than runtime code when a large
+/// diff cannot fit whole into the first message. They still must be seen before approval; only the packing order
+/// changes.
+pub fn is_secondary_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_lowercase();
+    let segs: Vec<&str> = p.split('/').collect();
+    let name = segs.last().copied().unwrap_or("");
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    segs.iter().any(|s| {
+        matches!(
+            *s,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "fixture"
+                | "fixtures"
+                | "testdata"
+                | "mocks"
+                | "docs"
+                | "doc"
+                | "examples"
+        )
+    }) || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with("_test_support")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+        || stem.starts_with("test_")
+        || name.ends_with(".md")
+        || name.ends_with(".txt")
+}
+
+/// Risk-bearing paths (migrations, schemas, persistence, auth/security, config, deployment) packed ahead of ordinary
+/// alphabetical order when a large diff overflows the first message, so critical files are not pushed to the end.
+pub fn is_priority_path(path: &str) -> bool {
+    if is_low_value(path) || is_secondary_path(path) {
+        return false;
+    }
+    let p = path.replace('\\', "/").to_lowercase();
+    let segs: Vec<&str> = p.split('/').collect();
+    let name = segs.last().copied().unwrap_or("");
+    segs.iter().any(|s| {
+        matches!(
+            *s,
+            "migrations"
+                | "migration"
+                | "schema"
+                | "schemas"
+                | "persistence"
+                | "db"
+                | "database"
+                | "repo"
+                | "repository"
+                | "repositories"
+                | "auth"
+                | "security"
+                | "permission"
+                | "permissions"
+                | "config"
+                | "deploy"
+                | "k8s"
+        )
+    }) || name.ends_with(".sql")
+        || name.starts_with("k8s")
+        || name == "dockerfile"
+}
+
+/// Packing tier when a diff overflows the first message: 0 = high-risk runtime paths, 1 = ordinary runtime code,
+/// 2 = tests/fixtures/docs, 3 = low-value generated/lock files. Within each tier, git's order is preserved.
+fn pack_tier(path: &str) -> u8 {
+    if is_low_value(path) {
+        3
+    } else if is_secondary_path(path) {
+        2
+    } else if is_priority_path(path) {
+        0
+    } else {
+        1
+    }
+}
+
+/// The diffs that fit into `budget` bytes, whole files only: prioritized by risk tier (migrations/persistence/auth
+/// first, then ordinary code, then tests/docs, then low-value files), keeping git's order inside each tier; a file
+/// that does not fit is skipped and smaller ones after it may still go in.
 pub struct Packed {
     pub text: String,
     pub included: Vec<String>,
-    /// (path, size in bytes) of the files left out, in the same order.
+    /// (path, size in bytes) of the files left out, in the same priority order.
     pub left_out: Vec<(String, usize)>,
 }
 
 pub fn pack(files: &[FileDiff], budget: usize) -> Packed {
-    let (low, normal): (Vec<&FileDiff>, Vec<&FileDiff>) =
-        files.iter().partition(|f| is_low_value(&f.path));
+    let mut ordered: Vec<&FileDiff> = files.iter().collect();
+    ordered.sort_by_key(|f| pack_tier(&f.path));
     let mut p = Packed {
         text: String::new(),
         included: vec![],
         left_out: vec![],
     };
-    for f in normal.into_iter().chain(low) {
+    for f in ordered {
         if p.text.len() + f.text.len() <= budget {
             p.text.push_str(&f.text);
             p.included.push(f.path.clone());
@@ -283,8 +367,8 @@ fn binary(head: &[u8]) -> bool {
 pub struct Tools {
     root: PathBuf,
     files: Vec<FileDiff>,
-    /// What the last `get_diff` call returned: (path, start, end) in bytes of that file's diff.
-    pub last_range: Option<(String, usize, usize)>,
+    /// What the last `get_diff` call returned: (path, start, end) in bytes of each file's diff.
+    pub last_ranges: Vec<(String, usize, usize)>,
     /// How many tool calls ran.
     pub calls: usize,
     /// At most this much text goes back from one call (other than get_diff).
@@ -299,7 +383,7 @@ impl Tools {
         Tools {
             root: wt.canonicalize().unwrap_or_else(|_| wt.to_path_buf()),
             files,
-            last_range: None,
+            last_ranges: Vec::new(),
             calls: 0,
             max,
             page_max: max,
@@ -360,9 +444,13 @@ impl Tools {
         json!([
             f(
                 "get_diff",
-                "The PR's diff for one changed file (paths as in diffstat.txt). Long diffs come in pages: ask for page 2, 3, … until the last one.",
-                json!({"path": {"type": "string"}, "page": {"type": "integer", "description": "1-based, default 1"}}),
-                &["path"],
+                "The PR's diff for one or more changed files (paths as in diffstat.txt). Pass `paths` (array) to batch several small files into one call, or `path` + `page` for one file. Long diffs come in pages: ask for page 2, 3, … until the last one.",
+                json!({
+                    "path": {"type": "string", "description": "single changed file path"},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "several changed file paths to fetch together up to one page budget"},
+                    "page": {"type": "integer", "description": "1-based, default 1 (used with path)"}
+                }),
+                &[],
             ),
             f(
                 "read_file",
@@ -397,7 +485,7 @@ impl Tools {
     /// Run one tool call. Errors are returned as text for the model, never raised.
     pub fn call(&mut self, name: &str, args: &str) -> String {
         self.calls += 1;
-        self.last_range = None;
+        self.last_ranges.clear();
         let a: Value = if args.trim().is_empty() {
             json!({})
         } else {
@@ -409,7 +497,18 @@ impl Tools {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let n = |k: &str, d: u64| a[k].as_u64().unwrap_or(d);
         let out = match name {
-            "get_diff" => self.get_diff(&s("path"), n("page", 1) as usize),
+            "get_diff" => {
+                if let Some(paths) = a["paths"].as_array().filter(|list| !list.is_empty()) {
+                    let list: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+                    if list.len() == 1 && a["page"].as_u64().is_some() {
+                        self.get_diff(list[0], n("page", 1) as usize)
+                    } else {
+                        self.get_diffs(&list)
+                    }
+                } else {
+                    self.get_diff(&s("path"), n("page", 1) as usize)
+                }
+            }
             "read_file" => self.read_file(
                 &s("path"),
                 n("start_line", 1).max(1) as usize,
@@ -497,13 +596,87 @@ impl Tools {
             .get(page - 1)
             .ok_or_else(|| format!("{path:?} has {} page(s)", ps.len()))?;
         let start = text.as_ptr() as usize - f.text.as_ptr() as usize;
-        self.last_range = Some((f.path.clone(), start, start + text.len()));
+        self.last_ranges
+            .push((f.path.clone(), start, start + text.len()));
         let more = if page < ps.len() {
             format!(" Ask for page {} next.", page + 1)
         } else {
             String::new()
         };
         Ok(format!("[page {page}/{}.{more}]\n{text}", ps.len()))
+    }
+
+    /// Pack as many whole files from `paths` as fit into one `page_max` response without cutting any file's diff;
+    /// if the first file itself spans multiple pages, return its page 1 so the caller always makes progress.
+    fn get_diffs(&mut self, paths: &[&str]) -> Result<String, String> {
+        if paths.is_empty() {
+            return Err("provide `path` or a non-empty `paths` list".into());
+        }
+        let budget = self.page_max;
+        let mut out = String::new();
+        let mut omitted: Vec<String> = Vec::new();
+        let mut included_any = false;
+        let mut seen_req = BTreeSet::new();
+        for &raw in paths {
+            let want = raw.trim().trim_start_matches("./").replace('\\', "/");
+            if !seen_req.insert(want.clone()) {
+                continue;
+            }
+            let Some((path, text)) = self
+                .files
+                .iter()
+                .find(|f| f.path == want)
+                .map(|f| (f.path.clone(), f.text.clone()))
+            else {
+                let note = format!("[{raw:?} is not a changed file of this PR]\n");
+                if out.len() + note.len() + 128 <= budget {
+                    out.push_str(&note);
+                }
+                continue;
+            };
+            let ps = pages(&text, self.page_size());
+            if ps.len() > 1 {
+                if !included_any {
+                    return self.get_diff(&path, 1);
+                }
+                omitted.push(format!("{path} ({} pages)", ps.len()));
+                continue;
+            }
+            let chunk = format!("[{path} (page 1/1)]\n{text}");
+            let reserve_tail = 200;
+            if included_any && out.len() + chunk.len() + reserve_tail > budget {
+                omitted.push(path);
+                continue;
+            }
+            if !included_any && chunk.len() > budget {
+                return self.get_diff(&path, 1);
+            }
+            out.push_str(&chunk);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            self.last_ranges.push((path, 0, text.len()));
+            included_any = true;
+        }
+        if !omitted.is_empty() {
+            let list = omitted.join(", ");
+            let note = format!("[not included in this batch; fetch next: {list}]\n");
+            if out.len() + note.len() <= budget {
+                out.push_str(&note);
+            } else {
+                let short = format!(
+                    "[{} more file(s) did not fit in this batch; fetch them next]\n",
+                    omitted.len()
+                );
+                if out.len() + short.len() <= budget {
+                    out.push_str(&short);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("none of the requested paths are changed files of this PR".into());
+        }
+        Ok(out)
     }
 
     fn read_file(&self, path: &str, start: usize, max: usize) -> Result<String, String> {
@@ -1083,7 +1256,7 @@ c
                     "get_diff",
                     &json!({"path": "src/data.rs", "page": page}).to_string(),
                 );
-                ranges.extend(t.last_range.clone());
+                ranges.extend(t.last_ranges.clone());
                 assert!(
                     r.len() <= max && !r.contains("output cut"),
                     "{max}: page {page} is {} bytes",
@@ -1111,7 +1284,7 @@ c
         let (_d, mut t) = checkout();
         let mut ranges = vec![];
         let r = t.call("get_diff", &json!({"path": "src/a.rs"}).to_string());
-        ranges.extend(t.last_range.clone());
+        ranges.extend(t.last_ranges.clone());
         let n: usize = r[r.find('/').unwrap() + 1..r.find('.').unwrap()]
             .parse()
             .unwrap();
@@ -1121,7 +1294,7 @@ c
                 "get_diff",
                 &json!({"path": "src/a.rs", "page": page}).to_string(),
             );
-            ranges.extend(t.last_range.clone());
+            ranges.extend(t.last_ranges.clone());
         }
         // the same page twice does not make up for a missing one
         ranges.push(ranges[0].clone());
@@ -1134,11 +1307,11 @@ c
             &json!({"path": "src/a.rs", "page": n}).to_string(),
         );
         assert!(!r.contains("next"));
-        ranges.extend(t.last_range.clone());
+        ranges.extend(t.last_ranges.clone());
         assert!(covered(t.files(), &ranges).contains("src/a.rs"));
         // a list_dir in between leaves no range behind
         t.call("list_dir", "{}");
-        assert!(t.last_range.is_none());
+        assert!(t.last_ranges.is_empty());
         assert!(t
             .call("get_diff", &json!({"path": "nope.rs"}).to_string())
             .contains("not a changed file"));
@@ -1148,5 +1321,78 @@ c
                 &json!({"path": "src/a.rs", "page": 99}).to_string()
             )
             .starts_with("error:"));
+    }
+
+    #[test]
+    fn pack_prioritizes_risk_paths_before_regular_code_and_tests() {
+        let mk = |path: &str, len: usize| FileDiff {
+            path: path.into(),
+            text: "x".repeat(len),
+        };
+        let files = vec![
+            mk("crates/api/src/a_tests.rs", 30),
+            mk("crates/api/src/handler.rs", 30),
+            mk("crates/persistence/src/sql.rs", 30),
+            mk("migrations/202612040001_notify.sql", 30),
+            mk("Cargo.lock", 10),
+        ];
+        // Budget fits two 30-byte files plus the 10-byte lockfile: persistence & migrations win over handler & tests.
+        let p = pack(&files, 70);
+        assert_eq!(
+            p.included,
+            [
+                "crates/persistence/src/sql.rs",
+                "migrations/202612040001_notify.sql",
+                "Cargo.lock"
+            ]
+        );
+        assert_eq!(
+            p.left_out,
+            [
+                ("crates/api/src/handler.rs".to_string(), 30),
+                ("crates/api/src/a_tests.rs".to_string(), 30)
+            ]
+        );
+    }
+
+    #[test]
+    fn get_diff_batches_small_files_and_marks_only_returned_ones_covered() {
+        let d = tempfile::tempdir().unwrap();
+        let files = vec![
+            FileDiff {
+                path: "src/a.rs".into(),
+                text: "diff --git a/src/a.rs b/src/a.rs\n+a\n".into(),
+            },
+            FileDiff {
+                path: "src/b.rs".into(),
+                text: "diff --git a/src/b.rs b/src/b.rs\n+b\n".into(),
+            },
+            FileDiff {
+                path: "src/big.rs".into(),
+                text: format!(
+                    "diff --git a/src/big.rs b/src/big.rs\n{}",
+                    "+big line\n".repeat(3000)
+                ),
+            },
+        ];
+        let mut t = Tools::new(d.path(), files, RESULT_MAX);
+        let out = t.call(
+            "get_diff",
+            &json!({"paths": ["src/a.rs", "src/b.rs", "src/big.rs"]}).to_string(),
+        );
+        assert!(out.contains("+a\n") && out.contains("+b\n"));
+        assert!(out.contains("not included in this batch") && out.contains("src/big.rs"));
+        assert!(out.len() <= RESULT_MAX);
+        let cov = covered(t.files(), &t.last_ranges);
+        assert!(cov.contains("src/a.rs") && cov.contains("src/b.rs"));
+        assert!(!cov.contains("src/big.rs"));
+        // If the first requested file is multi-page, return its page 1 so the model always makes progress.
+        let p1 = t.call(
+            "get_diff",
+            &json!({"paths": ["src/big.rs", "src/a.rs"]}).to_string(),
+        );
+        assert!(p1.starts_with("[page 1/"), "{p1}");
+        assert_eq!(t.last_ranges.len(), 1);
+        assert_eq!(t.last_ranges[0].0, "src/big.rs");
     }
 }
