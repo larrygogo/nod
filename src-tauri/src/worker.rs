@@ -49,7 +49,10 @@ pub fn main(args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             crate::error!("{e:#}");
-            daemon::write_health("setup", Some(&format!("{e:#}")));
+            // A failed dry run must not replace the running daemon's heartbeat.
+            if args.first().is_some_and(|arg| arg == ARG_WORKER) {
+                daemon::write_health("setup", Some(&format!("{e:#}")));
+            }
             eprintln!("{e:#}");
             1
         }
@@ -66,7 +69,7 @@ fn run_worker(mut cfg: Config) -> Result<()> {
 fn dry_run(mut cfg: Config, pr: &str) -> Result<()> {
     cfg.dry_run = true;
     let (acc, repo, n) = resolve(&cfg, pr)?;
-    let mut engine = daemon::build_engine(cfg, &acc, Store::open(None, "dry-run")?)?;
+    let mut engine = daemon::build_engine(cfg, &acc, Store::open(None, "dry-run")?, false)?;
     engine.notifier = Arc::new(notify::NoNotify);
     let forge = engine.forge.clone();
     let p = forge.fetch_pr(&repo, n)?;

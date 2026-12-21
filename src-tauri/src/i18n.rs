@@ -1,5 +1,10 @@
 //! User-facing strings in Chinese and English. `t(lang, key)` then `.replace("{x}", ..)` via `tf`.
 
+pub const FORGE_ACCOUNT_FIX: (&str, &str) = (
+    "检查此账号的平台类型、ID 和地址",
+    "Check this account's type, ID and URL",
+);
+
 pub const UNKNOWN_ISSUER_FIX: (&str, &str) = (
     "请确认系统信任签发证书的根 CA，且服务器提供了完整的中间证书链。更新系统证书后请重启 Nod。",
     "Check that the system trusts the root CA and the server sends all intermediate certificates. Restart Nod after updating the system trust store.",

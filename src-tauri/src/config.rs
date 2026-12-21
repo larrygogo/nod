@@ -890,8 +890,51 @@ impl Config {
         Ok(())
     }
 
+    /// Saving and importing settings checks every account. At startup the daemon checks
+    /// each account separately, after validating the policy shared by all accounts.
     pub fn validate(self) -> Result<Self> {
-        let mut errs = vec![];
+        let errors = self
+            .forges
+            .iter()
+            .filter_map(|a| self.validate_account(a).err())
+            .map(|e| e.to_string())
+            .collect();
+        self.validate_settings(errors)
+    }
+
+    pub fn validate_shared(self) -> Result<Self> {
+        self.validate_settings(Vec::new())
+    }
+
+    pub fn validate_account(&self, a: &ForgeAccount) -> Result<()> {
+        // Accounts sharing an id would share credentials, queues and review history.
+        // Reject both, regardless of their order or whether one is disabled.
+        let valid_id = !a.id.is_empty()
+            && a.id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid_id || self.forges.iter().filter(|other| other.id == a.id).count() > 1 {
+            return Err(anyhow!(
+                "forges: id {:?} must be unique and made of letters, digits, - and _",
+                a.id
+            ));
+        }
+        if !FORGES.contains(&a.kind.as_str()) && !a.kind.starts_with("ext:") {
+            return Err(anyhow!("forges.{}: unknown kind {:?}", a.id, a.kind));
+        }
+        if a.kind == "gitea" && !http(&a.url) {
+            return Err(anyhow!("forges.{}: Gitea needs its web address", a.id));
+        }
+        if a.kind == "gitlab" && !valid_gitlab_url(&a.url) {
+            return Err(anyhow!("forges.{}: use the GitLab web root without credentials, query parameters or /api/v4", a.id));
+        }
+        if !a.url.is_empty() && !http(&a.url) && a.kind != "github" {
+            return Err(anyhow!("forges.{}: url must start with http(s)://", a.id));
+        }
+        Ok(())
+    }
+
+    fn validate_settings(self, mut errs: Vec<String>) -> Result<Self> {
         for r in &self.approve.always {
             let ok = (!r.repo.is_empty() || !r.author.is_empty())
                 && (r.repo.is_empty() || is_repo_pattern(&r.repo))
@@ -1016,30 +1059,6 @@ impl Config {
                     "review.per_repo: {:?} -> {:?} is not a repository pattern and engine",
                     rule.repo, rule.engine
                 ));
-            }
-        }
-        let mut ids = std::collections::HashSet::new();
-        for a in &self.forges {
-            let id_ok = !a.id.is_empty()
-                && a.id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            if !id_ok || !ids.insert(a.id.clone()) {
-                errs.push(format!(
-                    "forges: id {:?} must be unique and made of letters, digits, - and _",
-                    a.id
-                ));
-            }
-            if !FORGES.contains(&a.kind.as_str()) && !a.kind.starts_with("ext:") {
-                errs.push(format!("forges.{}: unknown kind {:?}", a.id, a.kind));
-            }
-            if a.kind == "gitea" && !http(&a.url) {
-                errs.push(format!("forges.{}: Gitea needs its web address", a.id));
-            }
-            if a.kind == "gitlab" && !valid_gitlab_url(&a.url) {
-                errs.push(format!("forges.{}: use the GitLab web root without credentials, query parameters or /api/v4", a.id));
-            } else if !a.url.is_empty() && !http(&a.url) && a.kind != "github" {
-                errs.push(format!("forges.{}: url must start with http(s)://", a.id));
             }
         }
         if !self.forges.is_empty() && !self.forges.iter().any(|a| a.enabled) {

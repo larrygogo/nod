@@ -11,6 +11,7 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Keep polling other code hosts if one saved account has an invalid address, conflicting ID or unsupported platform. The account check in Plugins reports the problem.
 - GitLab, Gitea and Gitee REST requests now trust private CAs installed in the system certificate store alongside the bundled public roots.
 
 ## [0.1.13] - 2026-12-21

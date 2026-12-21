@@ -734,29 +734,31 @@ pub fn workspace(cfg: &Config, account: &str, forge: Arc<dyn Forge>) -> Workspac
     }
 }
 
-/// Connect to one code-host account and put its engine together. Retries until the host answers.
-pub fn build_engine(cfg: Config, acc: &ForgeAccount, store: Store) -> Result<Engine> {
+/// Background accounts retry on startup. A one-off review reports the error to its caller
+/// immediately and never publishes a heartbeat on behalf of the background process.
+pub fn build_engine(
+    cfg: Config,
+    acc: &ForgeAccount,
+    store: Store,
+    retry_login: bool,
+) -> Result<Engine> {
     let forge: Arc<dyn Forge> = crate::forge::make(acc, &cfg)?;
     // The network may be down when the app starts (boot, resume, flaky link): keep trying instead of exiting.
     let mut delay = 10;
     let me = loop {
-        match forge.current_user() {
+        let err = match forge.current_user() {
             Ok(me) if !me.is_empty() => break me,
-            Ok(_) => {
-                warn!(
-                    "{}: the code host returned an empty login; retrying in {delay}s",
-                    acc.id
-                );
-                write_health(&acc.id, Some("the code host returned an empty login"));
-            }
-            Err(e) => {
-                warn!(
-                    "{}: cannot reach the code host yet ({e:#}); retrying in {delay}s",
-                    acc.id
-                );
-                write_health(&acc.id, Some(&format!("{e:#}")));
-            }
+            Ok(_) => anyhow!("the code host returned an empty login"),
+            Err(e) => e,
+        };
+        if !retry_login {
+            return Err(err);
         }
+        warn!(
+            "{}: cannot reach the code host yet ({err:#}); retrying in {delay}s",
+            acc.id
+        );
+        write_health(&acc.id, Some(&format!("{err:#}")));
         std::thread::sleep(Duration::from_secs(delay));
         delay = (delay * 2).min(300);
     };
@@ -807,7 +809,31 @@ fn start_shared_listener(
         .unwrap();
 }
 
+/// Check each enabled account before opening its store. Never turn a rejected explicit
+/// account list into an empty config, which would silently select the legacy GitHub account.
+fn poll_accounts(cfg: &Config) -> Result<Vec<ForgeAccount>> {
+    let mut accounts = Vec::new();
+    let mut errors = Vec::new();
+    for acc in cfg.accounts().into_iter().filter(|a| a.enabled) {
+        match cfg.validate_account(&acc) {
+            Ok(()) => accounts.push(acc),
+            Err(e) => {
+                warn!("skipping code host account: {e}");
+                errors.push(e.to_string());
+            }
+        }
+    }
+    if accounts.is_empty() {
+        return Err(anyhow!(
+            "invalid configuration: no usable code host account\n  - {}",
+            errors.join("\n  - ")
+        ));
+    }
+    Ok(accounts)
+}
+
 pub fn run(cfg: Config) -> Result<()> {
+    let accounts = poll_accounts(&cfg)?;
     let Some(_lock) = try_lock() else {
         return Err(anyhow!(
             "another Nod process is already reviewing (pid {})",
@@ -818,7 +844,6 @@ pub fn run(cfg: Config) -> Result<()> {
         paths::data_dir().join("daemon.pid"),
         std::process::id().to_string(),
     )?;
-    let accounts: Vec<ForgeAccount> = cfg.accounts().into_iter().filter(|a| a.enabled).collect();
     let daemons: Arc<Mutex<Vec<Arc<Daemon>>>> = Arc::new(Mutex::new(vec![]));
     let listener = notify::make(&cfg, "");
     if listener.supports_actions() {
@@ -831,7 +856,7 @@ pub fn run(cfg: Config) -> Result<()> {
             .name(format!("account-{}", acc.id))
             .spawn(move || {
                 let started = (|| -> Result<Arc<Daemon>> {
-                    let engine = build_engine(cfg, &acc, Store::open(None, &acc.id)?)?;
+                    let engine = build_engine(cfg, &acc, Store::open(None, &acc.id)?, true)?;
                     info!(
                         "daemon started pid={} account={} ({}) user={} channels={:?}",
                         std::process::id(),
@@ -863,6 +888,75 @@ pub fn run(cfg: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(id: &str, kind: &str) -> ForgeAccount {
+        ForgeAccount {
+            id: id.into(),
+            kind: kind.into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn invalid_or_unsupported_hosts_do_not_block_github() {
+        let github = account("github", "github");
+        let mut bad_url = account("work", "gitlab");
+        bad_url.url = "https://host/api/v4".into();
+        let mut disabled = account("off", "unknown");
+        disabled.enabled = false;
+        let cfg = Config {
+            forges: vec![
+                bad_url,
+                github.clone(),
+                account("other", "future"),
+                disabled,
+            ],
+            ..Default::default()
+        };
+        let saved = crate::config::dumps(&cfg);
+        let errors = cfg.clone().validate().unwrap_err().to_string();
+        assert!(errors.contains("forges.work") && errors.contains("forges.other"));
+        let runtime = crate::config::parse(&saved)
+            .unwrap()
+            .validate_shared()
+            .unwrap();
+        assert_eq!(poll_accounts(&runtime).unwrap(), [github]);
+        assert_eq!(runtime.forges, cfg.forges);
+        assert!(crate::forge::make(&runtime.forges[0], &runtime).is_err());
+    }
+
+    #[test]
+    fn invalid_github_and_colliding_ids_do_not_block_gitlab() {
+        let gitlab = account("work", "gitlab");
+        let mut cfg = Config {
+            forges: vec![
+                account("bad id", "github"),
+                account("shared", "github"),
+                account("shared", "gitlab"),
+                gitlab.clone(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(poll_accounts(&cfg).unwrap(), [gitlab]);
+        cfg.approve.mode = "invalid".into();
+        assert!(cfg
+            .validate_shared()
+            .unwrap_err()
+            .to_string()
+            .contains("approve.mode"));
+    }
+
+    #[test]
+    fn only_legacy_configs_default_to_github() {
+        let mut cfg = Config::default();
+        assert_eq!(poll_accounts(&cfg).unwrap(), [account("github", "github")]);
+        cfg.forges = vec![account("unsupported", "future")];
+        let e = poll_accounts(&cfg).unwrap_err().to_string();
+        assert!(e.contains("forges.unsupported") && e.contains("unknown kind"));
+        cfg.forges[0].enabled = false;
+        assert!(cfg.validate_shared().is_err());
+    }
 
     #[test]
     fn a_handed_over_pr_wakes_the_poll_once() {
