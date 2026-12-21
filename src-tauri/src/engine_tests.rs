@@ -46,6 +46,7 @@ struct World {
     checkout_delay_ms: u64,
     /// Opt in to real checkout and ref validation against a local repository.
     git_root: Option<PathBuf>,
+    context: Option<PathBuf>,
     /// What each checkout was asked to build on (the commit the last review looked at).
     since: Vec<Option<String>>,
     claude_proc: bool,
@@ -232,7 +233,10 @@ impl Reviewer for Fake {
         }
         let d = self.w().checkout_delay_ms;
         thread::sleep(Duration::from_millis(d));
-        Ok(("wt".into(), "ctx".into()))
+        Ok((
+            "wt".into(),
+            self.w().context.clone().unwrap_or_else(|| "ctx".into()),
+        ))
     }
     fn ask(
         &self,
@@ -697,6 +701,52 @@ fn clean_pr_is_approved_and_remembered() {
             .contains("规则全部通过"),
         "says why it approved"
     );
+}
+
+#[test]
+fn full_review_keeps_legacy_issues_but_excludes_known_target_mismatches() {
+    for (branch, base, expect_history) in [
+        ("", "", true),
+        ("main", "", true),
+        ("", "current", true),
+        ("main", "current", true),
+        ("release", "", false),
+        ("main", "different", false),
+    ] {
+        let (f, en, dir) = setup();
+        let ctx = dir.path().join("ctx");
+        std::fs::create_dir(&ctx).unwrap();
+        std::fs::write(ctx.join("merge_base.txt"), "current").unwrap();
+        f.w().context = Some(ctx.clone());
+        f.w().merge_base = "current".into();
+        let mut previous = bad().findings;
+        previous[0].issue_id = "previous-1".into();
+        en.store.with("o/r#1", |e| {
+            e.push_round(Round {
+                sha: "older".into(),
+                base_ref: branch.into(),
+                merge_base: base.into(),
+                summary: "previous review".into(),
+                findings: previous,
+                ..Default::default()
+            });
+        });
+        en.review_one(&f.pr());
+        let entry = e(&en);
+        assert_eq!(entry.status, "posted", "{:?}", entry.error);
+        let round = entry.rounds.last().unwrap();
+        assert!(round.since.is_empty());
+        let prompt =
+            crate::review::build_prompt_with(&en.cfg, &f.pr(), &ctx, "", "GitHub", "", true);
+        assert_eq!(prompt.contains("issue_id=previous-1"), expect_history);
+        assert!(!prompt.contains("incremental.patch"));
+        assert_eq!(round.findings[0].issue_id == "previous-1", expect_history);
+        assert_eq!(
+            round.findings[0].status,
+            if expect_history { "still_open" } else { "new" }
+        );
+        assert_eq!(f.w().posts, ["COMMENT"]);
+    }
 }
 
 #[test]

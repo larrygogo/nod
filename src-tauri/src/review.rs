@@ -274,6 +274,12 @@ impl Previous {
         serde_json::from_str(&std::fs::read_to_string(ctx.join(PREVIOUS)).ok()?).ok()
     }
 
+    pub(crate) fn issue_ids(ctx: &Path) -> std::collections::HashSet<String> {
+        Self::history(ctx)
+            .map(|p| p.findings.iter().map(Finding::identity).collect())
+            .unwrap_or_default()
+    }
+
     /// The files whose change since the last review is in `incremental.patch`.
     pub fn changed_files(ctx: &Path) -> Vec<String> {
         std::fs::read_to_string(ctx.join(INCREMENTAL_FILES))

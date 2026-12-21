@@ -41,6 +41,13 @@ fn rejected_defaults() -> &'static Mutex<std::collections::HashSet<ParameterScop
     CACHE.get_or_init(Default::default)
 }
 
+// A protocol restriction needs a settings change. Never redirect a saved
+// credential or the review payload to an address supplied in an error.
+fn requires_native_gemini(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("restricted to native agy harness protocols") && text.contains("/v1beta")
+}
+
 fn rejects_tools(text: &str) -> bool {
     let text = text.to_lowercase();
     let message = serde_json::from_str::<Value>(&text).unwrap_or_default();
@@ -1763,6 +1770,12 @@ fn converse(
             Ok(v) => v,
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
+                if code == 400 && requires_native_gemini(&text) {
+                    bail!(
+                        "HTTP {code} · {}",
+                        crate::i18n::t(&cfg.language, "api.native_gemini")
+                    );
+                }
                 if too_long(code, &text) {
                     t.narrow(after_refusal(&text, sent), &key)?;
                     retry("context_limit");
@@ -2215,6 +2228,7 @@ impl Api {
         });
         let total_limit = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
         let mut already_covered = covered_before;
+        let history_ids = crate::review::Previous::issue_ids(ctx);
         let mut prior_findings: Vec<crate::review::Finding> = Vec::new();
         let mut outcomes: Vec<(String, Outcome)> = Vec::new();
         let mut extra_unable: Option<String> = None;
@@ -2266,7 +2280,12 @@ impl Api {
                 Some(deadline),
                 files,
             ) {
-                Ok(Ended::Done(o)) => {
+                Ok(Ended::Done(mut o)) => {
+                    // Two batches may both number their first new issue "1".
+                    // Discard untrusted IDs before grouping by ID can lose a finding.
+                    for f in &mut o.verdict.findings {
+                        f.normalize_open_id(&history_ids);
+                    }
                     already_covered.extend(o.seen.iter().cloned());
                     prior_findings.extend(o.verdict.findings.iter().cloned());
                     outcomes.push((label, *o));
@@ -2635,6 +2654,34 @@ mod tests {
     }
 
     const ROUTE: &str = "POST /v1/chat/completions";
+
+    #[test]
+    fn native_gemini_restriction_explains_the_protocol_without_redirecting_or_echoing_secrets() {
+        let rejected = json!({"error":{"message":
+            "antigravity account pool is restricted to native AGY harness protocols (/v1beta and /v1internal:*); cross-protocol requests are disabled. sk-test"
+        }}).to_string();
+        let f = fake::serve(vec![
+            (ROUTE, 400, rejected.clone()),
+            (ROUTE, 400, rejected),
+            (ROUTE, 400, "bad model".into()),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let mut cfg = config(&f.url, 0);
+        for lang in ["en", "zh-CN"] {
+            cfg.language = lang.into();
+            let err = Api
+                .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("HTTP 400") && message.contains("Google GenAI"));
+            assert!(message.contains("/v1beta") && !message.contains("sk-test"));
+        }
+        let generic = Api
+            .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(generic.to_string().contains("bad model"));
+        assert_eq!(bodies(&f).len(), 3);
+    }
 
     #[test]
     fn router_rechecks_in_a_fresh_context_and_honours_the_switch() {
@@ -4378,6 +4425,8 @@ approve_recommended: {} unable: {:?}",
         let finding_verdict = json!({
             "summary": "checked migrations",
             "findings": [{
+                "issue_id": "1",
+                "status": "new",
                 "severity": "medium",
                 "path": "migrations/m00.sql",
                 "line": 1,
@@ -4390,11 +4439,16 @@ approve_recommended: {} unable: {:?}",
             "unable_reason": ""
         })
         .to_string();
+        let second_verdict = finding_verdict
+            .replace("migrations/m00.sql", "crates/api/src/a00.rs")
+            .replace("missing index", "invalid response");
         // Plan creates 3 module batches at 512 KB window (each module ~400 KB > ~300 KB batch budget or 3 batches).
         let responses: Vec<(&str, u16, String)> = (0..12)
             .map(|i| {
                 if i == 0 {
                     (ROUTE, 200, reply(&finding_verdict))
+                } else if i == 1 {
+                    (ROUTE, 200, reply(&second_verdict))
                 } else {
                     (ROUTE, 200, reply(&verdict(true)))
                 }
@@ -4424,10 +4478,11 @@ approve_recommended: {} unable: {:?}",
         // Later batch carries prior finding notes so the model avoids duplicates.
         let second_prompt = sent[1]["messages"][1]["content"].as_str().unwrap();
         assert!(second_prompt.contains("missing index"), "{second_prompt}");
-        // Merged verdict has full coverage across all 24 files, zero unseen, and retains the finding.
+        // Both batches numbered their finding "1". Neither may erase the other.
         assert!(v.meta.unseen.is_empty(), "unseen={:?}", v.meta.unseen);
-        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.findings.len(), 2);
         assert_eq!(v.findings[0].path, "migrations/m00.sql");
+        assert_eq!(v.findings[1].path, "crates/api/src/a00.rs");
         assert!(!v.approve_recommended);
     }
 

@@ -45,6 +45,24 @@ impl Finding {
         let digest = Sha256::digest(format!("{path}\0{title}\0{}", self.line));
         format!("{digest:x}")[..16].to_owned()
     }
+
+    /// Only IDs from the supplied history can identify a finding across reviews
+    /// or batches. Models sometimes number new findings or copy discussion IDs.
+    pub(crate) fn normalize_open_id(&mut self, ids: &HashSet<String>) {
+        if !ids.contains(self.issue_id.trim()) {
+            self.issue_id.clear();
+        } else if self.issue_id.trim() != self.issue_id {
+            self.issue_id = self.issue_id.trim().to_owned();
+        }
+        if ids.is_empty()
+            && matches!(
+                self.status.as_str(),
+                "still_open" | "partially_fixed" | "disputed"
+            )
+        {
+            self.status = "new".into();
+        }
+    }
 }
 
 /// Check the entire transition before the verdict can reach approval or publication.
@@ -74,6 +92,7 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
     }
     let mut active = HashSet::new();
     for f in &mut v.findings {
+        f.normalize_open_id(&ids);
         let mut matches = previous.iter().filter(|old| old.subject() == f.subject());
         let first = matches.next();
         let exact = first.filter(|_| matches.next().is_none());
@@ -81,11 +100,8 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
             if let Some(old) = exact {
                 f.issue_id = old.identity();
             }
-        } else {
-            ensure!(ids.contains(&f.issue_id), "unknown previous issue");
-            if let Some(old) = exact {
-                ensure!(old.identity() == f.issue_id, "conflicting issue IDs");
-            }
+        } else if let Some(old) = exact {
+            ensure!(old.identity() == f.issue_id, "conflicting issue IDs");
         }
         let id = f.identity();
         ensure!(active.insert(id.clone()), "duplicate finding");
@@ -154,6 +170,58 @@ mod tests {
         tests::{clean, finding},
         Resolution,
     };
+
+    #[test]
+    fn without_history_open_findings_get_local_ids_and_still_block_approval() {
+        for status in ["new", "", "still_open", "partially_fixed", "disputed"] {
+            let mut v = clean();
+            let mut f = finding("high", true, 8);
+            let id = f.identity();
+            f.issue_id = "discussion-123".into();
+            f.status = status.into();
+            v.findings.push(f);
+            reconcile(&mut v, &[], false, true).unwrap();
+            assert_eq!(v.findings[0].issue_id, id);
+            assert_eq!(v.findings[0].status, "new");
+            assert!(crate::review::blocks_approval(&v.findings[0]));
+        }
+    }
+
+    #[test]
+    fn corrects_a_stray_id_only_when_the_previous_issue_is_unambiguous() {
+        let old = [finding("medium", true, 12)];
+        let mut v = clean();
+        let mut open = finding("medium", true, 20);
+        open.issue_id = "mistyped".into();
+        open.status = "partially_fixed".into();
+        let mut new = finding("high", true, 30);
+        new.title = "another problem".into();
+        let new_id = new.identity();
+        new.issue_id = "model-generated".into();
+        new.status = "new".into();
+        v.findings = vec![open, new];
+        reconcile(&mut v, &old, false, true).unwrap();
+        assert_eq!(v.findings[0].issue_id, old[0].identity());
+        assert_eq!(v.findings[0].status, "partially_fixed");
+        assert_eq!(v.findings[1].issue_id, new_id);
+        assert_eq!(v.findings[1].status, "new");
+        v.findings[0].issue_id = "mistyped".into();
+        v.findings[0].title = "unrelated".into();
+        assert!(reconcile(&mut v, &old, false, true).is_err());
+        v.findings[0].status = "new".into();
+        assert!(reconcile(&mut v, &old, false, true).is_err());
+    }
+
+    #[test]
+    fn a_recognized_id_cannot_override_a_different_unique_match() {
+        let mut old = [finding("medium", true, 12), finding("medium", true, 20)];
+        old[1].title = "another problem".into();
+        let mut v = clean();
+        v.findings = old.to_vec();
+        v.findings[0].issue_id = old[1].identity();
+        v.findings[1].issue_id = old[0].identity();
+        assert!(reconcile(&mut v, &old, false, true).is_err());
+    }
 
     #[test]
     fn moved_issue_keeps_identity_and_cannot_also_be_fixed() {
