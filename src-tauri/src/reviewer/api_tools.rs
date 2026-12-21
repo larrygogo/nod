@@ -31,7 +31,7 @@ pub struct FileDiff {
 }
 
 /// Changes that rarely need a reviewer's eyes and are often huge: lock files, minified bundles, source maps,
-/// snapshots. They go last into the message; not seeing them does not hold an approval (it is listed).
+/// snapshots. They go last into the message and still require complete coverage.
 pub fn is_low_value(path: &str) -> bool {
     let p = path.replace('\\', "/").to_lowercase();
     let name = p.rsplit('/').next().unwrap_or(&p);
@@ -66,14 +66,6 @@ pub fn opaque_section(text: &str) -> bool {
         (l.starts_with("Binary files ") && l.ends_with(" differ")) || l == "GIT binary patch"
     })
 }
-
-/// Extensions of files that are binary by nature: their changes cannot be reviewed as text by any engine.
-const BINARY_EXT: [&str; 44] = [
-    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tif", "tiff", "avif", "heic", "psd", "pdf",
-    "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "war", "woff", "woff2", "ttf", "otf",
-    "eot", "mp3", "mp4", "mov", "avi", "wav", "ogg", "webm", "flac", "exe", "dll", "so", "dylib",
-    "class", "pyc", "wasm", "sqlite", "db",
-];
 
 /// A path as git prints it: `"a/\344\270\255.rs"` (quoted, octal escapes) or plain.
 fn unquote(s: &str) -> String {
@@ -114,6 +106,9 @@ fn unquote(s: &str) -> String {
 fn section_path(section: &str) -> String {
     let mut old = None;
     for l in section.lines().take(12) {
+        if l.starts_with("@@") {
+            break;
+        }
         if let Some(p) = l.strip_prefix("+++ ") {
             if p != "/dev/null" {
                 let p = unquote(p.trim_end());
@@ -159,17 +154,20 @@ pub fn split_diff(patch: &str) -> Vec<FileDiff> {
         }
         pos += l.len();
     }
-    let mut out = vec![];
+    let mut out: Vec<FileDiff> = vec![];
+    let mut positions = HashMap::new();
     for (i, &s) in starts.iter().enumerate() {
         let e = starts.get(i + 1).copied().unwrap_or(patch.len());
         let text = &patch[s..e];
         let path = section_path(text);
-        match out.iter_mut().find(|f: &&mut FileDiff| f.path == path) {
-            Some(f) => f.text.push_str(text),
-            None => out.push(FileDiff {
+        let index = *positions.entry(path.clone()).or_insert(out.len());
+        if let Some(f) = out.get_mut(index) {
+            f.text.push_str(text);
+        } else {
+            out.push(FileDiff {
                 path,
                 text: text.to_string(),
-            }),
+            });
         }
     }
     out
@@ -410,21 +408,6 @@ impl Tools {
     /// The size of one `get_diff` page: what is left of `max` after the page header.
     fn page_size(&self) -> usize {
         self.page_max.saturating_sub(100).max(512)
-    }
-
-    /// For a file git showed no changes of ([`opaque_section`]): whether it is really binary (a binary extension, and
-    /// binary content or gone from the checkout), so not seeing it is fine; anything else may be source code the PR
-    /// hid from the diff.
-    pub fn really_binary(&self, path: &str) -> bool {
-        let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-        if !path.contains('.') || !BINARY_EXT.contains(&ext.as_str()) {
-            return false;
-        }
-        match self.inside(&self.root.join(path)) {
-            Some(full) => fs::read(full).map_or(true, |b| binary(&b)),
-            // deleted (or not a plain path): judged by the extension alone
-            None => !self.root.join(path).exists(),
-        }
     }
 
     /// The diff, one piece per changed file.

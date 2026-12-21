@@ -246,6 +246,7 @@ impl Engine for Kimi {
         let exe = which(&cfg.review.kimi.exe)
             .ok_or_else(|| anyhow!("Kimi Code ({:?}) not found on PATH", cfg.review.kimi.exe))?;
         let exe = exe.to_string_lossy().to_string();
+        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
@@ -307,6 +308,7 @@ impl Engine for Kimi {
             v.meta.cached_tokens = Some(cached);
             v.meta.output_tokens = Some(output);
         }
+        input.verify(&mut v)?;
         Ok(v)
     }
 }

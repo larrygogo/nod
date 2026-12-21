@@ -163,6 +163,7 @@ impl Engine for Antigravity {
             )
         })?;
         let exe = exe.to_string_lossy().to_string();
+        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
@@ -220,6 +221,7 @@ impl Engine for Antigravity {
         v.meta.model = cfg.review.antigravity.model.clone();
         v.meta.engine = "antigravity".into();
         v.meta.no_approve = !cfg.review.antigravity.allow_approve;
+        input.verify(&mut v)?;
         Ok(v)
     }
 }

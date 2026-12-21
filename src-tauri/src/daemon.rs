@@ -143,7 +143,7 @@ impl Daemon {
     pub(crate) fn enqueue_new(&self, pr: Pr) -> bool {
         let key = pr.key();
         self.enqueue_if(pr.clone(), |e| {
-            let same = e.sha == pr.head;
+            let same = e.matches_pr(&pr);
             !(same
                 && (crate::engine::DONE_FOR_SHA.contains(&e.status.as_str())
                     || e.waiting()
@@ -159,25 +159,16 @@ impl Daemon {
                 return (false, None);
             }
             // A review of an older commit still running would be thrown away when it ends: stop it now.
-            let superseded = (e.status == "reviewing" && e.sha != pr.head)
+            let superseded = (e.status == "reviewing" && !e.matches_pr(&pr))
                 .then(|| self.store().run_key(&key, &e.sha));
-            if e.sha != pr.head {
-                e.verdict = None;
-                e.verdict_sha.clear();
-                e.note = None;
-                e.aborted = false;
-                e.aborted_review = false;
-                e.action_msg.clear();
-                e.attempts = 0;
-                e.post_attempts = 0;
-                e.waits = 0;
-                e.error = None;
+            if !e.matches_pr(&pr) || e.status == "stale" {
+                e.reset_for_rereview();
                 e.reviewed_at = 0.0;
-                e.event = None;
-                e.reasons.clear();
                 e.direct_busy = false;
             }
             e.sha = pr.head.clone();
+            e.base_ref = pr.base.clone();
+            e.base_sha = pr.base_sha.clone();
             e.status = "queued".into();
             e.retry_at = 0.0;
             e.queued_at = now();
@@ -202,7 +193,7 @@ impl Daemon {
         let key = pr.key();
         let _busy = self.hold(&key);
         let go = self.store().with(&key, |e| {
-            if e.status != "queued" || e.sha != pr.head {
+            if e.status != "queued" || !e.matches_pr(pr) {
                 return false; // approved directly or superseded while waiting
             }
             e.status = "reviewing".into();
@@ -420,7 +411,11 @@ impl Daemon {
                     self.store().with(&pr.key(), |e| e.reset_for_retry());
                     e.reset_for_retry();
                 }
-                if !pr.draft && !(e.sha == pr.head && (e.status != "retry" || e.waiting())) {
+                if !pr.draft
+                    && !(e.matches_pr(&pr)
+                        && e.status != "stale"
+                        && (e.status != "retry" || e.waiting()))
+                {
                     todo.push(pr);
                 }
             }

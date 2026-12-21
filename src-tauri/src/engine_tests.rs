@@ -49,6 +49,10 @@ struct World {
     verdict: Option<Verdict>,
     prior_failure: Option<crate::reviewer::Failed>,
     pr_head: String,
+    pr_base: String,
+    pr_base_sha: String,
+    retarget_during_ci: bool,
+    merge_base: String,
     pr_author: String,
     pr_draft: bool,
     pr_state: String,
@@ -58,6 +62,7 @@ struct World {
     dismissed: Vec<u64>,
     updates: Vec<(String, String)>,
     claude_fail: bool,
+    incomplete: bool,
     /// The engine's error when `claude_fail` (default "boom").
     fail_msg: String,
 }
@@ -79,7 +84,8 @@ impl Fake {
             author: w.pr_author.clone(),
             url: "u".into(),
             head: w.pr_head.clone(),
-            base: "main".into(),
+            base: w.pr_base.clone(),
+            base_sha: w.pr_base_sha.clone(),
             draft: w.pr_draft,
             state: if w.pr_state.is_empty() {
                 "open".into()
@@ -110,7 +116,11 @@ impl Forge for Fake {
         Ok(self.w().requested.clone())
     }
     fn ci_state(&self, _: &Pr) -> Result<String> {
-        Ok(self.w().ci.clone())
+        let mut w = self.w();
+        if w.retarget_during_ci {
+            w.pr_base = "release".into();
+        }
+        Ok(w.ci.clone())
     }
     fn pr_status(&self, _: &str, _: u64) -> Result<PrStatus> {
         let p = self.pr();
@@ -173,6 +183,10 @@ impl Forge for Fake {
 }
 
 impl Reviewer for Fake {
+    fn current_merge_base(&self, _: &Pr) -> Result<String> {
+        Ok(self.w().merge_base.clone())
+    }
+
     fn checkout(
         &self,
         _: &Pr,
@@ -197,6 +211,11 @@ impl Reviewer for Fake {
             let w = self.w();
             (w.claude_proc, w.claude_fail, w.fail_msg.clone())
         };
+        if self.w().incomplete {
+            bail!(crate::reviewer::CoverageFailure(
+                "missing review markers".into()
+            ));
+        }
         if fail {
             bail!("{}", if msg.is_empty() { "boom" } else { &msg });
         }
@@ -279,6 +298,7 @@ fn setup() -> (Fake, Arc<Engine>, tempfile::TempDir) {
     let f = Fake(Arc::new(Mutex::new(World {
         post_delay_ms: 50,
         pr_head: HEAD.into(),
+        pr_base: "main".into(),
         pr_author: "alice".into(),
         ci: "success".into(),
         verdict: Some(bad()),
@@ -1335,6 +1355,12 @@ fn awaiting_ci_and_click_do_not_interleave() {
     let (f, en, _d) = setup();
     en.store.with("o/r#1", |e| {
         e.sha = HEAD.into();
+        e.base_ref = "main".into();
+        e.push_round(Round {
+            sha: HEAD.into(),
+            base_ref: "main".into(),
+            ..Default::default()
+        });
         e.status = "awaiting_ci".into();
         e.verdict = Some(bad());
         e.reviewed_at = util::now() - 30.0;
@@ -1431,6 +1457,7 @@ fn restart_with_verdict(en: &Engine, dir: &tempfile::TempDir, verdict: Verdict) 
         e.sha = HEAD.into();
         e.verdict_sha = HEAD.into();
         e.verdict = Some(verdict);
+        e.base_ref = "main".into();
         e.status = "reviewed".into();
         e.reviewed_at = util::now();
         e.attempts = 1;
@@ -2004,4 +2031,127 @@ fn an_old_record_keeps_updating_its_feishu_card() {
     ] {
         assert!(raw.get(old).is_none(), "{old} is still on the record");
     }
+}
+
+#[test]
+fn retarget_while_waiting_for_ci_discards_old_verdict_and_requeues_same_head() {
+    let (f, en, dir) = setup();
+    f.w().ci = "pending".into();
+    f.w().pr_base = "release".into();
+    f.w().verdict = Some(minor());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "awaiting_ci");
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    f.w().pr_base = "main".into();
+    f.w().ci = "success".into();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    d.poll_once().unwrap();
+    let queued = e(&d.engine);
+    assert_eq!(queued.status, "queued");
+    assert_eq!(queued.base_ref, "main");
+    assert!(queued.verdict.is_none() && queued.comment_sha.is_empty());
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    f.w().verdict = Some(bad());
+    d.work_one(&f.pr());
+    assert_eq!(f.w().posts, ["COMMENT", "COMMENT"]);
+    assert_eq!(f.w().since, vec![None, None]);
+}
+
+#[test]
+fn retarget_after_post_and_before_worker_start_is_a_new_review() {
+    let (f, en, dir) = setup();
+    en.review_one(&f.pr());
+    let old = f.pr();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    f.w().pr_base = "maintenance".into();
+    let todo = en.collect_todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert!(d.enqueue_new(todo[0].clone()));
+    d.work_one(&old);
+    assert_eq!(e(&en).status, "queued");
+    d.work_one(&todo[0]);
+    assert_eq!(f.w().posts, ["COMMENT", "COMMENT"]);
+}
+
+#[test]
+fn base_tip_change_only_invalidates_a_different_merge_base() {
+    for changed in [false, true] {
+        let (f, en, _dir) = setup();
+        f.w().pr_base_sha = "old".into();
+        f.w().ci = "pending".into();
+        f.w().verdict = Some(clean());
+        en.review_one(&f.pr());
+        f.w().pr_base_sha = "new".into();
+        if changed {
+            f.w().merge_base = "new-ancestor".into();
+        }
+        f.w().ci = "success".into();
+        en.finish_safe("o/r#1");
+        if changed {
+            assert!(f.w().posts.is_empty());
+            assert_eq!(e(&en).status, "stale");
+            assert_eq!(en.collect_todo().unwrap().len(), 1);
+        } else {
+            assert_eq!(f.w().posts, ["APPROVE"]);
+            assert!(en.collect_todo().unwrap().is_empty());
+            f.w().pr_base_sha = "newer".into();
+            f.w().merge_base = "another-ancestor".into();
+            assert_eq!(en.collect_todo().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn saved_verdict_without_target_cannot_approve_after_restart() {
+    let (f, en, dir) = setup();
+    let d = restart_with_verdict(&en, &dir, clean());
+    d.engine.store.with("o/r#1", |e| e.base_ref.clear());
+    d.poll_once().unwrap();
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&d.engine).status, "queued");
+}
+
+#[test]
+fn manual_coverage_keeps_text_findings_without_approval_or_retry() {
+    let (f, en, _dir) = setup();
+    let mut v = minor();
+    v.meta.unseen = vec!["logo.png".into()];
+    v.unable_reason = "Check logo.png manually".into();
+    f.w().verdict = Some(v);
+    f.w().requested = vec![("o/r".into(), 1)];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert!(f.w().posts.is_empty());
+    assert_eq!(entry.status, "failed");
+    assert!(entry.error.as_ref().unwrap().contains("logo.png"));
+    assert_eq!(entry.rounds[0].findings.len(), 1);
+    assert!(entry.reviewed_before("new").is_none());
+    assert!(en.collect_todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_known_coverage_failure_cannot_be_approved_as_an_engine_outage() {
+    let (f, en, _dir) = setup();
+    let en = with_cfg(&en, |c| {
+        c.review.max_attempts = 1;
+        c.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    f.w().incomplete = true;
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&en).status, "failed");
+}
+
+#[test]
+fn retarget_during_ci_query_blocks_publication() {
+    let (f, en, _dir) = setup();
+    f.w().verdict = Some(clean());
+    f.w().retarget_during_ci = true;
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&en).status, "stale");
+    assert_eq!(en.collect_todo().unwrap()[0].base, "release");
 }

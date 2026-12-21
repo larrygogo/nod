@@ -104,8 +104,11 @@ pub struct Meta {
     pub since: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Verdict {
+    /// Read markers from file-based reviewers, consumed before storing a verdict.
+    #[serde(default, skip_serializing)]
+    pub coverage: Vec<String>,
     #[serde(default)]
     pub resolved: Vec<Resolution>,
     pub summary: String,
@@ -132,6 +135,8 @@ pub use lifecycle::reconcile;
 pub fn validate_verdict(v: &Value) -> Result<Verdict> {
     let mut verdict: Verdict =
         serde_json::from_value(v.clone()).map_err(|e| anyhow!("malformed verdict: {e}"))?;
+    // Metadata, including coverage, is always populated by the adapter.
+    verdict.meta = Meta::default();
     for f in &mut verdict.findings {
         // "High" and " high" mean high; anything else is still refused
         f.severity = f.severity.trim().to_lowercase();
@@ -213,6 +218,7 @@ pub struct Previous {
 /// Files in the context directory of a review that builds on the last one: the change since its commit, the files
 /// that change touches, and the last review itself.
 pub const INCREMENTAL_PATCH: &str = "incremental.patch";
+pub(crate) const RECHECK: &str = "recheck.md";
 pub const INCREMENTAL_FILES: &str = "incremental_files.txt";
 const PREVIOUS: &str = "previous.json";
 
@@ -351,7 +357,14 @@ pub fn build_prompt(
     tools: &str,
 ) -> String {
     let mut prompt = build_prompt_with(cfg, pr, ctx, discussion, platform, tools, true);
-    prompt.push_str(&checks::from_context(ctx, cfg.language == "en"));
+    if !ctx.join(RECHECK).is_file() {
+        prompt.push_str(&checks::from_context(ctx, cfg.language == "en"));
+    }
+    prompt.push_str(if cfg.language == "en" {
+        "\nRead the entire review-input.patch in the context directory, including on follow-up reviews. This is the complete diff with [NOD-READ ...] markers after every file and long section. Review each section before recording its marker. Return all marker values exactly once as strings in coverage, without the brackets or NOD-READ prefix. Do not search for markers separately. For binary changes review the metadata and flag the need for manual inspection.\n"
+    } else {
+        "\n必须逐段读完审查目录中的 review-input.patch，复审时也一样。这个文件是完整 diff，每个文件和长片段后有 [NOD-READ ...] 标记。审完每段后记录对应标记，不要单独搜索标记。将所有标记值各一次放入 coverage 字符串数组，去掉括号和 NOD-READ 前缀。二进制变更检查元数据并注明需要人工核对。\n"
+    });
     prompt
 }
 
@@ -394,6 +407,9 @@ pub fn build_prompt_with(
     ];
     let mut p = fill(tpl, &values);
     let dir = Path::new(ctx.as_ref());
+    if let Ok(task) = std::fs::read_to_string(dir.join(RECHECK)) {
+        p.push_str(&task);
+    }
     if let Some(prev) = Previous::read(dir).filter(|_| incremental) {
         let changed = Previous::changed_files(Path::new(ctx.as_ref()));
         let head = if lang == "en" {
@@ -460,7 +476,7 @@ pub fn decide(
     ci: &str,
     me: &str,
 ) -> (&'static str, Vec<String>) {
-    if always_approve(cfg, pr, me) {
+    if v.meta.unseen.is_empty() && v.meta.unseen_minor.is_empty() && always_approve(cfg, pr, me) {
         return ("APPROVE", vec![]);
     }
     let mut r: Vec<String> = vec![];
@@ -785,6 +801,7 @@ pub mod tests {
             url: "u".into(),
             head: "abc".into(),
             base: "main".into(),
+            base_sha: String::new(),
             draft: false,
             state: "open".into(),
             body: String::new(),
@@ -805,6 +822,7 @@ pub mod tests {
     }
     pub fn clean() -> Verdict {
         Verdict {
+            coverage: vec![],
             resolved: vec![],
             summary: "ok".into(),
             findings: vec![],

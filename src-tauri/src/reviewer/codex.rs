@@ -119,6 +119,7 @@ impl Engine for Codex {
         let out = ctx.join("verdict.json");
         fs::write(&schema, SCHEMA)?;
         let _ = fs::remove_file(&out);
+        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
@@ -169,6 +170,7 @@ impl Engine for Codex {
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.model = cfg.review.codex.model.clone();
         v.meta.engine = "codex".into();
+        input.verify(&mut v)?;
         Ok(v)
     }
 }

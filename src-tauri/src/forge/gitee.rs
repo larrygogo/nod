@@ -147,6 +147,7 @@ impl Gitee {
             url: s(d, "html_url"),
             head: self.head_sha(repo, n, d)?,
             base,
+            base_sha: d["base"]["sha"].as_str().unwrap_or_default().into(),
             draft: d["draft"].as_bool().unwrap_or(false),
             state: match d["state"].as_str() {
                 Some("open") => "open",

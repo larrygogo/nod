@@ -53,6 +53,7 @@ fn pr_from(v: Value) -> Result<Pr> {
         url: s("url"),
         head: s("head"),
         base: s("base"),
+        base_sha: s("base_sha"),
         draft: v["draft"].as_bool().unwrap_or(false),
         state: s("state"),
         body: s("body"),

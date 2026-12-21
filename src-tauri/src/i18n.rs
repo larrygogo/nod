@@ -25,6 +25,12 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("reason.approve_disabled", "「自动 approve」已关闭", "Auto-approve is turned off"),
     ("reason.approve_repo", "这个仓库不在自动 approve 名单里", "this repository is not on the auto-approve list"),
     ("reason.engine_no_approve", "这个审查引擎隔离较弱，按设置不自动 approve", "this review engine is not isolated enough to approve (see its settings)"),
+    ("review.opaque", "有 {count} 个二进制文件或 Git 未展示内容的改动需要人工核对，涉及 {files}", "Manual review required for {count} binary or hidden diff(s): {files}"),
+    ("review.plugin_coverage", "请更新审查插件。逐段审完 review-input.patch 后，将每段的 NOD-READ 标记值放入 coverage 字符串数组。详见 docs/plugins.md。", "Update the review plugin. After reviewing each section of review-input.patch, return its NOD-READ value in the coverage string array. See docs/plugins.md."),
+    ("review.recheck_summary", "\n复核结果　{summary}", "\nRecheck — {summary}"),
+    ("review.recheck_timeout", "审查剩余时间不足，未能完成重点复核。", "Time ran out before the targeted recheck could finish."),
+    ("review.recheck_incomplete", "重点复核未取得可核实的证据。", "The targeted recheck did not provide verifiable evidence."),
+    ("review.recheck_manual", "请人工核对 {files}。", "Please review {files} manually."),
     ("reason.unseen", "AI 没有看到部分文件的改动", "the AI did not see the changes of some files"),
     ("reason.approve_author", "这个作者不在自动 approve 名单里", "this author is not on the auto-approve list"),
     // PR progress comment

@@ -92,9 +92,16 @@ failures (`kind = "alert"`); it remembers what was sent, so the plugin does not 
 | `review.run` | `{pr: {repo, number, title, author, url, head, base, draft, state, body}, checkout, context_dir, prompt, schema, language, platform}` | the verdict, or `{verdict: …}` |
 
 - `checkout` is the PR's head checked out in a temporary worktree (empty when `repo_access = "diff"`);
-  `context_dir` holds `diff.patch`, `diffstat.txt`, `commits.txt`, `merge_base.txt`.
+  `context_dir` holds `review-input.patch`, `diff.patch`, `diffstat.txt`, `commits.txt` and `merge_base.txt`.
+- Review all sections in `review-input.patch`. Each file and long section ends with a line such as `[NOD-READ 1a2b3c4d5e6f]`.
+  After reviewing each section, include the marker value in the verdict’s `coverage` array of strings. Each marker must appear exactly once.
+  Values change on every attempt. A missing, repeated or outdated marker fails the attempt.
+  For example, a single reviewed section ending in `[NOD-READ 1a2b3c4d5e6f]` contributes `"coverage": ["1a2b3c4d5e6f"]` to the verdict.
+  When migrating an older plugin, forward the supplied schema and the reviewer's actual markers. Do not invent markers or copy them from an earlier response.
+- A targeted recheck uses a new `review.run` call with its own context, selected files and new markers. Start a fresh conversation and follow the scenarios in the supplied prompt.
+  For each selected file without a finding, write a separate `path:line input -> outcome or guard` line in `summary`. Use the path relative to the checkout and a line on the right side of the diff. Set `unable_reason` when the required evidence is unavailable.
 - `prompt` is Nod's full review instruction in the user's language; `schema` is the verdict's JSON Schema.
-- The verdict must match the schema exactly (`summary`, `findings[]` with `severity` high/medium/low/nit, `path`,
+- The verdict must match the schema exactly (`coverage`, `summary`, `resolved`, `findings[]` with `severity` high/medium/low/nit, `path`,
   `line`, `title`, `body`, `introduced_by_pr`, plus `approve_recommended`, `unable_reason`). Anything else counts as a
   failed review.
 
@@ -107,7 +114,7 @@ the account's `url` and `token` (the token comes from the system keychain).
 |---|---|---|
 | `forge.currentUser` | `{}` | login (string) |
 | `forge.requestedPrs` | `{teams}` | `[["owner/repo", 12], …]` — open PRs that request your review |
-| `forge.fetchPr` | `{repo, number}` | `{repo, number, title, author, url, head, base, draft, state: "open"\|"closed"\|"merged", body}` |
+| `forge.fetchPr` | `{repo, number}` | `{repo, number, title, author, url, head, base, base_sha?, draft, state: "open"\|"closed"\|"merged", body}` |
 | `forge.ciState` | `{pr}` | `"success"\|"failure"\|"pending"\|"none"` |
 | `forge.prStatus` | `{repo, number}` | `{state, draft, decision, head, ci, title, url, author, additions?, deletions?, changed_files?, head_ref, base_ref, mine_approved?}` — `mine_approved`: whether your own approval still stands (omit if the host cannot tell; `decision` is used instead) |
 | `forge.discussion` | `{pr}` | existing comments as text (for the reviewer's context) |

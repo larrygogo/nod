@@ -28,6 +28,8 @@ pub struct Round {
     /// The common ancestor used to generate diff.patch. Older reviews lack this checkpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub merge_base: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_ref: String,
     /// When the verdict came (or the approval, for one given without a review).
     pub at: f64,
     pub engine: String,
@@ -117,6 +119,11 @@ pub struct Entry {
     pub pick: Option<Pick>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sha: String,
+    /// Target of the queued review, retained while waiting for CI or recovering.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_ref: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_sha: String,
     pub title: String,
     pub url: String,
     pub author: String,
@@ -195,6 +202,10 @@ fn is_zero_f(n: &f64) -> bool {
 }
 
 impl Entry {
+    pub fn matches_pr(&self, pr: &crate::forge::Pr) -> bool {
+        self.sha == pr.head && (self.base_ref.is_empty() || self.base_ref == pr.base)
+    }
+
     /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the
     /// code host, so the PR can be merged on it. The window, the tray and the notification all call this "Approved".
     pub fn earlier_approval_counts(&self) -> bool {

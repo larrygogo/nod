@@ -328,6 +328,36 @@ impl Engine {
         })
     }
 
+    /// A change of target branch always invalidates the verdict. For a new
+    /// tip on the same branch only a changed merge base changes the PR diff.
+    fn target_matches(&self, e: &Entry, pr: &Pr) -> Result<bool> {
+        if e.base_ref.is_empty() || e.base_ref != pr.base {
+            return Ok(false);
+        }
+        if !pr.base_sha.is_empty() && pr.base_sha == e.base_sha {
+            return Ok(true);
+        }
+        let Some(round) = e
+            .rounds
+            .iter()
+            .rev()
+            .find(|r| r.sha == pr.head && r.error.is_none())
+        else {
+            return Ok(false);
+        };
+        if self.reviewer.current_merge_base(pr)? != round.merge_base {
+            return Ok(false);
+        }
+        if !pr.base_sha.is_empty() {
+            self.store.with(&pr.key(), |current| {
+                if current.matches_pr(pr) && current.base_sha == e.base_sha {
+                    current.base_sha.clone_from(&pr.base_sha);
+                }
+            });
+        }
+        Ok(true)
+    }
+
     /// PRs that need a review: you were asked to review them, or you reviewed them and new commits arrived.
     pub fn collect_todo(&self) -> Result<Vec<Pr>> {
         let mut cands: Vec<(String, (String, u64))> = vec![];
@@ -385,7 +415,33 @@ impl Engine {
                 });
                 continue;
             }
-            let same = e.sha == pr.head;
+            let same = e.matches_pr(&pr);
+            if same
+                && e.status == "posted"
+                && !e.base_ref.is_empty()
+                && !pr.base_sha.is_empty()
+                && e.base_sha != pr.base_sha
+            {
+                match self.target_matches(&e, &pr) {
+                    Ok(true) => continue,
+                    Err(err) => {
+                        warn!("{key}: cannot check the new target: {err:#}");
+                        continue;
+                    }
+                    Ok(false) => {
+                        self.store.with(&key, |current| {
+                            if current.matches_pr(&pr)
+                                && current.status == "posted"
+                                && current.base_sha == e.base_sha
+                            {
+                                current.status = "stale".into();
+                            }
+                        });
+                        todo.push(pr);
+                        continue;
+                    }
+                }
+            }
             if same && e.status == "reviewing" {
                 // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
                 // switched on: each may run after the one before timed out)
@@ -427,11 +483,12 @@ impl Engine {
         scoped.run_key = Some(self.store.run_key(&key, &pr.head));
         let pr = &scoped;
         let attempts = self.store.with(&key, |e| {
-            if e.sha != pr.head {
+            if !e.matches_pr(pr) || e.status == "stale" {
+                e.reset_for_rereview();
                 e.sha = pr.head.clone();
-                e.attempts = 0;
-                e.status = "new".into();
             }
+            e.base_ref.clone_from(&pr.base);
+            e.base_sha.clone_from(&pr.base_sha);
             e.title = pr.title.clone();
             e.url = pr.url.clone();
             e.author = pr.author.clone();
@@ -583,9 +640,11 @@ impl Engine {
             let checkout_started = std::time::Instant::now();
             let (w, ctx) = self.reviewer.checkout(
                 pr,
-                before.as_ref().map(|r| crate::reviewer::ReviewPoint {
-                    head: &r.sha,
-                    merge_base: &r.merge_base,
+                before.as_ref().filter(|r| r.base_ref == pr.base).map(|r| {
+                    crate::reviewer::ReviewPoint {
+                        head: &r.sha,
+                        merge_base: &r.merge_base,
+                    }
                 }),
             )?;
             wt = Some(w.clone());
@@ -704,8 +763,16 @@ impl Engine {
                     v.approve_recommended,
                     v.meta.duration_s
                 );
+                let incomplete = !v.meta.unseen.is_empty() || !v.meta.unseen_minor.is_empty();
+                let manual = incomplete.then(|| {
+                    if v.unable_reason.is_empty() {
+                        t(self.lang(), "reason.unseen")
+                    } else {
+                        v.unable_reason.clone()
+                    }
+                });
                 let kept = self.store.with(&key, |e| {
-                    if e.sha != pr.head {
+                    if !e.matches_pr(pr) {
                         return false; // a newer commit was queued while we reviewed this one
                     }
                     for f in &failed {
@@ -714,6 +781,7 @@ impl Engine {
                     e.push_round(Round {
                         sha: pr.head.clone(),
                         merge_base,
+                        base_ref: pr.base.clone(),
                         at: now(),
                         engine: v.meta.engine.clone(),
                         model: v.meta.model.clone(),
@@ -722,7 +790,7 @@ impl Engine {
                         resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
                         unseen_minor: v.meta.unseen_minor.clone(),
-                        unable: !v.unable_reason.trim().is_empty(),
+                        unable: incomplete || !v.unable_reason.trim().is_empty(),
                         since: v.meta.since.clone(),
                         duration_s: Some(v.meta.duration_s),
                         input_tokens: v.meta.input_tokens,
@@ -735,11 +803,11 @@ impl Engine {
                     e.verdict_sha = pr.head.clone();
                     e.waits = 0;
                     e.retry_at = 0.0;
-                    e.error = None;
+                    e.error = manual.clone();
                     if e.note.as_ref().is_some_and(|n| n.kind == "wait") {
                         e.note = None;
                     }
-                    e.status = "reviewed".into();
+                    e.status = if incomplete { "failed" } else { "reviewed" }.into();
                     e.reviewed_at = now();
                     true
                 });
@@ -751,9 +819,16 @@ impl Engine {
                     );
                     return;
                 }
+                if let Some(msg) = manual {
+                    // A second model would receive the same opaque patch. Keep
+                    // the findings locally and request manual inspection once.
+                    let extra = self.store.with(&key, |e| self.stale_approve_note(e));
+                    self.note(&key, "manual", &(msg + &extra), None);
+                    return;
+                }
             }
             Err(err) => {
-                if self.store.get(&key).is_some_and(|e| e.sha != pr.head) {
+                if self.store.get(&key).is_some_and(|e| !e.matches_pr(pr)) {
                     info!(
                         "{key}: review of {} ended ({err:#}) after a newer commit was queued",
                         short(&pr.head)
@@ -851,7 +926,11 @@ impl Engine {
                     };
                     self.note(&key, "wait", &msg, None);
                 }
-                if gave_up && !self.cfg.dry_run && review::always_approve(&self.cfg, pr, &self.me) {
+                if gave_up
+                    && !err.is::<crate::reviewer::CoverageFailure>()
+                    && !self.cfg.dry_run
+                    && review::always_approve(&self.cfg, pr, &self.me)
+                {
                     // on the always-approve list: approve even though the review did not finish
                     match self.approve_without_review(pr, &text) {
                         Ok(()) => return,
@@ -920,6 +999,22 @@ impl Engine {
         self.store.save();
     }
 
+    fn discard_stale(&self, key: &str, e: &Entry) {
+        self.store.with(key, |current| {
+            if current.sha == e.sha
+                && current.base_ref == e.base_ref
+                && matches!(current.status.as_str(), "reviewed" | "awaiting_ci")
+            {
+                current.reset_for_rereview();
+                current.status = "stale".into();
+            }
+        });
+        info!(
+            "{key}: head or target changed, discarding verdict for {}",
+            short(&e.sha)
+        );
+    }
+
     fn finish(&self, key: &str) -> Result<()> {
         let (r, n) = parse_key(key)?;
         let pr = self.forge.fetch_pr(&r, n)?;
@@ -939,16 +1034,8 @@ impl Engine {
         } else {
             &e.verdict_sha
         };
-        if pr.head != *verdict_sha || e.sha != *verdict_sha {
-            self.store.with(key, |e| {
-                if e.sha == *verdict_sha {
-                    e.status = "stale".into();
-                }
-            });
-            info!(
-                "{key} got a new commit since the review, not posting the verdict for {}",
-                short(verdict_sha)
-            );
+        if pr.head != *verdict_sha || e.sha != *verdict_sha || !self.target_matches(&e, &pr)? {
+            self.discard_stale(key, &e);
             return Ok(());
         }
         let Some(verdict) = e.verdict.clone() else {
@@ -1098,6 +1185,24 @@ impl Engine {
             info!("[dry-run] {key} would post {event}: {}", out.display());
             return Ok(());
         }
+        if event == "APPROVE" {
+            // CI and changed-line lookups may take several requests. Check
+            // again immediately before sending an automatic approval.
+            let latest = self.forge.fetch_pr(&r, n)?;
+            if latest.state != "open" {
+                self.store.with(key, |current| current.mark_closed());
+                return Ok(());
+            }
+            if latest.head != pr.head
+                || latest.base != pr.base
+                || latest.draft
+                || latest.author != pr.author
+                || (latest.base_sha != pr.base_sha && !self.target_matches(&e, &latest)?)
+            {
+                self.discard_stale(key, &e);
+                return Ok(());
+            }
+        }
         let (url, id) = self.forge.post_review(&pr, &body)?;
         self.store.with(key, |e| {
             e.status = "posted".into();
@@ -1142,6 +1247,8 @@ impl Engine {
         anyhow::ensure!(
             !self.cfg.dry_run
                 && current.head == pr.head
+                && current.base == pr.base
+                && current.base_sha == pr.base_sha
                 && self.allowed(&current.repo)
                 && review::always_approve(&self.cfg, &current, &self.me)
                 && self
@@ -1390,7 +1497,7 @@ impl Engine {
                 let full = e0
                     .verdict
                     .as_ref()
-                    .filter(|_| e0.verdict_sha == sha && !published)
+                    .filter(|_| e0.verdict_sha == sha && e0.matches_pr(&pr) && !published)
                     .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
                     .map(|(v, d)| {
                         let footer = review::footer_text(

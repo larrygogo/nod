@@ -25,6 +25,8 @@ pub struct Pr {
     pub url: String,
     pub head: String,
     pub base: String,
+    /// Target tip reported by the host. Some forges only report the ref.
+    pub base_sha: String,
     pub draft: bool,
     /// open | closed | merged
     pub state: String,

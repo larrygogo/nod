@@ -1,8 +1,9 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "findings", "resolved", "approve_recommended", "unable_reason"],
+  "required": ["coverage", "summary", "findings", "resolved", "approve_recommended", "unable_reason"],
   "properties": {
+    "coverage": {"type": "array", "items": {"type": "string"}},
     "summary": {"type": "string"},
     "approve_recommended": {"type": "boolean"},
     "unable_reason": {"type": "string"},

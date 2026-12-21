@@ -42,8 +42,18 @@ fixed rules ──► APPROVE: no high-severity issue, no medium issue introduce
 review posted as you  +  notifications (desktop, Feishu, DingTalk, WeCom, Slack, webhook)
 ```
 
-A PR you already reviewed is reviewed again when new commits arrive. If Nod approved an earlier commit and a
+Nod reviews a PR again after a push or a change of target branch. If the target advances while CI runs, Nod checks the merge base and reviews the PR again if its diff changed. If Nod approved an earlier commit and a
 later one has problems, it dismisses its own approval (never one you gave by hand).
+
+### Review coverage
+
+Nod checks the patch against Git’s independent list of changed files. The API engine tracks the diff ranges delivered to the model. Command-line engines and external reviewers must return the current read markers for each file and long section. This helps detect skipped sections. It cannot establish whether the model understood the changes.
+
+When a complete first pass recommends approval with no blocking issues, Nod checks additions for specific risks involving retried writes, deduplication keys, missing measurements, state counts and hover or keyboard focus. For a match, Nod opens a fresh review with the same engine and model settings. It omits the first verdict and asks for a concrete input, outcome or guard tied to a line in the selected diff. If time runs out or evidence is missing, Nod retains the first findings and asks for manual review. This holds regular automatic approval. Explicit *Always approve* rules still apply unless coverage is incomplete.
+
+The extra pass uses at most three files and 64 KiB of patch data. It gets up to 90 seconds within the remaining review budget. Less than 15 seconds remaining triggers a manual check directly. The initial review still covers the full change.
+
+When Git only reports a binary change, Nod lists files that need human review and saves findings about the remaining code locally. It withholds automatic approval and excludes the incomplete round from incremental review. PRs containing only opaque changes go directly to manual review without a model call.
 
 ## Requirements
 
@@ -141,6 +151,7 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `approve.mode` | `auto` | `auto` (approve when every rule passes) or `never` (comment only) |
 | `approve.repos` / `approve.authors` | all | auto-approve only in these repositories / for these authors (e.g. `dependabot[bot]`) |
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
+| `review.targeted_recheck` | `true` | **Settings → Reviewing → Running → Targeted recheck**. This can incur additional model charges. |
 | `review.debug` | `false` | Enable **Review debug logging** in Settings → General and save. **Show log** locates `autoreview.log`. Filter `DEBUG` lines by PR or commit to inspect timings, API usage, retry reasons, tool outcomes and approval decisions. Windows also samples the review worker's private memory. |
 | `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
@@ -165,8 +176,7 @@ authors = ["dependabot[bot]"]
 
 *Approve now* on a Feishu card is your own action and is not limited by `[approve]`. The approve lists only **narrow**
 auto-approval: the quality rules (no high-severity issue, CI not failing, …) always apply. The one exception is
-`[[approve.always]]` rules (*Always approve* in Settings; a repository, an author, or both): matching PRs are approved whenever you are asked,
-whatever the review finds and without waiting for CI; the comments are still posted.
+`[[approve.always]]` rules (*Always approve* in Settings; a repository, an author, or both): matching PRs bypass severity and CI checks and still receive comments. Detected gaps in coverage and changes of target still prevent automatic approval.
 
 Tokens, app secrets, API keys and robot webhook addresses live in the system keychain, not in the file (only if the
 keychain is unavailable do they stay in the file, and the app tells you). The Feishu and webhook secrets can also come

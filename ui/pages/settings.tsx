@@ -249,6 +249,10 @@ export function SettingsPage() {
         {tab === "review" && <details class="section advanced">
           <summary><Icon name="chevron" size={14} /><h2>{t("set.review_run")}</h2></summary>
           <Card>
+            <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
+              <Switch on={draft.review.targeted_recheck !== false} label={t("set.targeted_recheck")}
+                onChange={(v) => edit((c) => { c.review.targeted_recheck = v; })} />
+            </Row>
             <Row label={t("set.timeout")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
             <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
             <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
