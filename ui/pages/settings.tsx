@@ -245,22 +245,25 @@ export function SettingsPage() {
           </Card>
         </Section>}
 
-        {/* rarely touched: folded, so the page is about what gets reviewed and approved */}
-        {tab === "review" && <details class="section advanced">
-          <summary><Icon name="chevron" size={14} /><h2>{t("set.review_run")}</h2></summary>
+        {tab === "review" && <Section title={t("set.review_run")}>
           <Card>
+            <Row label={t("set.timeout")} tip={t("set.timeout_help")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
             <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
               <Switch on={draft.review.targeted_recheck !== false} label={t("set.targeted_recheck")}
                 onChange={(v) => edit((c) => { c.review.targeted_recheck = v; })} />
             </Row>
-            <Row label={t("set.timeout")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
+            {draft.review.targeted_recheck !== false && (
+              <Row label={t("set.recheck_timeout")} help={t("set.recheck_timeout_help")}>
+                {num((c) => c.review.recheck_timeout_seconds, (c, v) => { c.review.recheck_timeout_seconds = v; })}
+              </Row>
+            )}
             <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
             <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
             <Row label={t("set.rereview")}>{num((c) => c.review.rereview_days, (c, v) => { c.review.rereview_days = v; })}</Row>
             <Row label={t("set.poll")}>{num((c) => c.daemon.poll_seconds, (c, v) => { c.daemon.poll_seconds = v; })}</Row>
             <Row label={t("set.refresh")}>{num((c) => c.daemon.refresh_seconds, (c, v) => { c.daemon.refresh_seconds = v; })}</Row>
           </Card>
-        </details>}
+        </Section>}
 
         {tab === "about" && <>
         <Section title={t("set.about")}>

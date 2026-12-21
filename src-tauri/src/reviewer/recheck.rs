@@ -1,9 +1,9 @@
 //! A bounded second opinion for specific edge cases. It uses the same engine
 //! in a fresh context, without passing it the first verdict. Only a complete
 //! primary review can reach this point. A recheck can never authorize approval.
-use super::api_tools::{is_low_value, is_secondary_path, FileDiff};
+use super::api_tools::{is_low_value, is_secondary_path, FileDiff, Tools};
 use crate::config::Config;
-use crate::forge::{commentable_lines, Pr};
+use crate::forge::{commentable_lines, right_side_lines, Pr};
 use crate::review::{self, trace, Meta, Verdict};
 use anyhow::{ensure, Result};
 use serde_json::json;
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 3;
 const MAX_BYTES: usize = 64 * 1024;
-const MAX_TIME: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
@@ -42,9 +41,56 @@ impl Case {
     }
 }
 
+/// Locate test bodies in the head file, including when neither the attribute
+/// nor the module declaration is in the patch. Token groups handle braces in
+/// comments and strings. No macro expansion or project code is executed.
+fn rust_test_lines(source: &str) -> Option<Vec<bool>> {
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+    let mut lines = vec![false; source.lines().count() + 1];
+    let mut pending = vec![source.parse::<TokenStream>().ok()?];
+    while let Some(stream) = pending.pop() {
+        let mut tokens = stream.into_iter().peekable();
+        let mut test = false;
+        let mut item = false;
+        while let Some(token) = tokens.next() {
+            match token {
+                TokenTree::Punct(p) if p.as_char() == '#' => {
+                    if let Some(TokenTree::Group(attr)) = tokens.peek() {
+                        if attr.delimiter() == Delimiter::Bracket {
+                            let text = attr.span().source_text()?;
+                            let compact = text.split_whitespace().collect::<String>();
+                            test |= matches!(compact.as_str(), "[cfg(test)]" | "[test]");
+                            tokens.next();
+                        }
+                    }
+                }
+                TokenTree::Ident(name) if name == "mod" || name == "fn" => item = true,
+                TokenTree::Group(body) if body.delimiter() == Delimiter::Brace => {
+                    if test && item {
+                        let span = body.span();
+                        lines
+                            .get_mut(span.start().line..=span.end().line)?
+                            .fill(true);
+                    } else {
+                        pending.push(body.stream());
+                    }
+                    test = false;
+                    item = false;
+                }
+                TokenTree::Punct(p) if p.as_char() == ';' => {
+                    test = false;
+                    item = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(lines)
+}
+
 /// Signals select questions, never findings. Restrict them to changes in the
 /// same file. Do not trigger a second model call on prose, tests or filenames.
-fn detect(f: &FileDiff) -> Option<Case> {
+fn detect(f: &FileDiff, checkout: &Tools) -> Option<Case> {
     if is_secondary_path(&f.path) || is_low_value(&f.path) || f.text.len() > MAX_BYTES {
         return None;
     }
@@ -58,18 +104,37 @@ fn detect(f: &FileDiff) -> Option<Case> {
     {
         return None;
     }
+    let lines = || right_side_lines(&f.text).map(|(_, line)| line);
+    let candidate = signals(ui, lines())?;
+    if ext != "rs" {
+        return Some(candidate);
+    }
+    // A hunk may start well inside a test function. Only read the head source
+    // when additions would otherwise trigger another model call.
+    let Some(tests) = checkout
+        .small_source(&f.path)
+        .and_then(|source| rust_test_lines(&source))
+    else {
+        // Keep the patch-only check for oversized or unavailable sources.
+        return signals(
+            false,
+            lines().take_while(|line| line[1..].trim() != "#[cfg(test)]"),
+        );
+    };
+    signals(
+        false,
+        right_side_lines(&f.text)
+            .filter(|(n, _)| tests.get(*n as usize) != Some(&true))
+            .map(|(_, line)| line),
+    )
+}
+
+fn signals<'a>(ui: bool, lines: impl Iterator<Item = &'a str>) -> Option<Case> {
     let (mut retry, mut write, mut failure) = (false, false, false);
     let (mut map, mut lookup, mut replace) = (false, false, false);
     let (mut hover, mut escape, mut count, mut state) = (false, false, false, false);
     let (mut series, mut length, mut comparison) = (false, false, false);
-    for raw in f.text.lines() {
-        if ext == "rs"
-            && raw
-                .strip_prefix(['+', ' '])
-                .is_some_and(|s| s.trim() == "#[cfg(test)]")
-        {
-            break;
-        }
+    for raw in lines {
         let Some(line) = raw.strip_prefix('+') else {
             continue;
         };
@@ -135,7 +200,8 @@ fn detect(f: &FileDiff) -> Option<Case> {
 pub(super) struct Plan(Vec<(FileDiff, Case)>);
 
 impl Plan {
-    pub(super) fn select(files: Vec<FileDiff>, ctx: &Path) -> Self {
+    pub(super) fn select(files: Vec<FileDiff>, ctx: &Path, wt: &Path) -> Self {
+        let checkout = Tools::new(wt, Vec::new(), 0);
         // Only additions since the last completed review can trigger another
         // pass. Still show the full PR diff for each selected file.
         let incremental = review::Previous::read(ctx)
@@ -143,7 +209,7 @@ impl Plan {
             .map(|diffs| {
                 diffs
                     .into_iter()
-                    .filter_map(|f| detect(&f).map(|case| (f.path, case)))
+                    .filter_map(|f| detect(&f, &checkout).map(|case| (f.path, case)))
                     .collect::<HashMap<_, _>>()
             });
         let mut left = MAX_BYTES;
@@ -154,7 +220,7 @@ impl Plan {
             }
             let case = match &incremental {
                 Some(changes) => changes.get(&f.path).copied(),
-                None => detect(&f),
+                None => detect(&f, &checkout),
             };
             if let Some(case) = case {
                 left -= f.text.len();
@@ -258,14 +324,14 @@ impl Plan {
         }
         let en = cfg.language == "en";
         let now = Instant::now();
-        let remaining = Duration::from_secs_f64(cfg.review.timeout_min * 60.)
-            .saturating_sub(start.elapsed())
-            .min(MAX_TIME);
-        trace::emit(
-            pr,
-            "review.recheck.start",
-            || json!({"files":self.0.len(),"budget_ms":remaining.as_millis()}),
-        );
+        let time_left = Duration::from_secs_f64(cfg.review.timeout_min * 60.)
+            .saturating_sub(now.duration_since(start));
+        let cap = cfg.review.recheck_timeout_seconds;
+        let remaining = time_left.min(Duration::from_secs(cap.into()));
+        trace::emit(pr, "review.recheck.start", || {
+            json!({"files":self.0.len(),"budget_ms":remaining.as_millis(),
+                "review_remaining_ms":time_left.as_millis(),"cap_s":cap})
+        });
         let result = (|| {
             ensure!(
                 remaining >= Duration::from_secs(15),
@@ -329,12 +395,17 @@ impl Plan {
                 if err.is::<super::CoverageFailure>() {
                     v.meta.unseen = self.0.iter().map(|(f, _)| f.path.clone()).collect();
                 }
-                let reason = if remaining < Duration::from_secs(15) || now.elapsed() > remaining {
-                    "review.recheck_timeout"
+                v.summary = if remaining < Duration::from_secs(15) {
+                    crate::i18n::t(&cfg.language, "review.recheck_skipped")
+                } else if now.elapsed() >= remaining {
+                    crate::i18n::tf(
+                        &cfg.language,
+                        "review.recheck_timeout",
+                        &[("seconds", &remaining.as_secs().to_string())],
+                    )
                 } else {
-                    "review.recheck_incomplete"
+                    crate::i18n::t(&cfg.language, "review.recheck_incomplete")
                 };
-                v.summary = crate::i18n::t(&cfg.language, reason);
                 let paths = self
                     .0
                     .iter()
@@ -423,6 +494,7 @@ mod tests {
         let plan = Plan::select(
             split_diff(&patch("a.py", "try: retry(client.post(url, timeout=5))")),
             d.path(),
+            d.path(),
         );
         assert_eq!(plan.0.len(), 1);
         (d, plan)
@@ -431,7 +503,7 @@ mod tests {
     #[test]
     fn only_changed_runtime_code_triggers_a_bounded_recheck() {
         let tmp = tempfile::tempdir().unwrap();
-        let select = |diff: &str| Plan::select(split_diff(diff), tmp.path());
+        let select = |diff: &str| Plan::select(split_diff(diff), tmp.path(), tmp.path());
         for (path, line) in [
             ("component.test.tsx", HOVER),
             ("docs/demo.js", HOVER),
@@ -467,6 +539,51 @@ mod tests {
     }
 
     #[test]
+    fn rust_test_bodies_outside_diff_context_do_not_supply_runtime_signals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = r#"fn configure() {
+    options.insert(key, value);
+}
+#[cfg(test)]
+mod tests {
+    fn check() {
+        let literal = "}"; // }
+        let m = HashMap::new();
+        assert!(m.get(key).is_none());
+    }
+}
+#[test]
+fn retry_test() {
+    client.post(url).retry(timeout);
+}
+fn run() {
+    client.post(url).retry(timeout);
+}
+"#;
+        fs::write(root.join("lib.rs"), source).unwrap();
+        let diff = "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n\
+            @@ -1,0 +2 @@ fn configure() {\n+    options.insert(key, value);\n\
+            @@ -5,2 +7,3 @@ fn check() {\n     let literal = \"}\"; // }\n-    old();\n\
+            +    let m = HashMap::new();\n+    assert!(m.get(key).is_none());\n\
+            @@ -10,0 +14 @@ fn retry_test() {\n+    client.post(url).retry(timeout);\n";
+        let select = |diff| Plan::select(split_diff(diff), root, root);
+        assert!(select(diff).0.is_empty());
+        let full =
+            format!("{diff}@@ -12,0 +17 @@ fn run() {{\n+    client.post(url).retry(timeout);\n");
+        assert_eq!(select(&full).0[0].1, Case::RepeatedWrite);
+        // An incremental patch uses line numbers from the same head.
+        fs::write(root.join(review::INCREMENTAL_PATCH), diff).unwrap();
+        fs::write(root.join(review::INCREMENTAL_FILES), "lib.rs").unwrap();
+        assert!(review::Previous {
+            sha: "previous".into(),
+            ..Default::default()
+        }
+        .write(root));
+        assert!(select(&full).0.is_empty());
+    }
+
+    #[test]
     fn incremental_recheck_uses_new_signals_with_the_full_selected_file() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = tmp.path();
@@ -481,12 +598,12 @@ mod tests {
             ..Default::default()
         }
         .write(ctx));
-        let plan = Plan::select(split_diff(&full), ctx);
+        let plan = Plan::select(split_diff(&full), ctx, ctx);
         assert_eq!(plan.0.len(), 1);
         assert_eq!(plan.0[0].0.path, "b.tsx");
         assert!(plan.0[0].0.text.contains("priorContext"));
         fs::write(ctx.join(review::INCREMENTAL_FILES), "bad-path").unwrap();
-        assert_eq!(Plan::select(split_diff(&full), ctx).0.len(), 3);
+        assert_eq!(Plan::select(split_diff(&full), ctx, ctx).0.len(), 3);
     }
 
     #[test]
@@ -508,6 +625,7 @@ mod tests {
         plan.validate(&v).unwrap();
         let two = Plan::select(
             split_diff(&(patch("a.py", RETRY) + &patch("tip.tsx", HOVER))),
+            tmp.path(),
             tmp.path(),
         );
         assert!(two.validate(&v).is_err());
@@ -558,6 +676,7 @@ mod tests {
         let (tmp, plan) = fixture();
         let mut cfg = Config::default();
         cfg.approve.mode = "auto".into();
+        cfg.review.recheck_timeout_seconds = 45;
         let p = pr("alice");
         for i in 0..4 {
             let mut v = clean();
@@ -570,7 +689,7 @@ mod tests {
                 Instant::now(),
                 &mut v,
                 |limited, _| {
-                    assert!(limited.review.timeout_min <= 1.5);
+                    assert!(limited.review.timeout_min > 0.5 && limited.review.timeout_min <= 0.75);
                     match i {
                         0 => panic!("no budget"),
                         1 => anyhow::bail!("private-key"),
@@ -583,7 +702,11 @@ mod tests {
             assert_eq!(v.findings.len(), 1);
             assert!(!v.approve_recommended && v.unable_reason.contains("a.py"));
             assert!(!format!("{v:?}").contains("private-key"));
-            assert_eq!(review::decide(&cfg, &p, &v, "success", "me").0, "COMMENT");
+            let (event, reasons) = review::decide(&cfg, &p, &v, "success", "me");
+            assert_eq!(event, "COMMENT");
+            assert!(reasons[0].starts_with("unable:"));
+            assert!(!reasons.iter().any(|r| r == "model_not_recommended"));
+            assert_eq!(v.summary.contains("15"), i == 0);
             assert_eq!(!v.meta.unseen.is_empty(), i == 3);
             assert_eq!(v.meta.partial_usage, i == 1 || i == 3);
         }
@@ -699,7 +822,18 @@ mod tests {
                 None,
             )
             .unwrap();
-            let plan = Plan::select(split_diff(&patch), tmp.path());
+            // Supply the original head for Rust targets so the selector sees
+            // the actual test scopes, independent of the current checkout.
+            for (path, _) in &expected {
+                if path.ends_with(".rs") {
+                    let object = format!("{}:{path}", case["head"].as_str().unwrap());
+                    let source = super::super::git(&["show", &object], root, 60, None).unwrap();
+                    let target = tmp.path().join(path);
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(target, source).unwrap();
+                }
+            }
+            let plan = Plan::select(split_diff(&patch), tmp.path(), tmp.path());
             let selected: Vec<_> = plan.0.iter().map(|(f, c)| (f.path.as_str(), *c)).collect();
             println!("{key}: {selected:?}");
             for pair in expected {

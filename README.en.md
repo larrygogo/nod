@@ -51,7 +51,9 @@ Nod checks the patch against Git’s independent list of changed files. The API 
 
 When a complete first pass recommends approval with no blocking issues, Nod checks additions for specific risks involving retried writes, deduplication keys, missing measurements, state counts and hover or keyboard focus. For a match, Nod opens a fresh review with the same engine and model settings. It omits the first verdict and asks for a concrete input, outcome or guard tied to a line in the selected diff. If time runs out or evidence is missing, Nod retains the first findings and asks for manual review. This holds regular automatic approval. Explicit *Always approve* rules still apply unless coverage is incomplete.
 
-The extra pass uses at most three files and 64 KiB of patch data. It gets up to 90 seconds within the remaining review budget. Less than 15 seconds remaining triggers a manual check directly. The initial review still covers the full change.
+The extra pass uses at most three files and 64 KiB of patch data. Nod checks Rust source files for test modules and functions so that test code does not trigger a recheck. The initial review still covers the full change.
+
+Both passes share a review timeout of 25 minutes by default. The recheck can use up to 300 seconds of the remaining time. Adjust this under **Settings → Reviewing → Running**. If the first pass takes 23 minutes, the recheck gets two minutes. With less than 15 seconds left, Nod asks for a manual check. API rechecks reserve one third of their time for the verdict, up to 60 seconds. The initial API review can request one final verdict after the timeout. Switching models or retrying the review resets the timer.
 
 When Git only reports a binary change, Nod lists files that need human review and saves findings about the remaining code locally. It withholds automatic approval and excludes the incomplete round from incremental review. PRs containing only opaque changes go directly to manual review without a model call.
 
@@ -152,6 +154,7 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `approve.repos` / `approve.authors` | all | auto-approve only in these repositories / for these authors (e.g. `dependabot[bot]`) |
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
 | `review.targeted_recheck` | `true` | **Settings → Reviewing → Running → Targeted recheck**. This can incur additional model charges. |
+| `review.recheck_timeout_seconds` | `300` | Maximum recheck duration in seconds. The minimum setting is 15. The remaining review time also limits this duration. |
 | `review.debug` | `false` | Enable **Review debug logging** in Settings → General and save. **Show log** locates `autoreview.log`. Filter `DEBUG` lines by PR or commit to inspect timings, API usage, retry reasons, tool outcomes and approval decisions. Windows also samples the review worker's private memory. |
 | `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |

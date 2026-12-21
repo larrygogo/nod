@@ -719,7 +719,7 @@ impl Reviewer for Router {
         let plan = cfg
             .review
             .targeted_recheck
-            .then(|| recheck::Plan::select(files, ctx));
+            .then(|| recheck::Plan::select(files, ctx, wt));
         let order = draw::review_order(cfg, &pr.repo, &self.me);
         with_failover(&pr.tracking_key(), &order, failed, started, |p| {
             let c = registry::with_exact_model(cfg, &p.engine, &p.model);

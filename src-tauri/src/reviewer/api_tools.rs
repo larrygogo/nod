@@ -672,6 +672,16 @@ impl Tools {
         Ok(out)
     }
 
+    /// Local context for the recheck selector. Apply the same checkout and size limits as search.
+    pub(super) fn small_source(&self, path: &str) -> Option<String> {
+        let full = self.resolve(path).ok()?;
+        let metadata = fs::metadata(&full).ok()?;
+        if !metadata.is_file() || metadata.len() > SEARCH_FILE_BYTES {
+            return None;
+        }
+        fs::read_to_string(full).ok()
+    }
+
     fn read_file(&self, path: &str, start: usize, max: usize) -> Result<String, String> {
         let full = self.resolve(path)?;
         if full.is_dir() {

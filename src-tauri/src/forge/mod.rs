@@ -290,25 +290,31 @@ pub fn parse_key(s: &str) -> Result<(String, u64)> {
 
 /// Right-side line numbers inside diff hunks (added or context lines) — the only lines GitHub accepts comments on.
 pub fn commentable_lines(patch: &str) -> HashSet<u64> {
-    let mut lines = HashSet::new();
+    right_side_lines(patch).map(|(number, _)| number).collect()
+}
+
+/// The text retains its diff prefix so callers can distinguish additions from context.
+pub(crate) fn right_side_lines(patch: &str) -> impl Iterator<Item = (u64, &str)> {
     let mut cur: Option<u64> = None;
-    for raw in patch.lines() {
+    patch.lines().filter_map(move |raw| {
         if let Some(rest) = raw.strip_prefix("@@ -") {
             // @@ -a,b +c,d @@
             cur = rest
                 .split_once(" +")
                 .and_then(|(_, r)| r.split([',', ' ']).next())
                 .and_then(|n| n.parse().ok());
-            continue;
+            return None;
         }
-        let Some(c) = cur else { continue };
-        if raw.starts_with('\\') || raw.starts_with('-') {
-            continue;
+        if raw.starts_with("diff --git ") {
+            cur = None;
         }
-        lines.insert(c);
-        cur = Some(c + 1);
-    }
-    lines
+        let c = cur?;
+        if !raw.starts_with(['+', ' ']) {
+            return None;
+        }
+        cur = c.checked_add(1);
+        Some((c, raw))
+    })
 }
 
 /// Only the newest run of each check. A re-run, or a run cancelled because a newer one started on the same commit,

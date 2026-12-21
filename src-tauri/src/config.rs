@@ -69,6 +69,8 @@ pub struct Review {
     pub timeout_min: f64,
     /// Check selected high-risk paths in a fresh context before accepting a clean verdict.
     pub targeted_recheck: bool,
+    /// Upper bound within the time left on this engine's review.
+    pub recheck_timeout_seconds: u32,
     pub max_attempts: u32,
     /// How many pull requests one code-host account reviews at the same time. Two commits of the same PR never run
     /// together.
@@ -348,6 +350,7 @@ impl Default for Review {
             model: String::new(),
             timeout_min: 25.0,
             targeted_recheck: true,
+            recheck_timeout_seconds: 300,
             max_attempts: 2,
             concurrency: 3,
             ci_wait_max_min: 60.0,
@@ -909,6 +912,9 @@ impl Config {
                 errs.push(format!("review.{name} must be >= 0"));
             }
         }
+        if r.recheck_timeout_seconds < 15 {
+            errs.push("review.recheck_timeout_seconds must be >= 15".into());
+        }
         if r.max_attempts < 1 {
             errs.push("review.max_attempts must be >= 1".into());
         }
@@ -1243,11 +1249,14 @@ mod tests {
     fn targeted_recheck_defaults_on_for_old_configs_and_can_be_disabled() {
         let old = parse("[review]\ntimeout_min = 10").unwrap();
         assert!(old.review.targeted_recheck);
+        assert_eq!(old.review.recheck_timeout_seconds, 300);
         let mut draft = serde_json::to_value(&old).unwrap();
         draft["review"]["targeted_recheck"] = serde_json::json!(false);
+        draft["review"]["recheck_timeout_seconds"] = serde_json::json!(45);
         let changed: Config = serde_json::from_value(draft).unwrap();
         let reloaded = parse(&dumps(&changed)).unwrap().validate().unwrap();
         assert!(!reloaded.review.targeted_recheck);
+        assert_eq!(reloaded.review.recheck_timeout_seconds, 45);
         assert_eq!(reloaded.review.timeout_min, 10.);
     }
 
@@ -1267,6 +1276,7 @@ mod tests {
             ("[approve]\nmode = \"yolo\"", "approve.mode"),
             ("[review]\napprove_policy = \"approve-clean\"", "unknown field"),
             ("[review]\ntimeout_min = \"ten\"", "invalid type"),
+            ("[review]\nrecheck_timeout_seconds = 14", "recheck_timeout_seconds"),
             ("[scope]\nrepos = [\"not a repo\"]", "owner/repo"),
             ("[approve]\nauthors = [\"bad name!\"]", "GitHub login"),
             ("[daemon]\npoll_seconds = 1", "poll_seconds"),
