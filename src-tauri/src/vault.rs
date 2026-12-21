@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use crate::config::Config;
 use crate::secrets::{forget, get, set};
 
-/// The configuration with secrets filled in from the keychain, validated.
+/// Runtime settings with secrets filled in. Account checks happen at the point of use.
 pub fn load() -> Result<Config> {
     if !crate::config::exists() {
         return Err(anyhow!(
@@ -24,7 +24,7 @@ pub fn load() -> Result<Config> {
     let mut c = crate::config::load_saved(false)?;
     hydrate(&mut c);
     c.isolate_invalid_channels();
-    let mut c = c.validate()?;
+    let mut c = c.validate_shared()?;
     // Development aid: show "Approve now" on your own PRs so the button can be tested end to end.
     c.test_direct_button_on_own_pr =
         std::env::var("NOD_TEST_DIRECT_ON_OWN").is_ok_and(|v| v == "1");

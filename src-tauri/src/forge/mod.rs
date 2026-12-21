@@ -424,6 +424,8 @@ pub fn make(
     cfg: &crate::config::Config,
 ) -> anyhow::Result<std::sync::Arc<dyn Forge>> {
     use std::sync::Arc;
+    // Manual reviews and dry runs select a specific account independently of the daemon.
+    cfg.validate_account(acc)?;
     if let Some(b) = registry::builtin(&acc.kind) {
         return Ok((b.make)(acc, cfg));
     }

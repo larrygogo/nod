@@ -411,6 +411,18 @@ fn forge_fix(msg: &str) -> (&'static str, &'static str) {
 
 /// One code-host account.
 pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
+    if let Err(e) = cfg.validate_account(acc) {
+        let name = crate::reviewer::platform(&acc.kind);
+        c.push(
+            "forge",
+            (name, name),
+            false,
+            e.to_string(),
+            Some((crate::i18n::FORGE_ACCOUNT_FIX, FIX_PLUGINS)),
+        )
+        .detail_account(&acc.id);
+        return;
+    }
     if acc.kind == "github" {
         github_check(c, acc);
         return;
@@ -835,6 +847,25 @@ mod tests {
             crate::reviewer::classify("review.api.model is not set", 0.0),
             crate::reviewer::Trouble::Other
         );
+    }
+
+    #[test]
+    fn bad_host_settings_are_reported_for_that_account_without_connecting() {
+        let mut cfg = Config::default();
+        cfg.forges = cfg.accounts();
+        cfg.forges.push(ForgeAccount {
+            id: "work".into(),
+            kind: "gitlab".into(),
+            url: "https://example.org?token=secret".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut c = Ctx::new("en");
+        forge_check(&mut c, &cfg.forges[1], &cfg);
+        let ch = &c.v[0];
+        assert!(!ch.ok && ch.action == Some(FIX_PLUGINS));
+        assert_eq!(ch.account.as_deref(), Some("work"));
+        assert!(ch.detail.contains("forges.work") && !ch.detail.contains("secret"));
     }
 
     /// An older configuration (the implicit `github` account, used with `gh` before) shows "not signed in" with a
