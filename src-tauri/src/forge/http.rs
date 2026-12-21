@@ -45,7 +45,8 @@ impl Api {
             let sep = if url.contains('?') { '&' } else { '?' };
             url = format!("{url}{sep}{k}={}", enc(v));
         }
-        let r = ureq::request(method, &url)
+        let r = crate::http_client::agent()
+            .request(method, &url)
             .timeout(Duration::from_secs(60))
             .set("Accept", "application/json")
             .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")));

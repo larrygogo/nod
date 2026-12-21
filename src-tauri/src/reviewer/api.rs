@@ -29,6 +29,7 @@ use super::api_tools::{
 use super::{verdict_from_text, Engine};
 use crate::config::Config;
 use crate::forge::Pr;
+use crate::http_client::agent;
 use crate::review::{build_prompt_with, trace, Verdict};
 
 pub struct Api;
@@ -654,25 +655,6 @@ fn not_connected(e: &ureq::Transport) -> bool {
         }
         _ => false,
     }
-}
-
-/// One connection pool for every request to an endpoint. A new connection per request (a review makes dozens) leaves
-/// each closed socket holding a local port for minutes, and a busy machine runs out of them (seen: os error 10048,
-/// "only one usage of each socket address", on the very next request).
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        ureq::AgentBuilder::new()
-            .tls_config(tls.into())
-            .max_idle_connections_per_host(4)
-            .build()
-    })
 }
 
 /// The text of a reply: a string, or (some servers) a list of parts with text in them.

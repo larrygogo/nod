@@ -393,6 +393,22 @@ pub fn all(cfg: &Config, live: bool) -> Vec<Check> {
     c.v
 }
 
+fn forge_fix(msg: &str) -> (&'static str, &'static str) {
+    if msg.contains("invalid peer certificate: UnknownIssuer") {
+        crate::i18n::UNKNOWN_ISSUER_FIX
+    } else if crate::forge::is_network(msg) {
+        (
+            "连不上，检查地址、网络或代理后再试",
+            "Cannot connect; check the address, network or proxy, then check again",
+        )
+    } else {
+        (
+            "检查令牌是否正确、是否过期、权限是否够",
+            "Check that the token is right, not expired and has enough scopes",
+        )
+    }
+}
+
 /// One code-host account.
 pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
     if acc.kind == "github" {
@@ -415,31 +431,14 @@ pub fn forge_check(c: &mut Ctx, acc: &ForgeAccount, cfg: &Config) {
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let network = crate::forge::is_network(&msg);
-            let ch = c.push(
+            c.push(
                 id,
                 (name, name),
                 false,
                 crate::util::truncate(&msg, 200),
-                Some(if network {
-                    (
-                        (
-                            "连不上，检查地址、网络或代理后再试",
-                            "Cannot connect; check the address, network or proxy, then check again",
-                        ),
-                        FIX_PLUGINS,
-                    )
-                } else {
-                    (
-                        (
-                            "检查令牌是否正确、是否过期、权限是否够",
-                            "Check that the token is right, not expired and has enough scopes",
-                        ),
-                        FIX_PLUGINS,
-                    )
-                }),
-            );
-            ch.detail_account(&acc.id);
+                Some((forge_fix(&msg), FIX_PLUGINS)),
+            )
+            .detail_account(&acc.id);
         }
     }
 }
@@ -733,6 +732,18 @@ fn _assert_object_safe(_: &dyn Notifier) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_issuer_has_specific_advice_before_generic_connection_errors() {
+        let msg = "GET /user: Connection Failed: tls connection init failed: invalid peer certificate: UnknownIssuer";
+        assert_eq!(forge_fix(msg), crate::i18n::UNKNOWN_ISSUER_FIX);
+        assert!(forge_fix("Connection Failed: timed out")
+            .1
+            .contains("network"));
+        assert!(forge_fix("GET /user: HTTP 401: Unauthorized")
+            .1
+            .contains("token"));
+    }
 
     #[test]
     fn a_config_dir_that_cannot_hold_a_sign_in_is_named() {
