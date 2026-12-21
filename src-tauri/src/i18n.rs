@@ -209,6 +209,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("card.footer", "自动审查 · 更新于 {at}", "Nod · updated {at}"),
     ("card.alert_title", "⚠️ 自动审查整轮失败", "⚠️ Nod round failed"),
     ("card.test_title", "Nod 连通测试", "Nod connectivity test"),
+    ("api.native_gemini", "中转服务只接受 Gemini 原生协议。请选用 Google GenAI，将接口地址改为中转提供的 /v1beta 地址，然后重新填写密钥并测试。", "The relay requires native Gemini requests. Select Google GenAI, use the relay’s /v1beta base URL, re-enter the API key and test the model."),
     ("sys.approved", "已 approve", "Approved"),
     // the comments always go up: what a notification has to say is whether it was approved
     ("sys.commented", "未 approve", "Not approved"),

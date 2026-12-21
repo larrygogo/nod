@@ -48,7 +48,10 @@ away from the language model and from the code under review.
 - Nod builds the diff from the fetched PR head and target branch. Before publishing an automatic approval or review comment it fetches both refs again, even if the host still reports the same target SHA. A changed head, target branch or merge base invalidates the verdict. If checkout never established a merge base, even an always-approve rule cannot authorize automatic approval. The target can still move between the last check and the host's write.
 
 - An incremental review requires the same merge base and a previous head reachable from the new commit.
-  When either condition fails, Nod reviews the full PR diff and carries forward earlier findings.
+  When either condition fails, Nod reviews the full PR diff. Older records without a target checkpoint can supply
+  findings for revalidation. A known target branch or merge base mismatch excludes that history.
+  Only IDs from the supplied history can close a finding. A missing or unrecognized ID on an open finding
+  can be recovered from a unique match on path and title. Every previous finding still needs an outcome.
   API search results identify partial coverage so the reviewer can check missing context directly.
 
 - A successful prompt injection can still make the model *say* a change is clean. The fixed rules limit the damage

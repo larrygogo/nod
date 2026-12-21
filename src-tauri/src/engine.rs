@@ -676,7 +676,12 @@ impl Engine {
                 .to_owned();
             let history = before
                 .as_ref()
-                .filter(|r| r.base_ref == pr.base && r.merge_base == merge_base)
+                // Older rounds have findings but no target checkpoint. Carry their
+                // IDs into the full review. Only checkout can grant incremental coverage.
+                .filter(|r| {
+                    (r.base_ref.is_empty() || r.base_ref == pr.base)
+                        && (r.merge_base.is_empty() || r.merge_base == merge_base)
+                })
                 .filter(|r| {
                     review::Previous {
                         sha: r.sha.clone(),
@@ -686,16 +691,15 @@ impl Engine {
                         unseen_minor: r.unseen_minor.clone(),
                     }
                     .write(&ctx)
-                })
-                .map(|r| r.sha.clone());
+                });
             since = history
-                .clone()
-                .filter(|_| ctx.join(review::INCREMENTAL_PATCH).exists());
+                .filter(|_| ctx.join(review::INCREMENTAL_PATCH).exists())
+                .map(|r| r.sha.clone());
             trace::emit(pr, "review.context", || {
                 json!({
                     "elapsed_ms": checkout_started.elapsed().as_millis(),
                     "merge_base": merge_base, "since": since,
-                    "previous_findings": before.as_ref().map(|r| r.findings.len()),
+                    "previous_findings": history.map_or(0, |r| r.findings.len()),
                     "diff_bytes": fs::metadata(ctx.join("diff.patch")).ok().map(|m| m.len()),
                     "incremental_bytes": fs::metadata(ctx.join(review::INCREMENTAL_PATCH)).ok().map(|m| m.len())
                 })
@@ -750,11 +754,10 @@ impl Engine {
             }
             let running = self.store.with(&key, |e| e.running.take());
             let mut v = asked?;
-            let previous = before.as_ref().filter(|_| history.is_some());
-            let published = previous.is_some_and(|r| r.comment_url.is_some() || r.event.is_some());
+            let published = history.is_some_and(|r| r.comment_url.is_some() || r.event.is_some());
             if let Err(err) = review::reconcile(
                 &mut v,
-                previous.map_or(&[], |r| r.findings.as_slice()),
+                history.map_or(&[], |r| r.findings.as_slice()),
                 published,
                 self.lang() == "en",
             ) {
