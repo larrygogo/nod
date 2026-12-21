@@ -49,6 +49,13 @@ struct World {
     verdict: Option<Verdict>,
     prior_failure: Option<crate::reviewer::Failed>,
     pr_head: String,
+    pr_base: String,
+    pr_base_sha: String,
+    retarget_during_ci: bool,
+    change_ancestor_during_ci: bool,
+    posting: bool,
+    pause_refresh: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    merge_base: String,
     pr_author: String,
     pr_draft: bool,
     pr_state: String,
@@ -58,6 +65,7 @@ struct World {
     dismissed: Vec<u64>,
     updates: Vec<(String, String)>,
     claude_fail: bool,
+    incomplete: bool,
     /// The engine's error when `claude_fail` (default "boom").
     fail_msg: String,
 }
@@ -79,7 +87,8 @@ impl Fake {
             author: w.pr_author.clone(),
             url: "u".into(),
             head: w.pr_head.clone(),
-            base: "main".into(),
+            base: w.pr_base.clone(),
+            base_sha: w.pr_base_sha.clone(),
             draft: w.pr_draft,
             state: if w.pr_state.is_empty() {
                 "open".into()
@@ -110,7 +119,14 @@ impl Forge for Fake {
         Ok(self.w().requested.clone())
     }
     fn ci_state(&self, _: &Pr) -> Result<String> {
-        Ok(self.w().ci.clone())
+        let mut w = self.w();
+        if w.retarget_during_ci {
+            w.pr_base = "release".into();
+        }
+        if w.change_ancestor_during_ci {
+            w.merge_base = "new-ancestor".into();
+        }
+        Ok(w.ci.clone())
     }
     fn pr_status(&self, _: &str, _: u64) -> Result<PrStatus> {
         let p = self.pr();
@@ -145,7 +161,8 @@ impl Forge for Fake {
     }
     fn post_review(&self, _: &Pr, review: &Value) -> Result<(String, u64)> {
         let (delay, fail) = {
-            let w = self.w();
+            let mut w = self.w();
+            w.posting = true;
             (w.post_delay_ms, w.post_fail)
         };
         thread::sleep(Duration::from_millis(delay));
@@ -173,6 +190,10 @@ impl Forge for Fake {
 }
 
 impl Reviewer for Fake {
+    fn current_merge_base(&self, _: &Pr) -> Result<String> {
+        Ok(self.w().merge_base.clone())
+    }
+
     fn checkout(
         &self,
         _: &Pr,
@@ -197,6 +218,13 @@ impl Reviewer for Fake {
             let w = self.w();
             (w.claude_proc, w.claude_fail, w.fail_msg.clone())
         };
+        if self.w().incomplete {
+            bail!(crate::reviewer::CoverageFailure(if msg.is_empty() {
+                "missing review markers".into()
+            } else {
+                msg
+            }));
+        }
         if fail {
             bail!("{}", if msg.is_empty() { "boom" } else { &msg });
         }
@@ -240,6 +268,13 @@ impl Notifier for Fake {
         _: Option<&PrStatus>,
         channels: &mut Channels,
     ) -> Result<bool> {
+        if e.status == "reviewing" {
+            let pause = self.w().pause_refresh.take();
+            if let Some((started, resume)) = pause {
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
         let kind = e.note.as_ref().map(|n| n.kind.clone()).unwrap_or_default();
         self.w().updates.push((e.status.clone(), kind));
         channels.insert("fake".into(), Value::from("om_1"));
@@ -279,6 +314,7 @@ fn setup() -> (Fake, Arc<Engine>, tempfile::TempDir) {
     let f = Fake(Arc::new(Mutex::new(World {
         post_delay_ms: 50,
         pr_head: HEAD.into(),
+        pr_base: "main".into(),
         pr_author: "alice".into(),
         ci: "success".into(),
         verdict: Some(bad()),
@@ -1335,6 +1371,12 @@ fn awaiting_ci_and_click_do_not_interleave() {
     let (f, en, _d) = setup();
     en.store.with("o/r#1", |e| {
         e.sha = HEAD.into();
+        e.base_ref = "main".into();
+        e.push_round(Round {
+            sha: HEAD.into(),
+            base_ref: "main".into(),
+            ..Default::default()
+        });
         e.status = "awaiting_ci".into();
         e.verdict = Some(bad());
         e.reviewed_at = util::now() - 30.0;
@@ -1431,6 +1473,7 @@ fn restart_with_verdict(en: &Engine, dir: &tempfile::TempDir, verdict: Verdict) 
         e.sha = HEAD.into();
         e.verdict_sha = HEAD.into();
         e.verdict = Some(verdict);
+        e.base_ref = "main".into();
         e.status = "reviewed".into();
         e.reviewed_at = util::now();
         e.attempts = 1;
@@ -2004,4 +2047,305 @@ fn an_old_record_keeps_updating_its_feishu_card() {
     ] {
         assert!(raw.get(old).is_none(), "{old} is still on the record");
     }
+}
+
+#[test]
+fn retarget_while_waiting_for_ci_discards_old_verdict_and_requeues_same_head() {
+    let (f, en, dir) = setup();
+    f.w().ci = "pending".into();
+    f.w().pr_base = "release".into();
+    f.w().verdict = Some(minor());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "awaiting_ci");
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    f.w().pr_base = "main".into();
+    f.w().ci = "success".into();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    d.poll_once().unwrap();
+    let queued = e(&d.engine);
+    assert_eq!(queued.status, "queued");
+    assert_eq!(queued.base_ref, "main");
+    assert!(queued.verdict.is_none() && queued.comment_sha.is_empty());
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    f.w().verdict = Some(bad());
+    d.work_one(&f.pr());
+    assert_eq!(f.w().posts, ["COMMENT", "COMMENT"]);
+    assert_eq!(f.w().since, vec![None, None]);
+}
+
+#[test]
+fn retarget_after_post_and_before_worker_start_is_a_new_review() {
+    let (f, en, dir) = setup();
+    en.review_one(&f.pr());
+    let old = f.pr();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    f.w().pr_base = "maintenance".into();
+    let todo = en.collect_todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    assert!(d.enqueue_new(todo[0].clone()));
+    d.work_one(&old);
+    assert_eq!(e(&en).status, "queued");
+    d.work_one(&todo[0]);
+    assert_eq!(f.w().posts, ["COMMENT", "COMMENT"]);
+}
+
+#[test]
+fn base_tip_change_only_invalidates_a_different_merge_base() {
+    for changed in [false, true] {
+        let (f, en, _dir) = setup();
+        f.w().pr_base_sha = "old".into();
+        f.w().ci = "pending".into();
+        f.w().verdict = Some(clean());
+        en.review_one(&f.pr());
+        f.w().pr_base_sha = "new".into();
+        if changed {
+            f.w().merge_base = "new-ancestor".into();
+        }
+        f.w().ci = "success".into();
+        en.finish_safe("o/r#1");
+        if changed {
+            assert!(f.w().posts.is_empty());
+            assert_eq!(e(&en).status, "stale");
+            assert_eq!(en.collect_todo().unwrap().len(), 1);
+        } else {
+            assert_eq!(f.w().posts, ["APPROVE"]);
+            assert!(en.collect_todo().unwrap().is_empty());
+            f.w().pr_base_sha = "newer".into();
+            f.w().merge_base = "another-ancestor".into();
+            assert_eq!(en.collect_todo().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn saved_verdict_without_target_cannot_approve_after_restart() {
+    let (f, en, dir) = setup();
+    let d = restart_with_verdict(&en, &dir, clean());
+    d.engine.store.with("o/r#1", |e| e.base_ref.clear());
+    d.poll_once().unwrap();
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&d.engine).status, "queued");
+}
+
+#[test]
+fn manual_coverage_keeps_text_findings_without_approval_or_retry() {
+    let (f, en, _dir) = setup();
+    let mut v = minor();
+    v.meta.unseen = vec!["logo.png".into()];
+    v.unable_reason = "Check logo.png manually".into();
+    f.w().verdict = Some(v);
+    f.w().requested = vec![("o/r".into(), 1)];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert!(f.w().posts.is_empty());
+    assert_eq!(entry.status, "failed");
+    assert!(entry.error.as_ref().unwrap().contains("logo.png"));
+    assert_eq!(entry.rounds[0].findings.len(), 1);
+    assert!(entry.reviewed_before("new").is_none());
+    assert!(en.collect_todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_known_coverage_failure_cannot_be_approved_as_an_engine_outage() {
+    let (f, en, _dir) = setup();
+    let en = with_cfg(&en, |c| {
+        c.review.max_attempts = 1;
+        c.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    f.w().incomplete = true;
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&en).status, "failed");
+}
+
+#[test]
+fn retarget_during_ci_query_blocks_publication() {
+    let (f, en, _dir) = setup();
+    f.w().verdict = Some(clean());
+    f.w().retarget_during_ci = true;
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&en).status, "stale");
+    assert_eq!(en.collect_todo().unwrap()[0].base, "release");
+}
+
+#[test]
+fn audit_coverage_gap_survives_restart_before_an_unrelated_engine_failure() {
+    let (f, en, dir) = setup();
+    let mut en = with_cfg(&en, |c| {
+        c.review.max_attempts = 2;
+        c.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    f.w().incomplete = true;
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "retry");
+    en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+    f.w().incomplete = false;
+    f.w().claude_fail = true;
+    en.review_one(&f.pr());
+    assert!(
+        f.w().posts.is_empty(),
+        "the first attempt detected missing coverage"
+    );
+    assert_eq!(e(&en).status, "failed");
+    f.w().pr_head = "bbbbbbb2".into();
+    en.review_one(&f.pr());
+    en.review_one(&f.pr());
+    assert_eq!(
+        f.w().posts,
+        ["APPROVE"],
+        "another commit starts with a clean slate"
+    );
+}
+
+#[test]
+fn audit_incomplete_review_still_follows_the_next_push_without_another_request() {
+    let (f, en, _dir) = setup();
+    let mut v = minor();
+    v.meta.unseen.push("asset.bin".into());
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+    assert!(en.collect_todo().unwrap().is_empty());
+    f.w().pr_head = "bbbbbbb2".into();
+    assert_eq!(en.collect_todo().unwrap().len(), 1);
+}
+
+#[test]
+fn audit_stale_comments_never_ship_even_before_ci_passes() {
+    for (verdict, ci) in [(bad(), "success"), (minor(), "pending")] {
+        let (f, en, _dir) = setup();
+        f.w().verdict = Some(verdict);
+        f.w().ci = ci.into();
+        f.w().retarget_during_ci = true;
+        en.review_one(&f.pr());
+        assert!(
+            f.w().posts.is_empty(),
+            "old diff must not receive a comment"
+        );
+        assert_eq!(e(&en).status, "stale");
+        assert!(e(&en).comment_sha.is_empty());
+    }
+}
+
+#[test]
+fn audit_host_without_base_sha_rechecks_merge_base_after_ci() {
+    let (f, en, _dir) = setup();
+    f.w().verdict = Some(clean());
+    f.w().change_ancestor_during_ci = true;
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty(), "the base moved during CI");
+    assert_eq!(e(&en).status, "stale");
+}
+
+#[test]
+fn audit_old_post_receipt_cannot_complete_a_newly_queued_commit() {
+    let (f, en, dir) = setup();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    f.w().post_delay_ms = 350;
+    f.w().verdict = Some(clean());
+    let previous = f.pr();
+    let worker = thread::spawn(move || en.review_one(&previous));
+    wait_for(|| f.w().posting);
+    assert!(f.w().posting);
+    f.w().pr_head = "bbbbbbb2".into();
+    let next = f.pr();
+    d.enqueue(next.clone());
+    worker.join().unwrap();
+    let queued = e(&d.engine);
+    assert_eq!(queued.sha, next.head);
+    assert_eq!(queued.status, "queued");
+    assert!(queued.event.is_none() && queued.verdict.is_none());
+    assert_eq!(
+        queued.approve_ids,
+        [1],
+        "preserve the previous approval for withdrawal"
+    );
+    f.w().verdict = Some(bad());
+    f.w().post_delay_ms = 0;
+    d.work_one(&next);
+    assert_eq!(f.w().posts, ["APPROVE", "COMMENT"]);
+}
+
+#[test]
+fn audit_coverage_hold_withdraws_only_prior_automatic_approval() {
+    let (f, en, _dir) = setup();
+    en.store.with("o/r#1", |e| {
+        e.sha = "older".into();
+        e.approve_ids = vec![7];
+        e.direct_approve_id = Some(8);
+    });
+    f.w().reviews = vec![
+        (7, "APPROVED".into()),
+        (8, "APPROVED".into()),
+        (9, "APPROVED".into()),
+    ];
+    let mut v = bad();
+    v.meta.unseen.push("asset.bin".into());
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(f.w().dismissed, [7]);
+    assert_eq!(e(&en).direct_approve_id, Some(8));
+}
+
+#[test]
+fn audit_push_during_worker_notification_preserves_the_new_queue_entry() {
+    let (f, en, dir) = setup();
+    let d = Daemon::with_db("github", with_cfg(&en, |_| {}), dir.path().join("nod.db"));
+    let previous = f.pr();
+    d.enqueue(previous.clone());
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    f.w().pause_refresh = Some((started, paused));
+    let queue = d.clone();
+    let worker = thread::spawn(move || queue.work_one(&previous));
+    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    f.w().pr_head = "bbbbbbb2".into();
+    let next = f.pr();
+    d.enqueue(next.clone());
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    let queued = e(&en);
+    assert_eq!(queued.sha, next.head);
+    assert_eq!(queued.status, "queued");
+    assert!(
+        f.w().since.is_empty(),
+        "obsolete worker should stop before checkout"
+    );
+    d.work_one(&next);
+    assert_eq!(f.w().posts, ["COMMENT"]);
+}
+
+#[test]
+fn audit_coverage_hold_does_not_modify_reviews_in_a_dry_run() {
+    let (f, en, _dir) = setup();
+    let en = with_cfg(&en, |c| c.dry_run = true);
+    en.store.with("o/r#1", |e| e.approve_ids = vec![7]);
+    f.w().reviews = vec![(7, "APPROVED".into())];
+    let mut v = bad();
+    v.meta.unseen.push("asset.bin".into());
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+    assert!(f.w().dismissed.is_empty());
+    assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn audit_coverage_paths_are_not_quota_messages() {
+    let (f, en, _dir) = setup();
+    let en = with_cfg(&en, |c| c.review.max_attempts = 1);
+    f.w().incomplete = true;
+    f.w().fail_msg = "incomplete review coverage, missing files: src/quota.rs".into();
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.status, "failed");
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.waits, 0);
+    assert!(entry.coverage_blocked);
 }

@@ -12,10 +12,13 @@ pub mod api_responses;
 pub mod api_tools;
 pub mod claude;
 pub mod codex;
+mod coverage;
+pub(crate) use crate::review::CoverageFailure;
 pub mod draw;
 pub mod external;
 pub mod kimi;
 pub mod models;
+mod recheck;
 pub mod registry;
 
 use std::collections::HashMap;
@@ -193,6 +196,17 @@ impl Workspace {
             60,
             env.as_ref(),
         )?;
+        // Pin the exact target before another checkout can update the mirror.
+        let tip = git(
+            &["rev-parse", &format!("refs/remotes/origin/{}", pr.base)],
+            &mirror,
+            60,
+            env.as_ref(),
+        )?;
+        anyhow::ensure!(
+            pr.base_sha.is_empty() || pr.base_sha == tip.trim(),
+            "PR target moved during checkout"
+        );
         let wts = wt.to_string_lossy().to_string();
         git(
             &["worktree", "add", "-q", "--detach", &wts, &pr.head],
@@ -200,43 +214,59 @@ impl Workspace {
             1800,
             env.as_ref(),
         )?;
-        drop(held); // the rest only reads this PR's own worktree
-        let base = git(
-            &["merge-base", "HEAD", &format!("origin/{}", pr.base)],
-            &wt,
-            120,
-            env.as_ref(),
-        )?
-        .trim()
-        .to_string();
-        let ctx = ctx_of(&wt);
-        let _ = fs::remove_dir_all(&ctx);
-        fs::create_dir_all(&ctx)?;
+        drop(held);
+        match Self::prepare_context(&wt, pr, since, tip.trim(), env.as_ref()) {
+            Ok(ctx) => Ok((wt, ctx)),
+            Err(err) => {
+                self.cleanup(pr, &wt);
+                Err(CoverageFailure::from(err).into())
+            }
+        }
+    }
+
+    fn prepare_context(
+        wt: &Path,
+        pr: &Pr,
+        since: Option<ReviewPoint<'_>>,
+        tip: &str,
+        env: Option<&HashMap<String, String>>,
+    ) -> Result<PathBuf> {
+        let base = git(&["merge-base", "HEAD", tip], wt, 120, env)?
+            .trim()
+            .to_string();
+        let ctx = ctx_of(wt);
+        // Never reuse incremental files left by an interrupted checkout.
+        fs::create_dir(&ctx).map_err(|e| anyhow!("cannot create fresh review context: {e}"))?;
         fs::write(ctx.join("merge_base.txt"), &base)?;
         fs::write(
             ctx.join("diffstat.txt"),
             git(
-                &["diff", "--stat=200", &base, "HEAD"],
-                &wt,
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--stat=200",
+                    &base,
+                    "HEAD",
+                ],
+                wt,
                 600,
-                env.as_ref(),
+                env,
             )?,
         )?;
-        fs::write(
-            ctx.join("diff.patch"),
-            git(&["diff", "-U8", &base, "HEAD"], &wt, 600, env.as_ref())?,
-        )?;
+        coverage::generate(wt, &ctx, &base, env, false)?;
         fs::write(
             ctx.join("commits.txt"),
             git(
                 &["log", "--format=%h %an %s", &format!("{base}..HEAD")],
-                &wt,
+                wt,
                 120,
-                env.as_ref(),
+                env,
             )?,
         )?;
         if let Some(prev) = since.filter(|s| s.head != pr.head) {
-            match write_incremental(&wt, &ctx, prev, &base, env.as_ref()) {
+            match write_incremental(wt, &ctx, prev, &base, env) {
                 Ok(true) => {
                     crate::info!(
                         "{}: reviewing the change since {}",
@@ -249,7 +279,42 @@ impl Workspace {
                 Err(e) => crate::warn!("{}: no diff since {}: {e:#}", pr.key(), short(prev.head)),
             }
         }
-        Ok((wt, ctx))
+        Ok(ctx)
+    }
+
+    /// The target tip changed or the host does not report its SHA. A normal
+    /// fast-forward on the base often leaves the reviewed diff untouched.
+    fn current_merge_base(&self, pr: &Pr) -> Result<String> {
+        let mirror = self.mirror(pr);
+        let env = git_env(&self.forge.remote(&pr.repo)?);
+        let lock = mirror_lock(&mirror);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = format!("refs/remotes/origin/{}", pr.base);
+        git(
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "origin",
+                &format!("+refs/heads/{}:{target}", pr.base),
+            ],
+            &mirror,
+            120,
+            env.as_ref(),
+        )?;
+        let tip = git(&["rev-parse", &target], &mirror, 60, env.as_ref())?;
+        anyhow::ensure!(
+            pr.base_sha.is_empty() || pr.base_sha == tip.trim(),
+            "PR target moved while checking the review"
+        );
+        let base = git(
+            &["merge-base", &pr.head, tip.trim()],
+            &mirror,
+            120,
+            env.as_ref(),
+        )?;
+        anyhow::ensure!(!base.trim().is_empty(), "unable to verify merge base");
+        Ok(base.trim().to_owned())
     }
 
     pub fn cleanup(&self, pr: &Pr, wt: &Path) {
@@ -327,12 +392,17 @@ fn write_incremental(
         .into_iter()
         .map(|f| f.path)
         .collect();
-    let patch = git(&["diff", "-U8", prev.head, "HEAD"], wt, 600, env)?;
+    let since = coverage::generate(wt, ctx, prev.head, env, true)?;
+    let patch: String = since.iter().map(|f| f.text.as_str()).collect();
     if patch.len() * 10 > whole.len() * INCREMENTAL_MAX {
         return Ok(false);
     }
     // Reverting a change can remove a file from the PR while changing a dependency.
-    let since = api_tools::split_diff(&patch);
+    // The incremental file list is line-delimited. A path containing a
+    // newline requires a full review.
+    if since.iter().any(|f| f.path.contains(['\n', '\r'])) {
+        return Ok(false);
+    }
     if since.iter().any(|f| !mine.contains(&f.path)) {
         return Ok(false);
     }
@@ -352,6 +422,7 @@ pub struct Failed {
 }
 
 pub trait Reviewer: Send + Sync {
+    fn current_merge_base(&self, pr: &Pr) -> Result<String>;
     /// Returns (checkout, context dir with diff/commit files). `since` = the commit the last review looked at.
     fn checkout(&self, pr: &Pr, since: Option<ReviewPoint<'_>>) -> Result<(PathBuf, PathBuf)>;
     /// `started(engine, model)` is called as each engine begins, so the window can say which one is at it.
@@ -408,6 +479,7 @@ pub fn with_failover(
         bail!("no review engine is switched on");
     }
     let mut errors: Vec<String> = vec![];
+    let mut coverage_failed = false;
     for (i, p) in order.iter().enumerate() {
         let name = &p.engine;
         started(name, &p.model);
@@ -415,6 +487,7 @@ pub fn with_failover(
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
+        coverage_failed |= err.is::<CoverageFailure>();
         failed.push(Failed {
             engine: name.clone(),
             model: p.model.clone(),
@@ -443,13 +516,11 @@ pub fn with_failover(
             );
         }
     }
-    Err(anyhow!(
-        "{}",
-        errors.join(
-            "
-"
-        )
-    ))
+    let message = errors.join("\n");
+    if coverage_failed {
+        bail!(CoverageFailure(message));
+    }
+    Err(anyhow!(message))
 }
 
 /// Why an engine could not give a verdict, as far as its message tells.
@@ -611,6 +682,10 @@ pub trait Engine {
 }
 
 impl Reviewer for Router {
+    fn current_merge_base(&self, pr: &Pr) -> Result<String> {
+        self.ws.current_merge_base(pr)
+    }
+
     fn checkout(&self, pr: &Pr, since: Option<ReviewPoint<'_>>) -> Result<(PathBuf, PathBuf)> {
         self.ws.checkout(pr, since)
     }
@@ -625,10 +700,49 @@ impl Reviewer for Router {
         failed: &mut Vec<Failed>,
         started: &dyn Fn(&str, &str),
     ) -> Result<Verdict> {
+        // Validate before failover too. No alternative engine can fix a
+        // missing or inconsistent patch.
+        let files = coverage::load(ctx).map_err(CoverageFailure::from)?;
+        // Preserve the preflight result even if every engine fails before
+        // it can attach unseen paths to a verdict for the text files.
+        let opaque: Vec<_> = files
+            .iter()
+            .filter(|f| api_tools::opaque_section(&f.text))
+            .map(|f| f.path.clone())
+            .collect();
+        if opaque.len() == files.len() {
+            let mut verdict = Verdict::default();
+            verdict.meta.engine = self.primary(cfg, pr).engine;
+            coverage::mark_opaque(&mut verdict, opaque, cfg.language == "en");
+            return Ok(verdict);
+        }
+        let plan = cfg
+            .review
+            .targeted_recheck
+            .then(|| recheck::Plan::select(files, ctx));
         let order = draw::review_order(cfg, &pr.repo, &self.me);
         with_failover(&pr.tracking_key(), &order, failed, started, |p| {
             let c = registry::with_exact_model(cfg, &p.engine, &p.model);
-            engine_named(&c, &p.engine)?.ask(&c, pr, wt, ctx, discussion, self.platform)
+            let engine = engine_named(&c, &p.engine)?;
+            let start = std::time::Instant::now();
+            let mut v = engine.ask(&c, pr, wt, ctx, discussion, self.platform)?;
+            if let Some(plan) = &plan {
+                if crate::util::was_aborted(&pr.tracking_key()) {
+                    bail!("the review was stopped");
+                }
+                plan.run(&c, pr, ctx, start, &mut v, |limited, dir| {
+                    engine.ask(limited, pr, wt, dir, discussion, self.platform)
+                })?;
+            }
+            Ok(v)
+        })
+        .map_err(|err| {
+            if opaque.is_empty() {
+                err
+            } else {
+                let reason = coverage::opaque_reason(&opaque, cfg.language == "en");
+                CoverageFailure(format!("{reason}\n{err:#}")).into()
+            }
         })
     }
 

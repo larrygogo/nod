@@ -34,6 +34,7 @@ impl Forge for Snapshot {
             body: self.body.clone(),
             head: self.head.clone(),
             base: "main".into(),
+            base_sha: String::new(),
             author: "author".into(),
             url: format!("https://github.com/{repo}/pull/{number}"),
             state: "open".into(),

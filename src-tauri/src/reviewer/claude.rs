@@ -69,6 +69,7 @@ impl Engine for Claude {
         discussion: &str,
         platform: &str,
     ) -> Result<Verdict> {
+        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
         let prompt = build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language));
         let exe = which(&cfg.review.claude)
             .ok_or_else(|| anyhow!("Claude Code ({:?}) not found on PATH", cfg.review.claude))?;
@@ -141,6 +142,7 @@ impl Engine for Claude {
             v.meta.cached_tokens = Some(read);
             v.meta.output_tokens = u["output_tokens"].as_u64();
         }
+        input.verify(&mut v)?;
         Ok(v)
     }
 }

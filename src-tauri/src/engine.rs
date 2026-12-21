@@ -75,7 +75,8 @@ impl Store {
         self.lock().prs.keys().cloned().collect()
     }
 
-    /// Serialises posting a review and a direct approval for the same PR.
+    /// Serialises publishing, direct approvals, withdrawals and changes of
+    /// the queued revision for the same PR. Model calls never hold this lock.
     pub fn pr_lock(&self, key: &str) -> Arc<Mutex<()>> {
         self.pr_locks
             .lock()
@@ -168,8 +169,9 @@ pub fn quota_backoff(n: u32) -> f64 {
 /// An engine that is signed out is tried again at least this often, so fixing the sign-in is noticed soon.
 pub const SIGNIN_RETRY_MAX_S: f64 = 1800.0;
 
-const RECALL: [&str; 6] = [
+const RECALL: [&str; 7] = [
     "posted",
+    "failed",
     "stale",
     "direct_approved",
     "aborted",
@@ -328,6 +330,36 @@ impl Engine {
         })
     }
 
+    /// A change of target branch always invalidates the verdict. For a new
+    /// tip on the same branch only a changed merge base changes the PR diff.
+    fn target_matches(&self, e: &Entry, pr: &Pr) -> Result<bool> {
+        if e.base_ref.is_empty() || e.base_ref != pr.base {
+            return Ok(false);
+        }
+        if !pr.base_sha.is_empty() && pr.base_sha == e.base_sha {
+            return Ok(true);
+        }
+        let Some(round) = e
+            .rounds
+            .iter()
+            .rev()
+            .find(|r| r.sha == pr.head && r.error.is_none())
+        else {
+            return Ok(false);
+        };
+        if self.reviewer.current_merge_base(pr)? != round.merge_base {
+            return Ok(false);
+        }
+        if !pr.base_sha.is_empty() {
+            self.store.with(&pr.key(), |current| {
+                if current.matches_pr(pr) && current.base_sha == e.base_sha {
+                    current.base_sha.clone_from(&pr.base_sha);
+                }
+            });
+        }
+        Ok(true)
+    }
+
     /// PRs that need a review: you were asked to review them, or you reviewed them and new commits arrived.
     pub fn collect_todo(&self) -> Result<Vec<Pr>> {
         let mut cands: Vec<(String, (String, u64))> = vec![];
@@ -341,8 +373,10 @@ impl Engine {
                 // reviewed_at too: a review whose comments went up while it waited for CI and then went stale on a new
                 // commit has no posted_at, and GitHub dropped the review request when the comments went up, so without
                 // it nothing would bring the new commit back (one PR sat 17 minutes).
-                let recent =
-                    e.posted_at > horizon || e.reviewed_at > horizon || !e.approve_ids.is_empty();
+                let recent = e.posted_at > horizon
+                    || e.reviewed_at > horizon
+                    || (e.status == "failed" && e.queued_at > horizon)
+                    || !e.approve_ids.is_empty();
                 if RECALL.contains(&e.status.as_str())
                     && recent
                     && !cands.iter().any(|(k, _)| k == key)
@@ -385,7 +419,33 @@ impl Engine {
                 });
                 continue;
             }
-            let same = e.sha == pr.head;
+            let same = e.matches_pr(&pr);
+            if same
+                && e.status == "posted"
+                && !e.base_ref.is_empty()
+                && !pr.base_sha.is_empty()
+                && e.base_sha != pr.base_sha
+            {
+                match self.target_matches(&e, &pr) {
+                    Ok(true) => continue,
+                    Err(err) => {
+                        warn!("{key}: cannot check the new target: {err:#}");
+                        continue;
+                    }
+                    Ok(false) => {
+                        self.store.with(&key, |current| {
+                            if current.matches_pr(&pr)
+                                && current.status == "posted"
+                                && current.base_sha == e.base_sha
+                            {
+                                current.status = "stale".into();
+                            }
+                        });
+                        todo.push(pr);
+                        continue;
+                    }
+                }
+            }
             if same && e.status == "reviewing" {
                 // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
                 // switched on: each may run after the one before timed out)
@@ -421,26 +481,45 @@ impl Engine {
     // ------------------------------------------------------------ reviewing
 
     pub fn review_one(&self, pr: &Pr) {
+        self.start_review(pr, false);
+    }
+
+    /// Claim a queue entry and set its revision in one critical section.
+    /// A notification may take long enough for a newer push to supersede it.
+    pub(crate) fn start_review(&self, pr: &Pr, from_queue: bool) -> bool {
         let started_at = std::time::Instant::now();
         let key = pr.key();
         let mut scoped = pr.clone();
         scoped.run_key = Some(self.store.run_key(&key, &pr.head));
         let pr = &scoped;
         let attempts = self.store.with(&key, |e| {
-            if e.sha != pr.head {
-                e.sha = pr.head.clone();
-                e.attempts = 0;
-                e.status = "new".into();
+            if from_queue && (e.status != "queued" || !e.matches_pr(pr)) {
+                return None;
             }
+            if !e.matches_pr(pr) || e.status == "stale" {
+                e.reset_for_rereview();
+            }
+            e.select_revision(pr);
             e.title = pr.title.clone();
             e.url = pr.url.clone();
             e.author = pr.author.clone();
             e.attempts += 1;
             e.status = "reviewing".into();
             e.started_at = now();
-            e.attempts
+            Some(e.attempts)
         });
+        let Some(attempts) = attempts else {
+            return false;
+        };
         self.store.save();
+        if from_queue {
+            self.refresh(&key, None, false);
+            if !self.store.with(&key, |e| {
+                e.status == "reviewing" && e.matches_pr(pr) && !e.aborted
+            }) {
+                return false;
+            }
+        }
         info!(
             "reviewing {key} @{} (attempt {attempts})",
             &pr.head[..8.min(pr.head.len())]
@@ -467,6 +546,7 @@ impl Engine {
                 "status": self.store.get(&key).map(|e| e.status)
             })
         });
+        true
     }
 
     fn start_progress(&self, pr: &Pr) -> Result<Option<u64>> {
@@ -583,9 +663,11 @@ impl Engine {
             let checkout_started = std::time::Instant::now();
             let (w, ctx) = self.reviewer.checkout(
                 pr,
-                before.as_ref().map(|r| crate::reviewer::ReviewPoint {
-                    head: &r.sha,
-                    merge_base: &r.merge_base,
+                before.as_ref().filter(|r| r.base_ref == pr.base).map(|r| {
+                    crate::reviewer::ReviewPoint {
+                        head: &r.sha,
+                        merge_base: &r.merge_base,
+                    }
                 }),
             )?;
             wt = Some(w.clone());
@@ -704,8 +786,16 @@ impl Engine {
                     v.approve_recommended,
                     v.meta.duration_s
                 );
+                let incomplete = !v.meta.unseen.is_empty() || !v.meta.unseen_minor.is_empty();
+                let manual = incomplete.then(|| {
+                    if v.unable_reason.is_empty() {
+                        t(self.lang(), "reason.unseen")
+                    } else {
+                        v.unable_reason.clone()
+                    }
+                });
                 let kept = self.store.with(&key, |e| {
-                    if e.sha != pr.head {
+                    if !e.matches_pr(pr) {
                         return false; // a newer commit was queued while we reviewed this one
                     }
                     for f in &failed {
@@ -714,6 +804,7 @@ impl Engine {
                     e.push_round(Round {
                         sha: pr.head.clone(),
                         merge_base,
+                        base_ref: pr.base.clone(),
                         at: now(),
                         engine: v.meta.engine.clone(),
                         model: v.meta.model.clone(),
@@ -722,7 +813,7 @@ impl Engine {
                         resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
                         unseen_minor: v.meta.unseen_minor.clone(),
-                        unable: !v.unable_reason.trim().is_empty(),
+                        unable: incomplete || !v.unable_reason.trim().is_empty(),
                         since: v.meta.since.clone(),
                         duration_s: Some(v.meta.duration_s),
                         input_tokens: v.meta.input_tokens,
@@ -731,15 +822,16 @@ impl Engine {
                         partial_usage: v.meta.partial_usage,
                         ..Default::default()
                     });
+                    e.coverage_blocked = incomplete;
                     e.verdict = Some(v);
                     e.verdict_sha = pr.head.clone();
                     e.waits = 0;
                     e.retry_at = 0.0;
-                    e.error = None;
+                    e.error = manual.clone();
                     if e.note.as_ref().is_some_and(|n| n.kind == "wait") {
                         e.note = None;
                     }
-                    e.status = "reviewed".into();
+                    e.status = if incomplete { "failed" } else { "reviewed" }.into();
                     e.reviewed_at = now();
                     true
                 });
@@ -751,9 +843,15 @@ impl Engine {
                     );
                     return;
                 }
+                if let Some(msg) = manual {
+                    // A second model would receive the same opaque patch. Keep
+                    // the findings locally and request manual inspection once.
+                    self.coverage_hold(pr, &msg);
+                    return;
+                }
             }
             Err(err) => {
-                if self.store.get(&key).is_some_and(|e| e.sha != pr.head) {
+                if self.store.get(&key).is_some_and(|e| !e.matches_pr(pr)) {
                     info!(
                         "{key}: review of {} ended ({err:#}) after a newer commit was queued",
                         short(&pr.head)
@@ -772,7 +870,14 @@ impl Engine {
                 }
                 error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
-                let trouble = crate::reviewer::classify(&text, now());
+                // A coverage error can contain arbitrary changed paths. A file
+                // called quota.rs must not send this PR into unlimited backoff.
+                let coverage_failure = err.is::<review::CoverageFailure>();
+                let trouble = if coverage_failure {
+                    crate::reviewer::Trouble::Other
+                } else {
+                    crate::reviewer::classify(&text, now())
+                };
                 trace::emit(pr, "review.error", || {
                     json!({
                         "category": format!("{trouble:?}"), "failed_engines": failed.len(),
@@ -789,36 +894,50 @@ impl Engine {
                         error: text.clone(),
                     });
                 }
-                let (gave_up, first_wait, note) = self.store.with(&key, |e| {
+                let outcome = self.store.with(&key, |e| {
+                    if !e.matches_pr(pr) || e.aborted {
+                        return None;
+                    }
+                    e.coverage_blocked |= coverage_failure;
                     for f in &failed {
                         e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
                     }
                     e.error = Some(truncate(&text, 800));
-                    if let crate::reviewer::Trouble::Quota { until } = trouble {
-                        // The engine will work again by itself: wait for it, without using up an attempt.
-                        e.attempts = e.attempts.saturating_sub(1);
-                        e.waits += 1;
-                        e.retry_at = until.unwrap_or_else(|| now() + quota_backoff(e.waits));
-                        e.status = "retry".into();
-                        (false, e.waits == 1, String::new())
-                    } else if trouble == crate::reviewer::Trouble::Unavailable {
-                        // Signed out or not installed: nothing wrong with this PR, and every PR fails the same way
-                        // until the user fixes the engine. Wait like for a quota, checking often enough that a fixed
-                        // sign-in is picked up within half an hour.
-                        e.attempts = e.attempts.saturating_sub(1);
-                        e.waits += 1;
-                        e.retry_at = now() + quota_backoff(e.waits).min(SIGNIN_RETRY_MAX_S);
-                        e.status = "retry".into();
-                        (false, e.waits == 1, String::new())
-                    } else if e.attempts >= self.cfg.review.max_attempts {
-                        e.status = "failed".into();
-                        (true, false, self.stale_approve_note(e))
-                    } else {
-                        e.retry_at = now() + RETRY_PAUSE_S;
-                        e.status = "retry".into();
-                        (false, false, String::new())
-                    }
+                    let (gave_up, first_wait) =
+                        if let crate::reviewer::Trouble::Quota { until } = trouble {
+                            // The engine will work again by itself: wait for it, without using up an attempt.
+                            e.attempts = e.attempts.saturating_sub(1);
+                            e.waits += 1;
+                            e.retry_at = until.unwrap_or_else(|| now() + quota_backoff(e.waits));
+                            e.status = "retry".into();
+                            (false, e.waits == 1)
+                        } else if trouble == crate::reviewer::Trouble::Unavailable {
+                            // Signed out or not installed: nothing wrong with this PR, and every PR fails the same way
+                            // until the user fixes the engine. Wait like for a quota, checking often enough that a fixed
+                            // sign-in is picked up within half an hour.
+                            e.attempts = e.attempts.saturating_sub(1);
+                            e.waits += 1;
+                            e.retry_at = now() + quota_backoff(e.waits).min(SIGNIN_RETRY_MAX_S);
+                            e.status = "retry".into();
+                            (false, e.waits == 1)
+                        } else if e.attempts >= self.cfg.review.max_attempts {
+                            e.status = "failed".into();
+                            (true, false)
+                        } else {
+                            e.retry_at = now() + RETRY_PAUSE_S;
+                            e.status = "retry".into();
+                            (false, false)
+                        };
+                    Some((
+                        gave_up,
+                        first_wait,
+                        e.coverage_blocked,
+                        self.stale_approve_note(e),
+                    ))
                 });
+                let Some((gave_up, first_wait, coverage_blocked, note)) = outcome else {
+                    return;
+                };
                 self.store.save();
                 if first_wait {
                     let id = &failed[0].engine;
@@ -851,7 +970,11 @@ impl Engine {
                     };
                     self.note(&key, "wait", &msg, None);
                 }
-                if gave_up && !self.cfg.dry_run && review::always_approve(&self.cfg, pr, &self.me) {
+                if gave_up
+                    && !coverage_blocked
+                    && !self.cfg.dry_run
+                    && review::always_approve(&self.cfg, pr, &self.me)
+                {
                     // on the always-approve list: approve even though the review did not finish
                     match self.approve_without_review(pr, &text) {
                         Ok(()) => return,
@@ -866,7 +989,11 @@ impl Engine {
                         "note.review_failed",
                         &[("n", &attempts.to_string()), ("err", &truncate(&text, 400))],
                     );
-                    self.note(&key, "manual", &(msg + &note), None);
+                    if coverage_blocked {
+                        self.coverage_hold(pr, &msg);
+                    } else {
+                        self.note(&key, "manual", &(msg + &note), None);
+                    }
                 }
                 return;
             }
@@ -920,6 +1047,44 @@ impl Engine {
         self.store.save();
     }
 
+    fn discard_stale(&self, key: &str, e: &Entry) {
+        self.store.with(key, |current| {
+            if current.sha == e.sha
+                && current.base_ref == e.base_ref
+                && matches!(current.status.as_str(), "reviewed" | "awaiting_ci")
+            {
+                current.reset_for_rereview();
+                current.status = "stale".into();
+            }
+        });
+        info!(
+            "{key}: head or target changed, discarding verdict for {}",
+            short(&e.sha)
+        );
+    }
+
+    /// CI and line lookups can each take several requests. Validate the
+    /// target immediately before posting, including early and final comments.
+    fn ready_to_post(&self, e: &Entry, pr: &Pr) -> Result<bool> {
+        let latest = self.forge.fetch_pr(&pr.repo, pr.number)?;
+        let key = pr.key();
+        if latest.state != "open" {
+            self.store.with(&key, |current| current.mark_closed());
+            return Ok(false);
+        }
+        if latest.head != pr.head
+            || latest.base != pr.base
+            || latest.draft
+            || latest.author != pr.author
+            || ((latest.base_sha.is_empty() || latest.base_sha != pr.base_sha)
+                && !self.target_matches(e, &latest)?)
+        {
+            self.discard_stale(&key, e);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn finish(&self, key: &str) -> Result<()> {
         let (r, n) = parse_key(key)?;
         let pr = self.forge.fetch_pr(&r, n)?;
@@ -939,16 +1104,8 @@ impl Engine {
         } else {
             &e.verdict_sha
         };
-        if pr.head != *verdict_sha || e.sha != *verdict_sha {
-            self.store.with(key, |e| {
-                if e.sha == *verdict_sha {
-                    e.status = "stale".into();
-                }
-            });
-            info!(
-                "{key} got a new commit since the review, not posting the verdict for {}",
-                short(verdict_sha)
-            );
+        if pr.head != *verdict_sha || e.sha != *verdict_sha || !self.target_matches(&e, &pr)? {
+            self.discard_stale(key, &e);
             return Ok(());
         }
         let Some(verdict) = e.verdict.clone() else {
@@ -1017,6 +1174,9 @@ impl Engine {
                     footer.as_deref(),
                 );
                 if self.holds_secrets(key, &body) {
+                    return Ok(());
+                }
+                if !self.ready_to_post(&e, &pr)? {
                     return Ok(());
                 }
                 let (url, _) = self.forge.post_review(&pr, &body)?;
@@ -1098,6 +1258,9 @@ impl Engine {
             info!("[dry-run] {key} would post {event}: {}", out.display());
             return Ok(());
         }
+        if !self.ready_to_post(&e, &pr)? {
+            return Ok(());
+        }
         let (url, id) = self.forge.post_review(&pr, &body)?;
         self.store.with(key, |e| {
             e.status = "posted".into();
@@ -1116,13 +1279,7 @@ impl Engine {
         info!("{key}: posted {event} {url}");
         let mut extra = String::new();
         if event != "APPROVE" {
-            extra = match self.withdraw_old_approvals(&pr) {
-                Ok(s) => s,
-                Err(err) => {
-                    warn!("{key}: checking earlier approvals failed: {err:#}");
-                    format!("\n{}", t(self.lang(), "note.withdraw_error"))
-                }
-            };
+            extra = self.withdrawal_note(&pr);
         }
         self.note(
             key,
@@ -1142,13 +1299,16 @@ impl Engine {
         anyhow::ensure!(
             !self.cfg.dry_run
                 && current.head == pr.head
+                && current.base == pr.base
+                && current.base_sha == pr.base_sha
                 && self.allowed(&current.repo)
                 && review::always_approve(&self.cfg, &current, &self.me)
                 && self
                     .store
                     .get(&key)
                     .is_some_and(|entry| entry.status == "failed"
-                        && entry.sha == current.head
+                        && entry.matches_pr(&current)
+                        && !entry.coverage_blocked
                         && !entry.aborted),
             "PR no longer eligible for approval"
         );
@@ -1213,6 +1373,37 @@ impl Engine {
                 && k.starts_with(&prefix)
                 && ["posted", "direct_approved", "closed"].contains(&e.status.as_str())
                 && e.last_pr_status.as_ref().is_some_and(|s| s.ci == "none")
+        })
+    }
+
+    /// An incomplete round stays local, so there will be no posted comment to
+    /// trigger the usual withdrawal of earlier automatic approvals.
+    fn coverage_hold(&self, pr: &Pr, message: &str) {
+        let key = pr.key();
+        let lock = self.store.pr_lock(&key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = self.store.get(&key).filter(|e| {
+            e.matches_pr(pr) && e.status == "failed" && e.coverage_blocked && !e.aborted
+        }) else {
+            return;
+        };
+        let mut extra = self.stale_approve_note(&entry);
+        if !entry.approve_ids.is_empty() && !self.cfg.dry_run && self.allowed(&pr.repo) {
+            match self.forge.fetch_pr(&pr.repo, pr.number) {
+                Ok(current) if current.state == "open" && entry.matches_pr(&current) => {
+                    extra = self.withdrawal_note(&current);
+                }
+                Err(err) => warn!("{key}: cannot verify PR before withdrawal: {err:#}"),
+                _ => {}
+            }
+        }
+        self.note(&key, "manual", &format!("{message}{extra}"), None);
+    }
+
+    fn withdrawal_note(&self, pr: &Pr) -> String {
+        self.withdraw_old_approvals(pr).unwrap_or_else(|err| {
+            warn!("{}: checking earlier approvals failed: {err:#}", pr.key());
+            format!("\n{}", t(self.lang(), "note.withdraw_error"))
         })
     }
 
@@ -1390,7 +1581,7 @@ impl Engine {
                 let full = e0
                     .verdict
                     .as_ref()
-                    .filter(|_| e0.verdict_sha == sha && !published)
+                    .filter(|_| e0.verdict_sha == sha && e0.matches_pr(&pr) && !published)
                     .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
                     .map(|(v, d)| {
                         let footer = review::footer_text(

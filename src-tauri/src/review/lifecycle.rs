@@ -4,11 +4,37 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 impl Finding {
-    fn subject(&self) -> (&str, &str) {
+    pub(crate) fn subject(&self) -> (&str, &str) {
         (
             &self.path,
             raised_before(&self.title).unwrap_or(&self.title).trim(),
         )
+    }
+
+    /// Keep severity and evidence together, retaining the earlier issue's identity.
+    /// Return true if a pre-existing finding displaced a PR blocker, so the caller
+    /// can withhold approval even though the surviving finding alone would allow it.
+    #[must_use]
+    pub(crate) fn merge_duplicate(&mut self, mut other: Finding) -> bool {
+        let rank = |x: &Finding| {
+            let severity = super::SEVERITIES
+                .iter()
+                .position(|s| *s == x.severity)
+                .unwrap_or(usize::MAX);
+            (
+                severity,
+                !x.introduced_by_pr,
+                x.verification.trim().is_empty(),
+            )
+        };
+        if rank(&other) < rank(self) {
+            std::mem::swap(self, &mut other);
+        }
+        if self.issue_id.is_empty() && !other.issue_id.is_empty() {
+            self.issue_id.clone_from(&other.issue_id);
+            self.status.clone_from(&other.status);
+        }
+        !self.introduced_by_pr && super::blocks_approval(&other)
     }
 
     pub(super) fn identity(&self) -> String {

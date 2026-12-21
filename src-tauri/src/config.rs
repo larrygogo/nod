@@ -67,6 +67,8 @@ pub struct Review {
     pub claude_config_dir: String,
     pub model: String,
     pub timeout_min: f64,
+    /// Check selected high-risk paths in a fresh context before accepting a clean verdict.
+    pub targeted_recheck: bool,
     pub max_attempts: u32,
     /// How many pull requests one code-host account reviews at the same time. Two commits of the same PR never run
     /// together.
@@ -345,6 +347,7 @@ impl Default for Review {
             claude_config_dir: String::new(),
             model: String::new(),
             timeout_min: 25.0,
+            targeted_recheck: true,
             max_attempts: 2,
             concurrency: 3,
             ci_wait_max_min: 60.0,
@@ -1234,6 +1237,18 @@ mod tests {
         assert_eq!(back.scope.repos, vec!["acme/*"]);
         assert_eq!(back.approve.authors, vec!["dependabot[bot]"]);
         assert_eq!(back.notify.webhook.url, "https://example.com/h");
+    }
+
+    #[test]
+    fn targeted_recheck_defaults_on_for_old_configs_and_can_be_disabled() {
+        let old = parse("[review]\ntimeout_min = 10").unwrap();
+        assert!(old.review.targeted_recheck);
+        let mut draft = serde_json::to_value(&old).unwrap();
+        draft["review"]["targeted_recheck"] = serde_json::json!(false);
+        let changed: Config = serde_json::from_value(draft).unwrap();
+        let reloaded = parse(&dumps(&changed)).unwrap().validate().unwrap();
+        assert!(!reloaded.review.targeted_recheck);
+        assert_eq!(reloaded.review.timeout_min, 10.);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use super::api_tools::{
     covered, is_low_value, is_priority_path, is_secondary_path, opaque_section, pack, result_max,
-    split_diff, FileDiff, Tools,
+    FileDiff, Tools,
 };
 use super::{verdict_from_text, Engine};
 use crate::config::Config;
@@ -312,7 +312,6 @@ struct BatchSpec<'a> {
 /// The first user message, and the diff split into files.
 pub struct Prepared {
     pub user: String,
-    pub files: Vec<FileDiff>,
     /// Files whose whole diff is in the message.
     pub included: Vec<String>,
     /// Changed files the last review saw and the newer commits did not touch (a review of what changed since).
@@ -346,6 +345,7 @@ pub fn message(
         rmax,
         incremental,
         None,
+        &super::coverage::load(ctx).unwrap(),
     )
 }
 
@@ -361,6 +361,7 @@ fn message_for_batch(
     rmax: usize,
     incremental: bool,
     batch: Option<&BatchSpec<'_>>,
+    files: &[FileDiff],
 ) -> Prepared {
     let read = |n: &str| std::fs::read_to_string(ctx.join(n)).unwrap_or_default();
     let en = cfg.language == "en";
@@ -369,7 +370,6 @@ fn message_for_batch(
     } else {
         tools(&cfg.language)
     };
-    let files = split_diff(&read("diff.patch"));
     // a review of what changed since the last one (see `builds_on_last`): that change goes in, with the PR's diffs of
     // the files it touches; the files it does not touch were seen by that review
     let since = read(crate::review::INCREMENTAL_PATCH);
@@ -420,7 +420,7 @@ fn message_for_batch(
                     .cloned()
                     .partition(|f| changed.contains(&f.path) || previous_unseen.contains(&f.path))
             }
-            None => (files.clone(), vec![]),
+            None => (files.to_vec(), vec![]),
         }
     };
     if prev.is_some() {
@@ -467,13 +467,15 @@ fn message_for_batch(
         list_files(&mut user, &sizes, en);
     }
     // Only use patch content already supplied. Never displace a diff or a tool response.
-    let checks = crate::review::checks::for_diff(if prev.is_some() { &since } else { &p.text }, en);
-    if user.len() + checks.len() + 2 * rmax <= space * 9 / 10 {
-        user.push_str(&checks);
+    if !ctx.join(crate::review::RECHECK).is_file() {
+        let checks =
+            crate::review::checks::for_diff(if prev.is_some() { &since } else { &p.text }, en);
+        if user.len() + checks.len() + 2 * rmax <= space * 9 / 10 {
+            user.push_str(&checks);
+        }
     }
     Prepared {
         user,
-        files,
         included: p.included,
         before: before.into_iter().map(|f| f.path).collect(),
     }
@@ -505,6 +507,13 @@ fn batch_banner(en: bool, b: &BatchSpec<'_>) -> String {
             b.total
         )
     };
+    if b.index + 1 == b.total {
+        out.push_str(if en {
+            "\nBefore the final verdict, cross-check contracts and data flow across batches using the file list, earlier notes and targeted get_diff calls. Report any missed interaction or changed severity with concrete evidence.\n"
+        } else {
+            "\n最终结论前，根据文件清单和前面各批的记录，定向调用 get_diff 交叉核对跨模块接口、数据流和状态变更。若发现遗漏的交互问题或需要调整评级，请给出具体证据。\n"
+        });
+    }
     if !b.prior_notes.is_empty() {
         out.push_str(if en {
             "\nFindings already recorded in earlier batches (do not duplicate; check interactions if relevant):\n"
@@ -525,6 +534,7 @@ fn builds_on_last(ctx: &Path, with_tools: bool, space: usize) -> bool {
         && crate::review::Previous::read(ctx).is_some()
         && std::fs::metadata(ctx.join(crate::review::INCREMENTAL_PATCH))
             .is_ok_and(|m| m.len() as usize + 64 <= space * 9 / 10 / 2)
+        && super::coverage::valid_increment(ctx)
 }
 
 /// List changed files with their sizes, up to [`LIST_MAX`].
@@ -543,7 +553,12 @@ fn list_files(user: &mut String, files: &[(String, usize)], en: bool) {
 }
 
 #[allow(clippy::result_large_err)]
-fn post(cfg: &Config, body: &Value, timeout: Duration) -> std::result::Result<Value, ureq::Error> {
+fn post(
+    cfg: &Config,
+    body: &Value,
+    timeout: Duration,
+    retry_transport: bool,
+) -> std::result::Result<Value, ureq::Error> {
     let a = &cfg.review.api;
     let base = a.base_url.trim_end_matches('/');
     // other protocols: the same conversation, translated on the way out and back
@@ -578,14 +593,16 @@ fn post(cfg: &Config, body: &Value, timeout: Duration) -> std::result::Result<Va
             // the request never got to the server (refused, no local port free, name not resolved): nothing was
             // asked of the model yet, so asking again costs nothing
             Err(ureq::Error::Transport(e))
-                if tries < CONNECT_RETRIES.len() && not_connected(&e) =>
+                if retry_transport && tries < CONNECT_RETRIES.len() && not_connected(&e) =>
             {
                 crate::warn!("cannot reach {url} ({e}); trying again");
                 std::thread::sleep(CONNECT_RETRIES[tries]);
                 tries += 1;
             }
             // transient upstream gateway blip (502/503/504): retry briefly before failing a long review
-            Err(ureq::Error::Status(code @ (502..=504), _)) if gw_tries < GATEWAY_RETRIES.len() => {
+            Err(ureq::Error::Status(code @ (502..=504), _))
+                if retry_transport && gw_tries < GATEWAY_RETRIES.len() =>
+            {
                 crate::warn!("{url} returned HTTP {code}; trying again");
                 std::thread::sleep(GATEWAY_RETRIES[gw_tries]);
                 gw_tries += 1;
@@ -838,16 +855,16 @@ struct Outcome {
     seen: BTreeSet<String>,
 }
 
-/// Sort the changed files the model did not see. The low-value and binary categories are retained for reporting,
-/// while every changed file still has to be fetched before the review can finish.
+/// Only text can be fetched. Opaque sections are always marked for manual
+/// review after the text passes this check, without asking for the same marker again.
 fn unseen(tools: &Tools, seen: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
     let (mut hold, mut minor) = (vec![], vec![]);
     for f in tools.files() {
         let opaque = opaque_section(&f.text);
-        if !opaque && seen.contains(&f.path) {
+        if opaque || seen.contains(&f.path) {
             continue;
         }
-        if is_low_value(&f.path) || (opaque && tools.really_binary(&f.path)) {
+        if is_low_value(&f.path) {
             minor.push(f.path.clone());
         } else {
             hold.push(f.path.clone());
@@ -996,6 +1013,7 @@ impl Talk<'_> {
             result_max(self.window),
             self.incremental,
             self.batch,
+            self.tools.files(),
         );
         let m = json!({"role": "user", "content": p.user});
         if size(&m) >= first {
@@ -1387,8 +1405,8 @@ fn merge_batch_outcomes(
 ) -> Outcome {
     let mut combined_seen = BTreeSet::new();
     let mut findings: Vec<crate::review::Finding> = Vec::new();
-    let mut seen_findings = std::collections::HashSet::new();
-    let mut open_issue_ids = std::collections::HashSet::new();
+    let mut by_location = HashMap::<_, usize>::new();
+    let mut by_id = HashMap::<String, usize>::new();
     let mut resolved: Vec<crate::review::Resolution> = Vec::new();
     let mut seen_resolved = std::collections::HashSet::new();
     let mut summaries: Vec<String> = Vec::new();
@@ -1425,20 +1443,27 @@ fn merge_batch_outcomes(
             unable_reasons.push(format!("[{label}] {u}"));
         }
         for f in o.verdict.findings {
-            let id = f.issue_id.trim().to_string();
-            if !id.is_empty() && !open_issue_ids.insert(id) {
+            let (path, title) = f.subject();
+            let key = (path.to_owned(), f.line, title.to_owned());
+            let id = f.issue_id.trim().to_owned();
+            let prior = by_id.get(&id).copied().or_else(|| {
+                by_location.get(&key).copied().filter(|&i| {
+                    id.is_empty() || findings[i].issue_id.is_empty() || findings[i].issue_id == id
+                })
+            });
+            let i = prior.unwrap_or(findings.len());
+            by_location.insert(key, i);
+            if !id.is_empty() {
+                by_id.insert(id, i);
+            }
+            if prior.is_none() {
+                findings.push(f);
                 continue;
             }
-            let key = (
-                f.path.clone(),
-                f.line,
-                crate::review::raised_before(&f.title)
-                    .unwrap_or(&f.title)
-                    .trim()
-                    .to_string(),
-            );
-            if seen_findings.insert(key) {
-                findings.push(f);
+            if findings[i].merge_duplicate(f) {
+                // Contradictory attribution needs a human decision, not a
+                // synthetic finding combining unrelated evidence and severity.
+                approve_recommended = false;
             }
         }
         for r in o.verdict.resolved {
@@ -1449,14 +1474,17 @@ fn merge_batch_outcomes(
     }
     // If any batch kept an earlier issue open, drop conflicting resolutions from other batches
     // so review::reconcile never rejects the merged verdict for "finding both resolved and open".
-    resolved.retain(|r| !open_issue_ids.contains(r.issue_id.trim()));
+    resolved.retain(|r| !by_id.contains_key(r.issue_id.trim()));
     if let Some(note) = extra_unable.filter(|s| !s.trim().is_empty()) {
         unable_reasons.push(note);
     }
 
     let tools = Tools::new(wt, all_files.to_vec(), result_max(OPEN_WINDOW));
     let (unseen_hold, unseen_minor) = unseen(&tools, &combined_seen);
-    if !unseen_hold.is_empty() || !unseen_minor.is_empty() {
+    if !unseen_hold.is_empty()
+        || !unseen_minor.is_empty()
+        || findings.iter().any(crate::review::blocks_approval)
+    {
         approve_recommended = false;
     }
     let sep = if en { " " } else { "；" };
@@ -1468,6 +1496,7 @@ fn merge_batch_outcomes(
 
     Outcome {
         verdict: Verdict {
+            coverage: vec![],
             resolved,
             summary,
             findings,
@@ -1499,6 +1528,7 @@ fn converse(
     start: Instant,
     batch: Option<&BatchSpec<'_>>,
     batch_deadline: Option<Duration>,
+    files: &[FileDiff],
 ) -> Result<Ended> {
     let en = cfg.language == "en";
     let key = pr.tracking_key();
@@ -1506,6 +1536,9 @@ fn converse(
     // which keeps the review well inside the limit after which the worker takes it for dead and queues it again
     let total_limit = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
     let limit = batch_deadline.map_or(total_limit, |d| d.min(total_limit));
+    // The optional second pass shares the primary review's time limit.
+    // No extra closing request or transport retries after exhausting it.
+    let recheck = ctx.join(crate::review::RECHECK).is_file();
     let mut late_sent = false;
     // a request that broke off (timed out at the limit, or the network) after some reading: withdraw and ask once
     let mut broke_off = false;
@@ -1525,12 +1558,13 @@ fn converse(
         rmax,
         incremental,
         batch,
+        files,
     );
     trace::emit(pr, "api.context", || {
         json!({
             "model": cfg.review.api.model, "protocol": cfg.review.api.protocol,
             "tools": with_tools, "incremental": incremental, "window_bytes": window,
-            "prompt_bytes": prep.user.len(), "files": prep.files.len(),
+            "prompt_bytes": prep.user.len(), "files": files.len(),
             "included": prep.included.len(), "previous": prep.before.len(),
             "discussion_bytes": discussion.len(),
             "batch": batch.map(|b| format!("{}/{}", b.index + 1, b.total))
@@ -1560,7 +1594,7 @@ fn converse(
         seen_ranges: vec![],
         // what the last review or earlier batches saw counts as seen
         seen_inline: prep.before.into_iter().collect(),
-        tools: Tools::new(wt, prep.files, rmax),
+        tools: Tools::new(wt, files.to_vec(), rmax),
     };
     t.size_pages();
     let mut requests = 0u64;
@@ -1606,7 +1640,7 @@ fn converse(
             bail!("the review was stopped");
         }
         let late = start.elapsed() >= limit;
-        if late && late_sent {
+        if late && (recheck || late_sent) {
             bail!(
                 "the API review did not finish within {} minutes",
                 cfg.review.timeout_min
@@ -1648,7 +1682,13 @@ fn converse(
         }
         requests += 1;
         let sent = size(&body["messages"]);
-        let timeout = if late {
+        let timeout = if recheck {
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                bail!("no time left for recheck");
+            }
+            left
+        } else if late {
             late_sent = true;
             limit.clamp(Duration::from_secs(60), Duration::from_secs(300))
         } else {
@@ -1663,7 +1703,7 @@ fn converse(
             })
         });
         let request_started = Instant::now();
-        let result = post(cfg, &body, timeout);
+        let result = post(cfg, &body, timeout, !recheck);
         trace::emit(pr, "api.response", || {
             let mut data =
                 json!({"request": requests, "elapsed_ms": request_started.elapsed().as_millis()});
@@ -2085,6 +2125,7 @@ impl Api {
         discussion: &str,
         platform: &str,
         start: Instant,
+        files: &[FileDiff],
     ) -> Result<Option<Outcome>> {
         let window = start_window(cfg);
         if window < BATCH_MIN_WINDOW {
@@ -2093,8 +2134,6 @@ impl Api {
         let defs = size(&Tools::defs());
         let space = window.saturating_sub(reserve(window) + SYSTEM.len() + 64 + defs);
         let incremental = builds_on_last(ctx, true, space);
-        let diff_text = std::fs::read_to_string(ctx.join("diff.patch")).unwrap_or_default();
-        let files = split_diff(&diff_text);
         let mut covered_before: BTreeSet<String> = BTreeSet::new();
         if incremental {
             if let Some(prev) = crate::review::Previous::read(ctx) {
@@ -2104,7 +2143,7 @@ impl Api {
                     .iter()
                     .chain(prev.unseen_minor.iter())
                     .collect::<BTreeSet<_>>();
-                for f in &files {
+                for f in files {
                     if !changed.contains(&f.path) && !previous_unseen.contains(&f.path) {
                         covered_before.insert(f.path.clone());
                     }
@@ -2115,13 +2154,13 @@ impl Api {
             let rm = result_max(win);
             let sp = win.saturating_sub(reserve(win) + SYSTEM.len() + 64 + defs);
             let inc = builds_on_last(ctx, true, sp);
-            let sample =
-                message_for_batch(cfg, pr, ctx, discussion, platform, true, sp, rm, inc, None);
+            let sample = message_for_batch(
+                cfg, pr, ctx, discussion, platform, true, sp, rm, inc, None, files,
+            );
             (sp * 9 / 10)
                 .saturating_sub(
                     sample.user.len().saturating_sub(
-                        sample
-                            .files
+                        files
                             .iter()
                             .filter(|f| sample.included.contains(&f.path))
                             .map(|f| f.text.len())
@@ -2131,7 +2170,7 @@ impl Api {
                 .saturating_sub((4 * rm).min(sp / 2))
         };
         let base_room = estimate_room(window);
-        let Some(mut pending_batches) = plan_batches(&files, &covered_before, base_room) else {
+        let Some(mut pending_batches) = plan_batches(files, &covered_before, base_room) else {
             return Ok(None);
         };
         let mut total = pending_batches.len();
@@ -2199,6 +2238,7 @@ impl Api {
                 start,
                 Some(&spec),
                 Some(deadline),
+                files,
             ) {
                 Ok(Ended::Done(o)) => {
                     already_covered.extend(o.seen.iter().cloned());
@@ -2211,7 +2251,7 @@ impl Api {
                     if now_window < last_window && !pending_batches.is_empty() {
                         last_window = now_window;
                         if let Some(replanned) =
-                            plan_batches(&files, &already_covered, estimate_room(now_window))
+                            plan_batches(files, &already_covered, estimate_room(now_window))
                         {
                             let cap = MAX_BATCHES.saturating_sub(idx).max(1);
                             let mut next = replanned;
@@ -2271,7 +2311,7 @@ impl Api {
         }
         Ok(Some(merge_batch_outcomes(
             outcomes,
-            &files,
+            files,
             wt,
             extra_unable,
             en,
@@ -2295,10 +2335,11 @@ impl Engine for Api {
         let start = Instant::now();
         // no child process to kill: a direct approval asks this review to stop between its requests
         let _running = crate::util::track_in_process(&pr.tracking_key());
-        let o = match Api::try_batched(cfg, pr, wt, ctx, discussion, platform, start)? {
+        let files = super::coverage::load(ctx).map_err(super::CoverageFailure::from)?;
+        let o = match Api::try_batched(cfg, pr, wt, ctx, discussion, platform, start, &files)? {
             Some(o) => Box::new(o),
             None => match converse(
-                cfg, pr, wt, ctx, discussion, platform, true, start, None, None,
+                cfg, pr, wt, ctx, discussion, platform, true, start, None, None, &files,
             )? {
                 Ended::Done(o) => o,
                 Ended::NoTools => {
@@ -2307,7 +2348,7 @@ impl Engine for Api {
                         pr.key()
                     );
                     match converse(
-                        cfg, pr, wt, ctx, discussion, platform, false, start, None, None,
+                        cfg, pr, wt, ctx, discussion, platform, false, start, None, None, &files,
                     )? {
                         Ended::Done(o) => o,
                         Ended::NoTools => unreachable!("only a request with tools ends this way"),
@@ -2325,13 +2366,19 @@ impl Engine for Api {
             } else {
                 String::new()
             };
-            bail!("review did not cover {count} changed file(s): {listed}{suffix}");
+            bail!(super::CoverageFailure(format!(
+                "review did not cover {count} changed file(s): {listed}{suffix}"
+            )));
         }
         let mut v = o.verdict;
         // the model's own "_meta", if it wrote one, is not trusted
         v.meta = Default::default();
-        v.meta.unseen = o.unseen;
-        v.meta.unseen_minor = o.unseen_minor;
+        let opaque = files
+            .into_iter()
+            .filter(|f| opaque_section(&f.text))
+            .map(|f| f.path)
+            .collect();
+        super::coverage::mark_opaque(&mut v, opaque, cfg.language == "en");
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.turns = Some(o.requests);
         v.meta.partial_usage = o.partial_usage;
@@ -2365,6 +2412,7 @@ impl Engine for Api {
 
 #[cfg(test)]
 mod tests {
+    use super::super::api_tools::split_diff;
     use super::*;
     use crate::forge::http::fake;
     use crate::review::tests::pr;
@@ -2401,8 +2449,17 @@ mod tests {
         fs::create_dir_all(&ctx).unwrap();
         fs::write(wt.join("src/main.rs"), "fn main() {\n    run();\n}\n").unwrap();
         fs::write(ctx.join("diff.patch"), diff).unwrap();
+        fs::write(
+            ctx.join("changed-files.z"),
+            split_diff(diff)
+                .iter()
+                .map(|f| format!("{}\0", f.path))
+                .collect::<String>(),
+        )
+        .unwrap();
         fs::write(ctx.join("diffstat.txt"), "src/main.rs | 3 +").unwrap();
         fs::write(ctx.join("commits.txt"), "abc fix").unwrap();
+        fs::write(ctx.join("merge_base.txt"), "test-base").unwrap();
         (d, wt, ctx)
     }
 
@@ -2450,6 +2507,7 @@ mod tests {
             &cfg,
             &json!({"model": "m", "messages": []}),
             Duration::from_secs(5),
+            true,
         )
         .unwrap();
         assert_eq!(res["model"], "deepseek-chat");
@@ -2468,6 +2526,7 @@ mod tests {
             &cfg,
             &json!({"model": "m", "messages": []}),
             Duration::from_secs(5),
+            true,
         )
         .unwrap_err();
         assert!(matches!(err, ureq::Error::Transport(_)));
@@ -2550,6 +2609,73 @@ mod tests {
     }
 
     const ROUTE: &str = "POST /v1/chat/completions";
+
+    #[test]
+    fn router_rechecks_in_a_fresh_context_and_honours_the_switch() {
+        use crate::reviewer::{Reviewer, Router, Workspace};
+        use std::sync::Arc;
+
+        let diff = diff_of("ui/tip.tsx", 2)
+            .replace("line 0 of ui/tip.tsx", "onMouseEnter={show}")
+            .replace("line 1 of ui/tip.tsx", "if (e.key === 'Escape') hide()")
+            + &diff_of("other.rs", 1);
+        let (dir, wt, ctx) = setup(&diff);
+        let router = Router {
+            ws: Arc::new(Workspace {
+                root: dir.path().into(),
+                account: "test".into(),
+                forge: Arc::new(crate::forge::gitea::Gitea::new(
+                    "https://example.invalid",
+                    "",
+                )),
+            }),
+            platform: "Gitea",
+            me: "bob".into(),
+        };
+        let mut first = crate::review::tests::clean();
+        first.summary = "unique primary verdict".into();
+        let primary = reply(&serde_json::to_string(&first).unwrap());
+        let mut second = crate::review::tests::clean();
+        second.summary = "ui/tip.tsx:2 only handles Escape inside the tip.".into();
+        let mut issue = crate::review::tests::finding("medium", true, 2);
+        issue.path = "ui/tip.tsx".into();
+        issue.verification =
+            "Hover leaves focus in the input. The tip never receives its keydown.".into();
+        second.findings.push(issue);
+        let server = fake::serve(vec![
+            (ROUTE, 200, primary.clone()),
+            (ROUTE, 200, reply(&serde_json::to_string(&second).unwrap())),
+            (ROUTE, 200, primary),
+        ]);
+        let mut cfg = config(&server.url, 200);
+        cfg.review.engines = Some(vec!["api".into()]);
+        let mut sample = pr("alice");
+        sample.number = 7521;
+        let ask = |cfg: &Config| {
+            router
+                .ask(cfg, &sample, &wt, &ctx, "", &mut vec![], &|_, _| {})
+                .unwrap()
+        };
+        let v = ask(&cfg);
+        assert!(!v.approve_recommended);
+        assert!(v.unable_reason.is_empty(), "{v:?}");
+        assert_eq!(v.findings, second.findings);
+        assert_eq!(v.summary, second.summary);
+        assert_eq!(v.meta.turns, Some(2));
+        let requests = bodies(&server);
+        assert_eq!(requests.len(), 2);
+        let first = requests[0]["messages"].to_string();
+        let next = requests[1]["messages"].to_string();
+        assert!(first.contains("other.rs") && first.contains("ui/tip.tsx"));
+        assert!(!first.contains("Independent counterexample review"));
+        assert!(next.contains("Independent counterexample review") && next.contains("ui/tip.tsx"));
+        assert!(!next.contains("unique primary verdict") && !next.contains("other.rs"));
+        assert_eq!(requests[0]["model"], requests[1]["model"]);
+        assert_eq!(fs::read_to_string(ctx.join("diff.patch")).unwrap(), diff);
+        cfg.review.targeted_recheck = false;
+        assert!(ask(&cfg).approve_recommended);
+        assert_eq!(bodies(&server).len(), 3);
+    }
 
     /// The model list: OpenAI's ids, Gemini's names without "models/" and only those that generate content, with
     /// their context length and display name; the key goes the way the protocol takes it.
@@ -2860,7 +2986,11 @@ mod tests {
             let diff = diff_of("src/main.rs", 3) + &diff_of("src/big.rs", 2000);
             let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
             let (_d, wt, ctx) = setup(&diff);
-            fs::write(ctx.join(crate::review::INCREMENTAL_PATCH), "+SINCE-LINE\n").unwrap();
+            fs::write(
+                ctx.join(crate::review::INCREMENTAL_PATCH),
+                "diff --git a/src/main.rs b/src/main.rs\n+SINCE-LINE\n",
+            )
+            .unwrap();
             fs::write(ctx.join(crate::review::INCREMENTAL_FILES), "src/main.rs").unwrap();
             let prev = crate::review::Previous {
                 sha: "c0ffee00".into(),
@@ -2877,7 +3007,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_string();
-            assert!(user.contains("## incremental.patch\n```diff\n+SINCE-LINE\n"));
+            assert!(user.contains("## incremental.patch") && user.contains("+SINCE-LINE\n"));
             assert!(user.contains("PREVIOUS_REVIEW") && user.contains("+line 2 of src/main.rs"));
             assert!(!user.contains("+line 0 of src/big.rs"));
             if unseen_before {
@@ -2892,6 +3022,33 @@ mod tests {
                         && user.contains("- src/big.rs (")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn missing_or_mismatched_incremental_list_requires_the_full_diff() {
+        let (_d, wt, ctx) = setup(&(diff_of("a.rs", 1) + &diff_of("b.rs", 1)));
+        fs::write(
+            ctx.join(crate::review::INCREMENTAL_PATCH),
+            diff_of("b.rs", 1),
+        )
+        .unwrap();
+        assert!(crate::review::Previous {
+            sha: "abc12345".into(),
+            ..Default::default()
+        }
+        .write(&ctx));
+        for list in [None, Some("a.rs")] {
+            if let Some(list) = list {
+                fs::write(ctx.join(crate::review::INCREMENTAL_FILES), list).unwrap();
+            }
+            let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+            Api.ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+                .unwrap();
+            let requests = bodies(&f);
+            let user = requests[0]["messages"][1]["content"].as_str().unwrap();
+            assert!(user.contains("+line 0 of a.rs") && user.contains("+line 0 of b.rs"));
+            assert!(!user.contains("## incremental.patch"));
         }
     }
 
@@ -3754,11 +3911,10 @@ mod tests {
         assert!(!crate::util::abort_target_exists(&p.key()));
     }
 
-    /// Regression (redteam-3): one `-diff` line in the PR's .gitattributes made git print a source file's change as
-    /// "Binary files … differ"; that line counted as seen and the review approved. A file git showed no changes of is
-    /// never seen, and only a really binary one (binary extension and content, or deleted) is let through.
+    /// Even an image with binary content needs manual verification. One
+    /// model response suffices for the other changes, with or without tools.
     #[test]
-    fn a_change_git_did_not_show_holds_the_approval_unless_really_binary() {
+    fn binary_assets_and_hidden_source_require_manual_review_without_nudges() {
         let bin = |p: &str| {
             format!(
                 "diff --git a/{p} b/{p}
@@ -3799,10 +3955,13 @@ Binary files a/{p} and b/{p} differ
             }
             routes.push((ROUTE, 200, reply(&verdict(true))));
             let f = fake::serve(routes);
-            let err = Api
+            let v = Api
                 .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
-                .unwrap_err();
-            let text = err.to_string();
+                .unwrap();
+            assert!(!v.approve_recommended);
+            assert_eq!(v.meta.unseen.len(), 4);
+            assert_eq!(bodies(&f).len(), if with_tools { 1 } else { 2 });
+            let text = v.unable_reason;
             assert!(text.contains("src/auth.rs"), "tools: {with_tools}, {text}");
             assert!(text.contains("img/fake.png"), "tools: {with_tools}, {text}");
             assert!(text.contains("img/logo.png"), "tools: {with_tools}, {text}");
@@ -3915,11 +4074,7 @@ Connection: close
         );
         fs::create_dir_all(&ctx).unwrap();
         let base = format!("{commit}^");
-        fs::write(
-            ctx.join("diff.patch"),
-            git(&["diff", "-U8", &base, &commit], &wt),
-        )
-        .unwrap();
+        super::super::coverage::generate(&wt, &ctx, &base, None, false).unwrap();
         fs::write(
             ctx.join("diffstat.txt"),
             git(&["diff", "--stat=200", &base, &commit], &wt),
@@ -4253,6 +4408,62 @@ approve_recommended: {} unable: {:?}",
     }
 
     #[test]
+    fn merge_keeps_strongest_evidence_in_both_orders_with_or_without_issue_id() {
+        let d = tempfile::tempdir().unwrap();
+        let files = split_diff(&diff_of("a.py", 3));
+        for id in ["", "ongoing"] {
+            let outcome = |sev: &str| {
+                let mut v = crate::review::tests::clean();
+                let mut f = crate::review::tests::finding(sev, true, 1);
+                f.issue_id = id.into();
+                f.verification = format!("{sev} evidence");
+                if !id.is_empty() && sev == "high" {
+                    f.line = 20;
+                }
+                v.findings.push(f);
+                Outcome {
+                    verdict: v,
+                    model: "fake".into(),
+                    requests: 1,
+                    input: 10,
+                    cached: None,
+                    output: None,
+                    partial_usage: false,
+                    unseen: vec![],
+                    unseen_minor: vec![],
+                    seen: BTreeSet::from(["a.py".to_string()]),
+                }
+            };
+            for (a, b) in [("low", "high"), ("high", "low")] {
+                let v = merge_batch_outcomes(
+                    vec![("b1".into(), outcome(a)), ("b2".into(), outcome(b))],
+                    &files,
+                    d.path(),
+                    None,
+                    true,
+                )
+                .verdict;
+                assert_eq!(v.findings.len(), 1);
+                assert_eq!(v.findings[0].severity, "high");
+                assert_eq!(v.findings[0].verification, "high evidence");
+                assert!(!v.approve_recommended);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_patch_never_reaches_a_model() {
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 2));
+        fs::remove_file(ctx.join("diff.patch")).unwrap();
+        let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let err = Api
+            .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        assert!(err.to_string().contains("diff.patch"));
+        assert!(bodies(&f).is_empty());
+    }
+
+    #[test]
     fn merge_batch_outcomes_dedups_issue_ids_and_prefers_open_over_resolved() {
         let d = tempfile::tempdir().unwrap();
         let files = split_diff(&diff_of("src/a.rs", 3));
@@ -4273,6 +4484,7 @@ approve_recommended: {} unable: {:?}",
         };
         let o1 = Outcome {
             verdict: Verdict {
+                coverage: vec![],
                 resolved: vec![],
                 summary: "batch 1".into(),
                 findings: vec![open_finding],
@@ -4292,6 +4504,7 @@ approve_recommended: {} unable: {:?}",
         };
         let o2 = Outcome {
             verdict: Verdict {
+                coverage: vec![],
                 resolved: vec![
                     crate::review::Resolution {
                         issue_id: "id-1".into(),
@@ -4362,6 +4575,7 @@ approve_recommended: {} unable: {:?}",
             "",
             "GitHub",
             Instant::now(),
+            &super::super::coverage::load(&ctx).unwrap(),
         )
         .unwrap()
         .expect("the oversized PR should use batches");

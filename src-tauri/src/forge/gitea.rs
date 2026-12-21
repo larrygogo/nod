@@ -65,6 +65,7 @@ impl Gitea {
             url: s(d, "html_url"),
             head: d["head"]["sha"].as_str().unwrap_or_default().into(),
             base: d["base"]["ref"].as_str().unwrap_or_default().into(),
+            base_sha: d["base"]["sha"].as_str().unwrap_or_default().into(),
             state: if d["merged"].as_bool() == Some(true) {
                 "merged".into()
             } else {
