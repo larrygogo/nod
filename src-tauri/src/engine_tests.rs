@@ -43,6 +43,8 @@ struct World {
     post_delay_ms: u64,
     post_fail: bool,
     checkout_delay_ms: u64,
+    /// Opt in to real checkout and ref validation against a local repository.
+    git_root: Option<PathBuf>,
     /// What each checkout was asked to build on (the commit the last review looked at).
     since: Vec<Option<String>>,
     claude_proc: bool,
@@ -74,6 +76,19 @@ struct World {
 struct Fake(Arc<Mutex<World>>);
 
 impl Fake {
+    fn router(&self) -> Option<crate::reviewer::Router> {
+        let root = self.w().git_root.clone()?;
+        Some(crate::reviewer::Router {
+            ws: Arc::new(crate::reviewer::Workspace {
+                forge: Arc::new(self.clone()),
+                account: "github".into(),
+                root,
+            }),
+            platform: "GitHub",
+            me: "me".into(),
+        })
+    }
+
     fn w(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap()
     }
@@ -103,7 +118,12 @@ impl Fake {
 impl Forge for Fake {
     fn remote(&self, _repo: &str) -> Result<crate::forge::Remote> {
         Ok(crate::forge::Remote::Git {
-            url: "https://example.invalid/o/r.git".into(),
+            url: self
+                .w()
+                .git_root
+                .as_ref()
+                .map(|dir| dir.join("origin").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "https://example.invalid/o/r.git".into()),
             header: None,
         })
     }
@@ -190,16 +210,22 @@ impl Forge for Fake {
 }
 
 impl Reviewer for Fake {
-    fn current_merge_base(&self, _: &Pr) -> Result<String> {
+    fn current_merge_base(&self, pr: &Pr) -> Result<String> {
+        if let Some(router) = self.router() {
+            return router.current_merge_base(pr);
+        }
         Ok(self.w().merge_base.clone())
     }
 
     fn checkout(
         &self,
-        _: &Pr,
+        pr: &Pr,
         since: Option<crate::reviewer::ReviewPoint<'_>>,
     ) -> Result<(PathBuf, PathBuf)> {
         self.w().since.push(since.map(|r| r.head.to_owned()));
+        if let Some(router) = self.router() {
+            return router.checkout(pr, since);
+        }
         let d = self.w().checkout_delay_ms;
         thread::sleep(Duration::from_millis(d));
         Ok(("wt".into(), "ctx".into()))
@@ -257,7 +283,11 @@ impl Reviewer for Fake {
         }
         Ok(verdict)
     }
-    fn cleanup(&self, _: &Pr, _: &Path) {}
+    fn cleanup(&self, pr: &Pr, wt: &Path) {
+        if let Some(router) = self.router() {
+            router.cleanup(pr, wt);
+        }
+    }
 }
 
 impl Notifier for Fake {
@@ -492,6 +522,25 @@ fn always_approve_list_approves_when_the_review_fails() {
         (e(&en).status.as_str(), e(&en).event.as_deref()),
         ("posted", Some("APPROVE"))
     );
+}
+
+#[test]
+fn always_approve_after_engine_failure_still_checks_the_merge_base() {
+    let (f, en, _dir) = setup();
+    f.w().pr_base_sha = "unchanged".into();
+    f.w().claude_fail = true;
+    // The fake checkout records the default base. Git sees a different one at publication.
+    f.w().merge_base = "new-ancestor".into();
+    let en = with_cfg(&en, |c| {
+        c.review.max_attempts = 1;
+        c.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    en.review_one(&f.pr());
+    assert!(f.w().posts.is_empty());
+    assert_eq!(e(&en).status, "failed");
 }
 
 /// Your own PR cannot be approved, list or not.
@@ -2234,13 +2283,115 @@ fn audit_stale_comments_never_ship_even_before_ci_passes() {
 }
 
 #[test]
-fn audit_host_without_base_sha_rechecks_merge_base_after_ci() {
-    let (f, en, _dir) = setup();
+fn audit_rechecks_merge_base_after_ci_even_with_an_unchanged_host_sha() {
+    for sha in ["", "unchanged"] {
+        for (verdict, ci) in [
+            (clean(), "success"),
+            (bad(), "success"),
+            (minor(), "pending"),
+        ] {
+            let (f, en, _dir) = setup();
+            f.w().pr_base_sha = sha.into();
+            f.w().verdict = Some(verdict);
+            f.w().ci = ci.into();
+            f.w().change_ancestor_during_ci = true;
+            en.review_one(&f.pr());
+            assert!(f.w().posts.is_empty(), "the base moved during CI");
+            assert_eq!(e(&en).status, "stale");
+        }
+    }
+}
+
+#[test]
+fn checkout_and_publication_use_fetched_refs_despite_stale_host_metadata() {
+    let (f, en, dir) = setup();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&origin)
+            .args([
+                "-c",
+                "user.name=Nod",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let commit = |name: &str| {
+        std::fs::write(origin.join(name), name).unwrap();
+        git(&["add", name]);
+        git(&["commit", "-qm", name]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let base = commit("base");
+    git(&["checkout", "-qb", "topic"]);
+    let first = commit("first");
+    let head = commit("second");
+    git(&["update-ref", "refs/pull/1/head", &head]);
+    git(&["checkout", "-q", "main"]);
+    commit("unrelated");
+
+    f.w().git_root = Some(dir.path().to_path_buf());
+    f.w().pr_base_sha = base.clone();
+    f.w().pr_head = first.clone();
     f.w().verdict = Some(clean());
-    f.w().change_ancestor_during_ci = true;
+    f.w().ci = "pending".into();
+    // The PR ref moved ahead of the API. Never charge a model failure.
     en.review_one(&f.pr());
-    assert!(f.w().posts.is_empty(), "the base moved during CI");
+    let waiting = e(&en);
+    assert!(waiting.waiting() && waiting.attempts == 0);
+    assert!(waiting.rounds.is_empty() && waiting.error.is_none());
+
+    // The API catches up on the head, but keeps its original base SHA.
+    f.w().pr_head = head;
+    f.w().requested.push(("o/r".into(), 1));
+    let todo = en.collect_todo().unwrap();
+    assert_eq!(todo.len(), 1, "the new head bypasses the old retry delay");
+    en.review_one(&todo[0]);
+    let reviewed = e(&en);
+    assert_eq!(reviewed.status, "awaiting_ci", "{:?}", reviewed.error);
+    assert_eq!(reviewed.rounds.last().unwrap().merge_base, base);
+    assert_eq!(reviewed.attempts, 1);
+
+    // Main incorporates only the first commit while CI runs.
+    git(&["merge", "-q", "--no-edit", &first]);
+    f.w().ci = "success".into();
+    en.finish_safe("o/r#1");
+    assert!(f.w().posts.is_empty());
     assert_eq!(e(&en).status, "stale");
+    assert_eq!(e(&en).attempts, 0);
+    let todo = en.collect_todo().unwrap();
+    assert_eq!(todo.len(), 1);
+    en.review_one(&todo[0]);
+    assert_eq!(e(&en).rounds.last().unwrap().merge_base, first);
+    assert_eq!(f.w().posts, ["APPROVE"]);
+
+    // A push after the next review must also block posting while the API lags.
+    git(&["checkout", "-q", "topic"]);
+    let next = commit("third");
+    git(&["update-ref", "refs/pull/1/head", &next]);
+    f.w().pr_head = next;
+    f.w().ci = "pending".into();
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "awaiting_ci");
+    let latest = commit("fourth");
+    git(&["update-ref", "refs/pull/1/head", &latest]);
+    f.w().ci = "success".into();
+    en.finish_safe("o/r#1");
+    assert_eq!(e(&en).status, "stale");
+    assert_eq!(f.w().posts, ["APPROVE"]);
 }
 
 #[test]

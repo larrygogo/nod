@@ -4,6 +4,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Changed
+
+- Use the fetched target branch when the host reports an outdated target SHA. Recheck the PR head and merge base before posting. A push during checkout no longer consumes a review attempt.
 
 ### Fixed
 

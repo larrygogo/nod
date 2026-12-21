@@ -330,14 +330,10 @@ impl Engine {
         })
     }
 
-    /// A change of target branch always invalidates the verdict. For a new
-    /// tip on the same branch only a changed merge base changes the PR diff.
+    /// Verify the actual Git refs. An unchanged host base SHA can be stale.
     fn target_matches(&self, e: &Entry, pr: &Pr) -> Result<bool> {
         if e.base_ref.is_empty() || e.base_ref != pr.base {
             return Ok(false);
-        }
-        if !pr.base_sha.is_empty() && pr.base_sha == e.base_sha {
-            return Ok(true);
         }
         let Some(round) = e
             .rounds
@@ -347,10 +343,13 @@ impl Engine {
         else {
             return Ok(false);
         };
-        if self.reviewer.current_merge_base(pr)? != round.merge_base {
-            return Ok(false);
+        match self.reviewer.current_merge_base(pr) {
+            Ok(base) if base == round.merge_base => {}
+            Ok(_) => return Ok(false),
+            Err(err) if err.is::<crate::reviewer::HeadMoved>() => return Ok(false),
+            Err(err) => return Err(err),
         }
-        if !pr.base_sha.is_empty() {
+        if !pr.base_sha.is_empty() && pr.base_sha != e.base_sha {
             self.store.with(&pr.key(), |current| {
                 if current.matches_pr(pr) && current.base_sha == e.base_sha {
                     current.base_sha.clone_from(&pr.base_sha);
@@ -375,7 +374,7 @@ impl Engine {
                 // it nothing would bring the new commit back (one PR sat 17 minutes).
                 let recent = e.posted_at > horizon
                     || e.reviewed_at > horizon
-                    || (e.status == "failed" && e.queued_at > horizon)
+                    || (matches!(e.status.as_str(), "failed" | "retry") && e.queued_at > horizon)
                     || !e.approve_ids.is_empty();
                 if RECALL.contains(&e.status.as_str())
                     && recent
@@ -677,6 +676,7 @@ impl Engine {
                 .to_owned();
             let history = before
                 .as_ref()
+                .filter(|r| r.base_ref == pr.base && r.merge_base == merge_base)
                 .filter(|r| {
                     review::Previous {
                         sha: r.sha.clone(),
@@ -868,6 +868,21 @@ impl Engine {
                     self.store.save();
                     return;
                 }
+                if err.is::<crate::reviewer::HeadMoved>() {
+                    // No model ran. Wait for fresh PR metadata instead of retrying
+                    // the same checkout or falling through to always-approve.
+                    self.store.with(&key, |e| {
+                        if e.matches_pr(pr) && e.status == "reviewing" && !e.aborted {
+                            e.attempts = e.attempts.saturating_sub(1);
+                            e.status = "retry".into();
+                            e.retry_at = now() + RETRY_PAUSE_S;
+                            e.error = None;
+                        }
+                    });
+                    self.store.save();
+                    info!("{key}: PR head changed during checkout, waiting for fresh metadata");
+                    return;
+                }
                 error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
                 // A coverage error can contain arbitrary changed paths. A file
@@ -976,7 +991,7 @@ impl Engine {
                     && review::always_approve(&self.cfg, pr, &self.me)
                 {
                     // on the always-approve list: approve even though the review did not finish
-                    match self.approve_without_review(pr, &text) {
+                    match self.approve_without_review(pr, &text, &merge_base) {
                         Ok(()) => return,
                         Err(e) => {
                             warn!("{key}: approving from the always-approve list failed: {e:#}")
@@ -1076,8 +1091,7 @@ impl Engine {
             || latest.base != pr.base
             || latest.draft
             || latest.author != pr.author
-            || ((latest.base_sha.is_empty() || latest.base_sha != pr.base_sha)
-                && !self.target_matches(e, &latest)?)
+            || !self.target_matches(e, &latest)?
         {
             self.discard_stale(&key, e);
             return Ok(false);
@@ -1104,7 +1118,16 @@ impl Engine {
         } else {
             &e.verdict_sha
         };
-        if pr.head != *verdict_sha || e.sha != *verdict_sha || !self.target_matches(&e, &pr)? {
+        // Avoid a Git fetch on every CI poll. ready_to_post always fetches
+        // the refs again, even when this metadata looks unchanged.
+        let same_target_hint = !e.base_ref.is_empty()
+            && pr.base == e.base_ref
+            && !pr.base_sha.is_empty()
+            && pr.base_sha == e.base_sha;
+        if pr.head != *verdict_sha
+            || e.sha != *verdict_sha
+            || (!same_target_hint && !self.target_matches(&e, &pr)?)
+        {
             self.discard_stale(key, &e);
             return Ok(());
         }
@@ -1291,7 +1314,7 @@ impl Engine {
     }
 
     /// A PR on the always-approve list whose review failed: approve it with a note that the review did not finish.
-    fn approve_without_review(&self, pr: &Pr, err: &str) -> Result<()> {
+    fn approve_without_review(&self, pr: &Pr, err: &str, merge_base: &str) -> Result<()> {
         let key = pr.key();
         let lock = self.store.pr_lock(&key);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
@@ -1300,7 +1323,6 @@ impl Engine {
             !self.cfg.dry_run
                 && current.head == pr.head
                 && current.base == pr.base
-                && current.base_sha == pr.base_sha
                 && self.allowed(&current.repo)
                 && review::always_approve(&self.cfg, &current, &self.me)
                 && self
@@ -1309,7 +1331,8 @@ impl Engine {
                     .is_some_and(|entry| entry.status == "failed"
                         && entry.matches_pr(&current)
                         && !entry.coverage_blocked
-                        && !entry.aborted),
+                        && !entry.aborted)
+                && self.reviewer.current_merge_base(&current)? == merge_base,
             "PR no longer eligible for approval"
         );
         let pr = &current;

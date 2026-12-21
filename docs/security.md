@@ -45,7 +45,7 @@ away from the language model and from the code under review.
 - Read markers can expose missing input. They cannot prove a model understood the diff. Rechecks target selected patterns and validate the shape and locations of reported evidence. A model can still misinterpret the code in both passes.
 
 - A detected coverage gap blocks approval on engine failure for that head and target branch across retries and restarts. A complete review clears the hold. On a final coverage failure Nod checks for earlier automatic approvals and attempts to dismiss them when the same PR revision is still open. Dry runs never dismiss reviews. Manual approvals are preserved.
-- Before publishing an approval or a review comment Nod checks the PR again, including the merge base if the host omits the target SHA. The check and the host's write are separate operations. The target can move between them.
+- Nod builds the diff from the fetched PR head and target branch. Before publishing an automatic approval or review comment it fetches both refs again, even if the host still reports the same target SHA. A changed head, target branch or merge base invalidates the verdict. If checkout never established a merge base, even an always-approve rule cannot authorize automatic approval. The target can still move between the last check and the host's write.
 
 - An incremental review requires the same merge base and a previous head reachable from the new commit.
   When either condition fails, Nod reviews the full PR diff and carries forward earlier findings.
