@@ -5,6 +5,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-21
+
 ### Added
 
 - When an initial review recommends approval, recheck selected risky changes in a fresh context and require evidence from the diff. This can incur extra model charges. Turn off **Targeted recheck** under **Settings → Reviewing → Running** or set `review.targeted_recheck = false`.
@@ -12,7 +14,7 @@ project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Keep coverage failures across retries and restarts. Correctly account for small diff pages, revalidate comments before posting and keep late review receipts from completing a newer commit. When coverage is incomplete, try to dismiss earlier automatic approvals and continue tracking new pushes.
-- Check the patch against Git’s changed-file list and require file-based engines to acknowledge each section. External review plugins must return the new `coverage` array described in [docs/plugins.md](docs/plugins.md).
+- Check the patch against Git’s changed-file list and require file-based engines to acknowledge each section. External review plugins must return the new `coverage` array described in [docs/plugins.md](https://github.com/larrygogo/nod/blob/v0.1.11/docs/plugins.md).
 - Discard stale verdicts after retargeting or a change of merge base, including when resuming a review after a restart.
 - Keep the strongest severity and its evidence when batches report the same issue. Flag binary changes for manual inspection without repeatedly requesting unavailable content.
 
