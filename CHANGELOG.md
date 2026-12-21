@@ -5,6 +5,14 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-21
+
+### Fixed
+
+- Fixed `unknown previous issue` when reviewing a PR first reviewed by an older version of Nod. Full reviews now include earlier findings even when the old record lacks target branch or merge base information.
+- Keep new findings separate when a model reuses the same ID in different batches. Nod still requires an outcome for every previous finding.
+- When a Gemini relay rejects cross-protocol requests, Nod now explains how to configure Google GenAI and the relay’s `/v1beta` endpoint.
+
 ## [0.1.12] - 2026-12-21
 
 ### Changed
