@@ -1,10 +1,20 @@
-# 连接 Gitee 和 Gitea
+# 连接代码平台
 
 [English](forges.md)
 
-GitHub：在插件页的 GitHub 里点「登录 GitHub」，Nod 会显示一次性验证码并打开 GitHub，粘贴验证码后授权即可。Nod 以你的身份工作，能访问你有权限的仓库。如果组织限制了第三方应用，在授权页（或之后在 设置 → Applications）为 Nod 申请访问，由组织管理员批准一次。GitHub Enterprise 需要在自己的实例上注册一个开启 Device Flow 的 OAuth App，并在同一页填写它的 Client ID。Gitee 和 Gitea / Forgejo 都要提供一个访问令牌。Nod 把令牌存在系统钥匙串里，配置文件里不会出现。
+GitHub：在插件页的 GitHub 里点「登录 GitHub」，Nod 会显示一次性验证码并打开 GitHub，粘贴验证码后授权即可。Nod 以你的身份工作，能访问你有权限的仓库。如果组织限制了第三方应用，在授权页（或之后在 设置 → Applications）为 Nod 申请访问，由组织管理员批准一次。GitHub Enterprise 需要在自己的实例上注册一个开启 Device Flow 的 OAuth App，并在同一页填写它的 Client ID。GitLab、Gitee 和 Gitea / Forgejo 都需要访问令牌。Nod 优先将令牌保存在系统钥匙串里。
 
 在 Nod 里打开「插件 → 代码平台 → 添加账号」，选择平台，填写令牌（Gitea 还要填地址），然后点「自检」确认能登录。可以同时连接多个账号，比如公司的 Gitee 加上个人的 GitHub。
+
+## GitLab.com 和自建 GitLab
+
+1. 在 GitLab 的个人设置中创建[个人访问令牌](https://docs.gitlab.com/user/profile/personal_access_tokens/)，勾选 **api**，设置有效期。这个权限允许 Nod 以你的身份检出代码、评论和批准 MR。
+2. 在 Nod 的「插件 → 代码平台」添加 GitLab 账号，填写唯一的账号 ID，例如 `gitlab-work`。使用 GitLab.com 时地址留空。自建实例填写完整的网页根地址，例如 `https://code.example.org/gitlab`，保留部署子路径，省略 `/api/v4`。
+3. 粘贴令牌，点「自检」确认用户名后保存。自检只验证身份，具体仓库的读取、评论和批准权限由 GitLab 决定。
+
+Nod 自动查找将你列为审查人的开放 MR。也可以在「审查记录」粘贴 `https://gitlab.com/group/sub/project/-/merge_requests/42` 或 `group/sub/project!42`。简写使用第一个已启用的 GitLab 账号，连接多个实例时建议粘贴完整链接。审查范围和审批规则使用 `group/sub/project` 或 `group/sub/*`，无需包含实例地址。
+
+Nod 读取 MR 流水线状态，用行内讨论和总结评论发布结果。无法定位的行会写进总结。批准时会附带本次审查的提交 SHA。项目要求再次验证身份时，请在 GitLab 手动批准。撤销前 Nod 会核对当前账号和批准时间，无法确认时请到 GitLab 处理。详见 [GitLab 批准接口](https://docs.gitlab.com/api/merge_request_approvals/)。
 
 ## Gitee（码云）
 

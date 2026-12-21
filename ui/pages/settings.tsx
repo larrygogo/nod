@@ -43,6 +43,7 @@ function ConfigFile() {
 function RuleField({ value, kind, placeholder, suggest, onChange }: {
   value: string; kind: "repo" | "login"; placeholder: string; suggest: string[]; onChange: (v: string) => void;
 }) {
+  const { draft } = useStore();
   const [text, setText] = useState(value);
   const [bad, setBad] = useState(false);
   const [focus, setFocus] = useState(false);
@@ -55,7 +56,7 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
     const raw = raw0.trim();
     setHi(-1);
     if (!raw) { setBad(false); onChange(""); return; }
-    const c = (kind === "repo" ? cleanRepo : cleanLogin)(raw);
+    const c = kind === "repo" ? cleanRepo(raw, draft.forges) : cleanLogin(raw);
     setBad(!c);
     if (c) { setText(c); onChange(c); }
   };

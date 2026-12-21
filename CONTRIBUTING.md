@@ -45,7 +45,7 @@ For offline accuracy scoring and live historical PR replays, see the [review ben
 | `src-tauri/src/legacy.rs` | removes the command-line edition's background service |
 | `src-tauri/src/config.rs`, `paths.rs` | configuration and locations |
 | `src-tauri/src/db.rs` | the local SQLite database: settings, every account's PRs, what the window hands the worker; reads in files from earlier versions |
-| `src-tauri/src/forge/` | `Forge` trait; GitHub (REST + GraphQL, signed in with an OAuth device-flow login in `github_auth.rs`), Gitee and Gitea (REST, `http.rs` + a fake server for tests) |
+| `src-tauri/src/forge/` | `Forge` trait; GitHub (REST + GraphQL, signed in with an OAuth device-flow login in `github_auth.rs`), GitLab, Gitee and Gitea (REST, `http.rs` + a fake server for tests) |
 | `src-tauri/src/reviewer/` | `Reviewer`/`Engine`, the shared checkout, Claude Code, Codex, Gemini, OpenAI-compatible API |
 | `src-tauri/src/plugins/` | the plugin catalog the window builds its forms from; external plugins (JSON-RPC host and adapters) |
 | `src-tauri/src/secrets.rs` | system keychain for tokens and secrets |
@@ -63,7 +63,7 @@ The quickest way is an external plugin in any language: see [docs/plugins.md](do
 Nod instead:
 
 - **Code host**: implement `forge::Forge` in `src-tauri/src/forge/` (use `http::Api` for REST and `http::fake` in
-  tests), add the kind to `FORGES` in `config.rs` and to `forge::make`.
+  tests), add the kind to `FORGES` in `config.rs` and its entry to `forge::registry::BUILTIN`.
 - **Review engine**: implement `reviewer::Engine` in `src-tauri/src/reviewer/` — build the prompt with
   `review::build_prompt`, run the tool read-only, return a verdict through `verdict_from_text` or `validate_verdict`,
   set `meta.engine` and, if the tool has no OS sandbox, `meta.no_approve`. Add it to `ENGINES` and `Router::engine`.

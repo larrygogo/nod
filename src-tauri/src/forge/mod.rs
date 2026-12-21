@@ -1,4 +1,4 @@
-//! Code hosts ("forges"): GitHub, Gitee, Gitea/Forgejo and external plugins, behind one trait so the engine does
+//! Code hosts ("forges"): GitHub, GitLab, Gitee, Gitea/Forgejo and external plugins, behind one trait so the engine does
 //! not care where a pull request lives (and can be tested without the network).
 
 pub mod external;
@@ -6,6 +6,7 @@ pub mod gitea;
 pub mod gitee;
 pub mod github;
 pub mod github_auth;
+pub mod gitlab;
 pub mod http;
 pub mod registry;
 
@@ -96,6 +97,11 @@ pub trait Forge: Send + Sync {
     fn diff_lines(&self, pr: &Pr) -> Result<DiffLines>;
     /// Returns (html_url, review id).
     fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)>;
+    /// Whether this review created an approval that Nod can track for withdrawal.
+    /// Some hosts keep a single vote per user, which may already exist.
+    fn owns_approval(&self, _id: u64) -> bool {
+        true
+    }
     /// (id, state) of every review on the PR.
     fn list_reviews(&self, pr: &Pr) -> Result<Vec<(u64, String)>>;
     fn dismiss_review(&self, pr: &Pr, id: u64, message: &str) -> Result<()>;
@@ -233,10 +239,14 @@ pub fn clean_ref(text: &str) -> String {
     t.split_whitespace().collect()
 }
 
-/// A pull request link on any host: `(host, repo path, number)`. GitHub `…/owner/repo/pull/12`, Gitee and Gitea
-/// `…/owner/repo/pulls/12`; anything after the number (`/files`, `/changes`, `/commits/<sha>`), a query or a
-/// fragment is ignored.
+/// Host, repository path and local number of a pull or merge request.
 pub fn parse_url(s: &str) -> Option<(String, String, u64)> {
+    parse_link(s).map(|(host, repo, number, _)| (host, repo, number))
+}
+
+/// The last field identifies MR links for routing accounts on the same host.
+/// Ignore tabs after the number, query parameters and fragments.
+fn parse_link(s: &str) -> Option<(String, String, u64, bool)> {
     let s = clean_ref(s);
     let rest = s
         .split_once("://")
@@ -248,13 +258,18 @@ pub fn parse_url(s: &str) -> Option<(String, String, u64)> {
     let rest = rest.split(['?', '#']).next()?.trim_end_matches('/');
     let (host, path) = rest.split_once('/')?;
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    // the last "pull"/"pulls" segment followed by a number; owner/repo (or a GitLab-style group path) before it
-    let at = (0..parts.len().saturating_sub(1))
-        .rev()
-        .find(|&i| matches!(parts[i], "pull" | "pulls") && parts[i + 1].parse::<u64>().is_ok())?;
+    let at = (0..parts.len().saturating_sub(1)).rev().find(|&i| {
+        matches!(parts[i], "pull" | "pulls" | "merge_requests")
+            && parts[i + 1].parse::<u64>().is_ok()
+    })?;
     let n: u64 = parts[at + 1].parse().ok()?;
-    let repo = parts[..at].join("/");
-    (repo.split('/').count() >= 2).then(|| (host.to_lowercase(), repo, n))
+    let mr = parts[at] == "merge_requests";
+    let end = if mr && at > 0 && parts[at - 1] == "-" {
+        at - 1
+    } else {
+        at
+    };
+    (end >= 2).then(|| (host.to_lowercase(), parts[..end].join("/"), n, mr))
 }
 #[cfg(test)]
 pub fn parse_key(s: &str) -> Result<(String, u64)> {
@@ -343,7 +358,7 @@ pub fn latest_runs(runs: &[Value]) -> Vec<&Value> {
 }
 
 /// Which account a PR typed by hand belongs to: a link picks the account on that host; `repo#123` means the first
-/// enabled account. Returns (account, repo, number).
+/// enabled account. GitLab's `group/project!123` picks the first enabled GitLab account.
 pub fn resolve(
     cfg: &crate::config::Config,
     text: &str,
@@ -365,17 +380,35 @@ pub fn resolve(
                 .to_string()
         }
     };
-    if let Some((host, repo, n)) = parse_url(text) {
-        let acc = accounts
+    if let Some((host, repo, n, mr)) = parse_link(text) {
+        let (acc, repo) = accounts
             .iter()
-            .find(|a| host_of(a).eq_ignore_ascii_case(&host))
+            .filter(|a| host_of(a).eq_ignore_ascii_case(&host) && (a.kind == "gitlab") == mr)
+            .filter_map(|a| {
+                // Self-managed GitLab may be mounted at e.g. https://example.org/gitlab.
+                let path = if mr {
+                    gitlab::project_path(&a.url, &repo)?
+                } else {
+                    &repo
+                };
+                path.contains('/').then_some((a, path))
+            })
+            .min_by_key(|(_, path)| path.len())
             .ok_or_else(|| anyhow!("no enabled code host account for {host}"))?;
-        return Ok((acc.clone(), repo, n));
+        return Ok((acc.clone(), repo.into(), n));
     }
     let key = clean_ref(text);
+    if let Some((repo, iid)) = key.rsplit_once('!') {
+        let (repo, n) = split_key(&format!("{repo}#{iid}"))?;
+        let acc = accounts
+            .iter()
+            .find(|a| a.kind == "gitlab")
+            .ok_or_else(|| anyhow!("no enabled GitLab account"))?;
+        return Ok((acc.clone(), repo, n));
+    }
     let (repo, n) = split_key(&key).map_err(|_| {
         anyhow!(
-            "expected owner/repo#123 or a pull request link, got {:?}",
+            "expected owner/repo#123, group/project!123 or a PR/MR link, got {:?}",
             text.trim()
         )
     })?;
@@ -430,6 +463,10 @@ mod tests {
             parse_url("https://git.example.com/o/r/pulls/3/"),
             Some(("git.example.com".into(), "o/r".into(), 3))
         );
+        assert_eq!(
+            parse_url("https://gitlab.com/g/sub/p/-/merge_requests/8/diffs"),
+            Some(("gitlab.com".into(), "g/sub/p".into(), 8))
+        );
         assert_eq!(parse_url("https://x.com/o/r/issues/3"), None);
         // pasted the way people actually paste them
         let want = Some(("github.com".to_string(), "Acme/web-app".to_string(), 253));
@@ -451,6 +488,41 @@ mod tests {
         assert_eq!(clean_ref("`o/r#7`"), "o/r#7");
         assert_eq!(split_key("a/b/c#1").unwrap(), ("a/b/c".into(), 1));
         assert!(split_key("a#1").is_err());
+    }
+
+    #[test]
+    fn gitlab_routes_links_and_iids_to_the_right_instance() {
+        let mut cfg = crate::config::Config::default();
+        cfg.forges = cfg.accounts();
+        assert!(resolve(&cfg, "g/p!9").is_err());
+        for (id, url) in [
+            ("gl", ""),
+            ("root", "https://code.example:8443"),
+            ("work", "https://code.example:8443/gitlab/"),
+        ] {
+            cfg.forges.push(crate::config::ForgeAccount {
+                id: id.into(),
+                kind: "gitlab".into(),
+                url: url.into(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        for (text, expected) in [
+            ("gitlab.com/g/sub/p/-/merge_requests/9/diffs#note_7", "gl"),
+            ("g/sub/p !9", "gl"),
+            (
+                "https://code.example:8443/gitlab/g/sub/p/-/merge_requests/9?x=1",
+                "work",
+            ),
+            ("https://code.example:8443/g/sub/p/merge_requests/9", "root"),
+            ("g/sub/p#9", "github"),
+        ] {
+            let (a, repo, n) = resolve(&cfg, text).unwrap();
+            assert_eq!((a.id.as_str(), repo.as_str(), n), (expected, "g/sub/p", 9));
+        }
+        assert!(resolve(&cfg, "https://gitlab.com/g/-/merge_requests/9").is_err());
+        assert!(resolve(&cfg, "https://github.com/g/p/-/merge_requests/9").is_err());
     }
 
     #[test]

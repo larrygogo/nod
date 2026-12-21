@@ -1,4 +1,4 @@
-//! A small JSON-over-HTTPS client for the REST forges (Gitea, Gitee), plus a fake server for their tests.
+//! A small JSON-over-HTTPS client for REST forges, plus a fake server for their tests.
 
 use std::time::Duration;
 
@@ -45,7 +45,8 @@ impl Api {
             let sep = if url.contains('?') { '&' } else { '?' };
             url = format!("{url}{sep}{k}={}", enc(v));
         }
-        let r = ureq::request(method, &url)
+        let r = crate::http_client::agent()
+            .request(method, &url)
             .timeout(Duration::from_secs(60))
             .set("Accept", "application/json")
             .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")));
@@ -67,7 +68,7 @@ impl Api {
                 let body = resp.into_string().unwrap_or_default();
                 Err(anyhow!(
                     "{method} {path}: HTTP {code}: {}",
-                    crate::util::truncate(body.trim(), 300)
+                    crate::util::truncate(&self.redact(body.trim()), 300)
                 ))
             }
             // transport errors quote the URL, which carries a query-parameter token: never show it
@@ -77,6 +78,14 @@ impl Api {
 
     fn redact(&self, text: &str) -> String {
         match &self.auth {
+            Auth::Header(_, v) if !v.is_empty() => {
+                // A proxy error may echo the token with or without the auth scheme.
+                let token = v.split_once(' ').map_or(v.as_str(), |(_, t)| t);
+                if !token.is_empty() {
+                    return text.replace(token, "***");
+                }
+                text.to_string()
+            }
             Auth::Query(_, v) if !v.is_empty() => {
                 text.replace(&enc(v), "***").replace(v.as_str(), "***")
             }

@@ -25,7 +25,7 @@ pub const CHANNELS: [&str; 8] = [
 /// Built-in review engines.
 pub const ENGINES: [&str; 5] = ["claude", "codex", "antigravity", "kimi", "api"];
 /// Built-in code hosts.
-pub const FORGES: [&str; 3] = ["github", "gitee", "gitea"];
+pub const FORGES: [&str; 4] = ["github", "gitlab", "gitee", "gitea"];
 pub const RECIPIENT_TYPES: [&str; 4] = ["open_id", "union_id", "user_id", "email"];
 
 /// The Feishu recipient as `<type>:<id>`, from what people actually type: an email address, an open_id ("ou_…") or a
@@ -710,7 +710,7 @@ fn is_repo_pattern(s: &str) -> bool {
     parts.len() >= 2 && parts.iter().all(|p| ok(p))
 }
 
-/// `@me`, or a GitHub login made of letters, digits and `-`, optionally ending in `[bot]`, with `*` wildcards.
+/// `@me`, or a code-host login, optionally ending in `[bot]`, with `*` wildcards.
 fn is_login_pattern(s: &str) -> bool {
     if s.eq_ignore_ascii_case("@me") {
         return true;
@@ -719,11 +719,25 @@ fn is_login_pattern(s: &str) -> bool {
     !core.is_empty()
         && core
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '*')
+            .all(|c| c.is_ascii_alphanumeric() || "-._*".contains(c))
 }
 
 fn http(u: &str) -> bool {
     u.starts_with("http://") || u.starts_with("https://")
+}
+
+/// Parse the address with the REST client's URL parser without sending a request.
+pub(crate) fn valid_gitlab_url(url: &str) -> bool {
+    url.is_empty()
+        || http(url)
+            && ureq::get(url).request_url().is_ok_and(|parsed| {
+                let u = parsed.as_url();
+                u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+                    && !u.path().trim_end_matches('/').ends_with("/api/v4")
+            })
 }
 
 impl Config {
@@ -978,7 +992,7 @@ impl Config {
         ] {
             for x in list {
                 if !is_login_pattern(x) {
-                    errs.push(format!("{name}: {x:?} is not a GitHub login"));
+                    errs.push(format!("{name}: {x:?} is not a valid login"));
                 }
             }
         }
@@ -1022,7 +1036,9 @@ impl Config {
             if a.kind == "gitea" && !http(&a.url) {
                 errs.push(format!("forges.{}: Gitea needs its web address", a.id));
             }
-            if !a.url.is_empty() && !http(&a.url) && a.kind != "github" {
+            if a.kind == "gitlab" && !valid_gitlab_url(&a.url) {
+                errs.push(format!("forges.{}: use the GitLab web root without credentials, query parameters or /api/v4", a.id));
+            } else if !a.url.is_empty() && !http(&a.url) && a.kind != "github" {
                 errs.push(format!("forges.{}: url must start with http(s)://", a.id));
             }
         }
@@ -1278,7 +1294,7 @@ mod tests {
             ("[review]\ntimeout_min = \"ten\"", "invalid type"),
             ("[review]\nrecheck_timeout_seconds = 14", "recheck_timeout_seconds"),
             ("[scope]\nrepos = [\"not a repo\"]", "owner/repo"),
-            ("[approve]\nauthors = [\"bad name!\"]", "GitHub login"),
+            ("[approve]\nauthors = [\"bad name!\"]", "valid login"),
             ("[daemon]\npoll_seconds = 1", "poll_seconds"),
             ("unknown = 1", "unknown field"),
             ("[notify]\nchannel = \"feishu\"", "app_id"),
@@ -1309,6 +1325,7 @@ mod tests {
         assert!(!author_matches("@meow", "xow", "x")); // @me is only replaced as a whole pattern
         assert!(
             is_login_pattern("dependabot[bot]")
+                && is_login_pattern("first.last_dev")
                 && is_login_pattern("*[bot]")
                 && is_login_pattern("@me")
         );

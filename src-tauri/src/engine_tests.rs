@@ -42,6 +42,7 @@ struct World {
     bodies: Vec<Value>,
     post_delay_ms: u64,
     post_fail: bool,
+    preapproved: bool,
     checkout_delay_ms: u64,
     /// Opt in to real checkout and ref validation against a local repository.
     git_root: Option<PathBuf>,
@@ -200,6 +201,9 @@ impl Forge for Fake {
             "https://github.com/o/r/pull/1#r".into(),
             w.posts.len() as u64,
         ))
+    }
+    fn owns_approval(&self, _: u64) -> bool {
+        !self.w().preapproved
     }
     fn list_reviews(&self, _: &Pr) -> Result<Vec<(u64, String)>> {
         Ok(self.w().reviews.clone())
@@ -385,6 +389,23 @@ fn issues_are_commented_not_approved() {
     assert_eq!(e(&en).status, "posted");
     assert_eq!(e(&en).reasons, vec!["high", "model_not_recommended"]);
     assert_eq!(f.w().updates.last().unwrap().1, "comment");
+}
+
+#[test]
+fn an_existing_manual_vote_is_not_recorded_for_withdrawal() {
+    let _guard = one_at_a_time();
+    let (f, en, _d) = setup();
+    f.w().preapproved = true;
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).event.as_deref(), Some("APPROVE"));
+    assert!(e(&en).approve_ids.is_empty());
+
+    let (f, en, _d) = setup();
+    f.w().preapproved = true;
+    en.direct_approve("o/r#1", HEAD);
+    assert_eq!(e(&en).status, "direct_approved");
+    assert_eq!(e(&en).direct_approve_id, None);
 }
 
 #[test]

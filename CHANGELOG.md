@@ -5,6 +5,14 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Review merge requests on GitLab.com and self-managed GitLab. Add a GitLab account under Plugins, or paste an MR link or `group/project!123` in Reviews after setup.
+
+### Fixed
+
+- GitLab, Gitea and Gitee REST requests now trust private CAs installed in the system certificate store alongside the bundled public roots.
+
 ## [0.1.13] - 2026-12-21
 
 ### Fixed

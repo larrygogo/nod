@@ -1,11 +1,11 @@
 // Reviews: search and filter on the left, the selected review on the right; "review a PR by hand" as a dialog.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import { api, type Config, type Row } from "../api";
+import { api, type Account, type Config, type Row } from "../api";
 import { useStore } from "../store";
 import { Icon, Tile } from "../icons";
 import { ago, cacheLabel, duration, t, type Key } from "../i18n";
-import { Button, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
+import { Button, cleanRepo, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
@@ -646,19 +646,24 @@ export function Detail({ r }: { r: Row }) {
 
 /** What the backend will make of pasted text (src-tauri/src/forge/mod.rs clean_ref + parse_url), shown while
  *  typing so a wrong paste is obvious before anything runs. The backend stays the authority. */
-export function recognizePr(text: string): string | null {
+export function recognizePr(text: string, accounts: Account[] = []): string | null {
   const t = text.trim();
-  const m = t.match(/https?:\/\/[^\s"'`<>“”‘’「」（）【】《》，。；！？、]+/i) ?? (/^[\w.-]+\.\w+\//.test(t) ? [`https://${t}`] : null);
+  const m = t.match(/https?:\/\/[^\s"'`<>“”‘’「」（）【】《》，。；！？、]+/i) ?? (/^[\w.-]+\.\w+(?::\d+)?\//.test(t) && t.split("/").length >= 5 ? [`https://${t}`] : null);
   if (m) {
-    const rest = m[0].replace(/^https?:\/\//i, "").split(/[?#]/)[0];
+    const link = m[0].replace(/[)\].,]+$/, "");
+    const rest = link.replace(/^https?:\/\//i, "").split(/[?#]/)[0];
     const parts = rest.split("/").filter(Boolean).slice(1);
     for (let i = parts.length - 2; i >= 0; i--) {
+      if (parts[i] === "merge_requests" && /^\d+$/.test(parts[i + 1])) {
+        const repo = cleanRepo(link, accounts);
+        return repo ? `${repo}#${parts[i + 1]}` : null;
+      }
       if ((parts[i] === "pull" || parts[i] === "pulls") && /^\d+$/.test(parts[i + 1]) && i >= 2) return `${parts.slice(0, i).join("/")}#${parts[i + 1]}`;
     }
     return null;
   }
   const k = t.replace(/^[`"'<(\[]+|[`"'>)\].,，。]+$/g, "").replace(/\s+/g, "");
-  return /^[^/#\s]+(\/[^/#\s]+)+#\d+$/.test(k) ? k : null;
+  return /^[^/#!\s]+(\/[^/#!\s]+)+[#!]\d+$/.test(k) ? k.replace("!", "#") : null;
 }
 
 /** Review this PR's commit again with an engine and model picked for it. */
@@ -683,13 +688,15 @@ function AgainWithDialog({ r, onClose }: { r: Row; onClose: (sent: boolean) => v
 
 /** `onClose(k)`: closed after starting a review of `k`, which the page then opens. */
 function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
+  const { loaded } = useStore();
+  const accounts = loaded.config.forges;
   const [pr, setPr] = useState("");
   const [msg, setMsg] = useState<{ tone: "info" | "good" | "bad"; text: string } | null>(null);
   const [running, setRunning] = useState(false);
   const [started, setStarted] = useState<string | null>(null);
   const [choice, setChoice] = useState<EngineChoice>({ engine: "", model: "" });
   const [choosing, setChoosing] = useState(false);
-  const key = recognizePr(pr);
+  const key = recognizePr(pr, accounts);
   const review = async () => {
     if (!key || running || started) return;
     setRunning(true); setMsg(null);
@@ -702,7 +709,8 @@ function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
     <Dialog title={t("hand.title")} onClose={() => onClose()}>
       <p class="muted">{t("hand.intro")}</p>
       <div onKeyDown={(e) => { if (e.key === "Enter") review(); }}>
-        <TextInput value={pr} onInput={(v) => { setPr(v); setStarted(null); setMsg(null); }} placeholder="https://github.com/owner/repo/pull/123" mono autoFocus />
+        <TextInput value={pr} onInput={(v) => { setPr(v); setStarted(null); setMsg(null); }}
+          placeholder={accounts?.find(a => a.enabled)?.kind === "gitlab" ? "group/project!123" : "https://github.com/owner/repo/pull/123"} mono autoFocus />
       </div>
       <p class={`small ${key ? "hand-key" : "muted"}`}>{pr.trim() ? (key ? t("hand.recognized", { k: key }) : t("hand.unrecognized")) : t("hand.formats")}</p>
       {/* optional: most reviews take an engine switched on at random */}

@@ -68,11 +68,15 @@ pub(crate) async fn track_pr(
     }
     let (acc, r, n) = crate::forge::resolve(&routing, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
-    let (cc, acc2, r2) = (c.clone(), acc.clone(), r.clone());
+    let (cc, mut acc2, r2) = (c.clone(), acc.clone(), r.clone());
     let zh = c.language != "en";
     let msg = move |z: &str, e: &str| if zh { z.to_string() } else { e.to_string() };
     let problem =
         tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+            // Only look up a stored token for the saved account, never for an edited plugin form.
+            if acc2.kind == "gitlab" {
+                acc2.token = acc2.token();
+            }
             let forge = crate::forge::make(&acc2, &cc).map_err(|e| format!("{e:#}"))?;
             let p = forge.fetch_pr(&r2, n).map_err(|e| format!("{e:#}"))?;
             let me = forge.current_user().unwrap_or_default();

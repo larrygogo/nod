@@ -20,6 +20,7 @@ mod engine;
 #[cfg(test)]
 mod engine_tests;
 mod forge;
+mod http_client;
 mod i18n;
 mod legacy;
 mod migrate;

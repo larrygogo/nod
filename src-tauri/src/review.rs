@@ -803,11 +803,12 @@ pub fn find_secrets(review: &Value) -> Vec<&'static str> {
         text.push('\n');
         text.push_str(c["body"].as_str().unwrap_or(""));
     }
-    let pats: [(&str, &str); 5] = [
+    let pats: [(&str, &str); 6] = [
         (
             "GitHub token",
             r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})",
         ),
+        ("GitLab token", r"\bglpat-[A-Za-z0-9_-]{20,}"),
         ("API key", r"\bsk-[A-Za-z0-9_-]{20,}"),
         ("Slack token", r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
         ("AWS key", r"\bAKIA[0-9A-Z]{16}\b"),
@@ -1229,6 +1230,10 @@ pub mod tests {
     fn secrets() {
         let r = json!({"body": format!("x gho_{}", "a".repeat(36)), "comments": [{"body": "-----BEGIN RSA PRIVATE KEY-----"}]});
         assert_eq!(find_secrets(&r), vec!["GitHub token", "private key"]);
+        assert_eq!(
+            find_secrets(&json!({"comments": [{"body": format!("glpat-{}", "a".repeat(20))}]})),
+            vec!["GitLab token"]
+        );
         assert!(
             find_secrets(&json!({"body": "ok", "comments": [{"body": "sk is a variable"}]}))
                 .is_empty()

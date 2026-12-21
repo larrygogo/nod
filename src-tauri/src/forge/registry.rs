@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::{gitea, gitee, github, Forge};
+use super::{gitea, gitee, github, gitlab, Forge};
 use crate::config::{Config, ForgeAccount};
 use crate::plugins::form::{Plugin, L};
 
@@ -25,7 +25,7 @@ pub struct Builtin {
 }
 
 /// In the order the Plugins page shows them.
-pub static BUILTIN: [&Builtin; 3] = [&github::ENTRY, &gitee::ENTRY, &gitea::ENTRY];
+pub static BUILTIN: [&Builtin; 4] = [&github::ENTRY, &gitlab::ENTRY, &gitee::ENTRY, &gitea::ENTRY];
 
 /// The built-in code host of kind `id`.
 pub fn builtin(id: &str) -> Option<&'static Builtin> {
