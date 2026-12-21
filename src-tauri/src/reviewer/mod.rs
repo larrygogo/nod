@@ -116,6 +116,19 @@ fn mirror_lock(mirror: &Path) -> Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// The PR ref has advanced past the revision the host gave us. A fresh poll
+/// must select the revision, including its metadata, before we review it.
+#[derive(Debug)]
+pub(crate) struct HeadMoved;
+
+impl std::fmt::Display for HeadMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PR head changed during fetch")
+    }
+}
+
+impl std::error::Error for HeadMoved {}
+
 impl Workspace {
     fn prefix(&self, pr: &Pr) -> String {
         let r = pr.repo.replace('/', "__");
@@ -128,6 +141,47 @@ impl Workspace {
 
     fn mirror(&self, pr: &Pr) -> PathBuf {
         self.root.join("repos").join(self.prefix(pr))
+    }
+
+    /// Fetch both refs under the mirror lock. A PR API may keep reporting
+    /// an older base SHA long after the branch advances. Pin the fetched tip
+    /// and use its merge base with the exact PR head throughout this check.
+    fn fetch_target(
+        &self,
+        pr: &Pr,
+        mirror: &Path,
+        env: Option<&HashMap<String, String>>,
+        timeout: u64,
+    ) -> Result<String> {
+        let target = format!("refs/remotes/origin/{}", pr.base);
+        let head = format!("refs/autoreview/pr-{}", pr.number);
+        git(
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "origin",
+                &format!("+refs/heads/{}:{target}", pr.base),
+                &format!("+{}:{head}", self.forge.head_ref(pr.number)),
+            ],
+            mirror,
+            timeout,
+            env,
+        )?;
+        let fetched = git(&["rev-parse", "--verify", &head], mirror, 60, env)?;
+        anyhow::ensure!(fetched.trim() == pr.head, HeadMoved);
+        let tip = git(&["rev-parse", "--verify", &target], mirror, 60, env)?;
+        let tip = tip.trim();
+        anyhow::ensure!(!tip.is_empty(), "unable to resolve target branch");
+        if !pr.base_sha.is_empty() && pr.base_sha != tip {
+            crate::debug!(
+                "{}: host base {}, using fetched target {} to compute merge base",
+                pr.key(),
+                pr.base_sha,
+                tip
+            );
+        }
+        Ok(tip.to_owned())
     }
 
     /// When the previous review still applies and the update is small, include the
@@ -164,26 +218,7 @@ impl Workspace {
                 }
             }
         }
-        run(
-            &[
-                "git",
-                "fetch",
-                "-q",
-                "origin",
-                &format!("+refs/heads/{0}:refs/remotes/origin/{0}", pr.base),
-                &format!(
-                    "+{}:refs/autoreview/pr-{}",
-                    self.forge.head_ref(pr.number),
-                    pr.number
-                ),
-            ],
-            RunOpts {
-                cwd: Some(&mirror),
-                timeout: Duration::from_secs(1800),
-                env: env.as_ref(),
-                ..Default::default()
-            },
-        )?;
+        let tip = self.fetch_target(pr, &mirror, env.as_ref(), 1800)?;
         let wt = self
             .root
             .join("work")
@@ -196,17 +231,6 @@ impl Workspace {
             60,
             env.as_ref(),
         )?;
-        // Pin the exact target before another checkout can update the mirror.
-        let tip = git(
-            &["rev-parse", &format!("refs/remotes/origin/{}", pr.base)],
-            &mirror,
-            60,
-            env.as_ref(),
-        )?;
-        anyhow::ensure!(
-            pr.base_sha.is_empty() || pr.base_sha == tip.trim(),
-            "PR target moved during checkout"
-        );
         let wts = wt.to_string_lossy().to_string();
         git(
             &["worktree", "add", "-q", "--detach", &wts, &pr.head],
@@ -215,7 +239,7 @@ impl Workspace {
             env.as_ref(),
         )?;
         drop(held);
-        match Self::prepare_context(&wt, pr, since, tip.trim(), env.as_ref()) {
+        match Self::prepare_context(&wt, pr, since, &tip, env.as_ref()) {
             Ok(ctx) => Ok((wt, ctx)),
             Err(err) => {
                 self.cleanup(pr, &wt);
@@ -282,37 +306,14 @@ impl Workspace {
         Ok(ctx)
     }
 
-    /// The target tip changed or the host does not report its SHA. A normal
-    /// fast-forward on the base often leaves the reviewed diff untouched.
+    /// Recompute the comparison point even when the PR API hasn't observed a push.
     fn current_merge_base(&self, pr: &Pr) -> Result<String> {
         let mirror = self.mirror(pr);
         let env = git_env(&self.forge.remote(&pr.repo)?);
         let lock = mirror_lock(&mirror);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let target = format!("refs/remotes/origin/{}", pr.base);
-        git(
-            &[
-                "fetch",
-                "-q",
-                "--no-tags",
-                "origin",
-                &format!("+refs/heads/{}:{target}", pr.base),
-            ],
-            &mirror,
-            120,
-            env.as_ref(),
-        )?;
-        let tip = git(&["rev-parse", &target], &mirror, 60, env.as_ref())?;
-        anyhow::ensure!(
-            pr.base_sha.is_empty() || pr.base_sha == tip.trim(),
-            "PR target moved while checking the review"
-        );
-        let base = git(
-            &["merge-base", &pr.head, tip.trim()],
-            &mirror,
-            120,
-            env.as_ref(),
-        )?;
+        let tip = self.fetch_target(pr, &mirror, env.as_ref(), 120)?;
+        let base = git(&["merge-base", &pr.head, &tip], &mirror, 120, env.as_ref())?;
         anyhow::ensure!(!base.trim().is_empty(), "unable to verify merge base");
         Ok(base.trim().to_owned())
     }
