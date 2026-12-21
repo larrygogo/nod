@@ -1516,6 +1516,12 @@ fn merge_batch_outcomes(
     }
 }
 
+// Within the hard recheck deadline, reserve up to a minute for the verdict.
+// Also cap the last tool-enabled request so a slow response cannot eat the reserve.
+fn recheck_tool_limit(limit: Duration) -> Duration {
+    limit - (limit / 3).min(Duration::from_secs(60))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn converse(
     cfg: &Config,
@@ -1539,6 +1545,11 @@ fn converse(
     // The optional second pass shares the primary review's time limit.
     // No extra closing request or transport retries after exhausting it.
     let recheck = ctx.join(crate::review::RECHECK).is_file();
+    let tool_limit = if recheck {
+        recheck_tool_limit(limit)
+    } else {
+        limit
+    };
     let mut late_sent = false;
     // a request that broke off (timed out at the limit, or the network) after some reading: withdraw and ask once
     let mut broke_off = false;
@@ -1646,7 +1657,9 @@ fn converse(
                 cfg.review.timeout_min
             );
         }
-        if with_tools && !closing && late {
+        let finish_recheck =
+            recheck && tool_limit.saturating_sub(start.elapsed()) <= Duration::from_secs(5);
+        if with_tools && !closing && (late || finish_recheck) {
             closing = true;
             t.msgs.push(json!({"role": "user", "content": if en {
                 "Time is up. Reply now with the JSON verdict, based on what you have seen; if files you did not see could change it, say so in unable_reason."
@@ -1680,11 +1693,19 @@ fn converse(
                 }
             }
         }
-        requests += 1;
         let sent = size(&body["messages"]);
         let timeout = if recheck {
-            let left = limit.saturating_sub(start.elapsed());
+            let deadline = if with_tools && !closing {
+                tool_limit
+            } else {
+                limit
+            };
+            let left = deadline.saturating_sub(start.elapsed());
             if left.is_zero() {
+                if with_tools && !closing {
+                    // Building the request used the last of the tool budget.
+                    continue;
+                }
                 bail!("no time left for recheck");
             }
             left
@@ -1696,6 +1717,7 @@ fn converse(
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_secs(60))
         };
+        requests += 1;
         trace::emit(pr, "api.request", || {
             json!({
                 "request": requests, "messages_bytes": sent, "window_bytes": t.window,
@@ -1802,7 +1824,11 @@ fn converse(
                 }
             }
             Err(ureq::Error::Transport(e))
-                if with_tools && answered && !broke_off && !late_sent =>
+                if with_tools
+                    && !broke_off
+                    && !late_sent
+                    && (answered || (recheck && start.elapsed() >= tool_limit))
+                    && (!recheck || (!closing && start.elapsed() < limit)) =>
             {
                 crate::warn!("{key}: an API request broke off ({e}); asking for the verdict");
                 retry("transport_interrupted");
@@ -1815,7 +1841,7 @@ fn converse(
                         "时间到了。请根据已经看到的内容，现在只回复 JSON 结论；没看到的文件如果可能影响结论，在 unable_reason 里说明。"
                     }}));
                 }
-                // the last request gets its own time even past the limit
+                // Only the primary review gets extra time past the limit.
                 late_sent = false;
                 continue;
             }
@@ -3832,6 +3858,40 @@ mod tests {
             1700
         );
         assert_eq!(after_refusal("too long", 8000), 4000);
+    }
+
+    #[test]
+    fn recheck_reserves_a_verdict_request_inside_the_deadline() {
+        let seconds = Duration::from_secs;
+        assert_eq!(recheck_tool_limit(seconds(15)), seconds(10));
+        assert_eq!(recheck_tool_limit(seconds(90)), seconds(60));
+        assert_eq!(recheck_tool_limit(seconds(300)), seconds(240));
+        let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let patch = diff_of("src/main.rs", 3);
+        let (_d, wt, ctx) = setup(&patch);
+        fs::write(ctx.join(crate::review::RECHECK), "Check this change").unwrap();
+        let mut cfg = config(&f.url, 200);
+        cfg.review.timeout_min = 1.5;
+        let run = |elapsed| {
+            converse(
+                &cfg,
+                &pr("alice"),
+                &wt,
+                &ctx,
+                "",
+                "GitHub",
+                true,
+                Instant::now() - seconds(elapsed),
+                None,
+                None,
+                &split_diff(&patch),
+            )
+        };
+        assert!(matches!(run(61).unwrap(), Ended::Done(_)));
+        assert!(run(91).is_err());
+        let sent = bodies(&f);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["tool_choice"], "none");
     }
 
     /// Regression (redteam-2): a server that rejects the closing request (tool_choice "none") failed the review.

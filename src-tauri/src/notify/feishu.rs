@@ -159,6 +159,9 @@ pub fn headline(lang: &str, e: &Entry, st: Option<&PrStatus>) -> (String, &'stat
         (_, s) => match kind {
             "approve" => (t(lang, "status.approved"), "green"),
             "ready" => (t(lang, "status.ready"), "turquoise"),
+            "comment" if e.reasons.iter().any(|r| r.starts_with("unable:")) => {
+                (t(lang, "status.incomplete"), "orange")
+            }
             "comment" => (t(lang, "status.issues"), "orange"),
             _ if kind == "manual" || s == "failed" => (t(lang, "status.manual"), "red"),
             _ => (s.to_string(), "grey"),
@@ -834,6 +837,35 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_review_is_distinct_from_issues_and_host_approval() {
+        let mut e = entry("posted");
+        e.event = Some("COMMENT".into());
+        e.note = Some(Note {
+            kind: "comment".into(),
+            ..Default::default()
+        });
+        let mut v = clean();
+        v.approve_recommended = false;
+        v.unable_reason = "请人工核对 src/lib.rs。".into();
+        v.summary = "重点复核在 300 秒内未完成。".into();
+        e.reasons = vec![format!("unable:{}", v.unable_reason)];
+        e.verdict = Some(v);
+        let host = PrStatus {
+            decision: "APPROVED".into(),
+            ..st()
+        };
+        let card = render("zh-CN", "o/r#1", &e, Some(&host), "me", false);
+        assert_eq!(
+            card["header"]["text_tag_list"][0]["text"]["content"],
+            "审查未完成"
+        );
+        let text = card.to_string();
+        assert!(text.contains("已批准") && text.contains("Nod 未自动批准"));
+        assert!(text.contains("src/lib.rs") && !text.contains("有问题"));
+        assert_eq!(headline("en", &e, Some(&host)).0, "Review incomplete");
+    }
+
+    #[test]
     fn findings_panel_and_reasons() {
         let mut e = entry("posted");
         e.event = Some("COMMENT".into());
@@ -855,6 +887,10 @@ mod tests {
         assert_eq!(panels.len(), 1);
         assert_eq!(panels[0]["expanded"], true);
         assert_eq!(c["header"]["template"], "orange");
+        assert_eq!(
+            c["header"]["text_tag_list"][0]["text"]["content"],
+            "Has issues"
+        );
         assert!(c.to_string().contains("high-severity issue found"));
     }
 

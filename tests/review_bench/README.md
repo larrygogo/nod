@@ -32,7 +32,7 @@ python tests/review_bench/run.py --pr 7 --pr 10 --live candidate.json
 python tests/review_bench/score.py tests/review_bench/baseline.json candidate.json
 ```
 
-脚本使用 Cargo 的 `review-bench` 功能编译，运行实际的 Git 检出、API 工具、评审、复审和决策流程。每个 PR 使用自己的临时目录和 SQLite 数据库，复审沿用上轮记录。平台数据由本地快照提供，CI 固定成功，历史讨论为空，关闭发布和通知。标题和描述取首轮提交，#7 使用中性描述。单轮模型预算 4 分钟，首轮可以追加一次收尾请求。重点复核使用本轮剩余时间，最多 90 秒。开启调试日志后可通过 `review.recheck.start` 和 `review.recheck.end` 查看预算和证据校验结果。
+脚本使用 Cargo 的 `review-bench` 功能编译，运行实际的 Git 检出、API 工具、评审、复审和决策流程。每个 PR 使用自己的临时目录和 SQLite 数据库，复审沿用上轮记录。平台数据由本地快照提供，CI 固定成功，历史讨论为空，关闭发布和通知。标题和描述取首轮提交，#7 使用中性描述。单轮模型预算 4 分钟，首轮可以追加一次收尾请求。重点复核使用这 4 分钟内的剩余时间，不足 15 秒时提示人工核对。开启调试日志后可通过 `review.recheck.start` 和 `review.recheck.end` 查看预算和证据校验结果。
 
 真实试审命令加上 `--debug`，每次结果中的 `debug` 数组会保存按时间排列的本地诊断记录。每段 `api.context` 内按 `data.request` 关联请求、响应、重试原因和工具调用，按 `event` 找到评审结论和审批依据。Windows 的 `process_private_bytes` 记录事件发生时审查进程的私有内存，`peak_mib` 统计整个进程树的采样峰值。
 

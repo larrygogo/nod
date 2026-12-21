@@ -5,6 +5,11 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Exclude Rust test bodies from targeted recheck triggers when the test attribute falls outside the diff. Feishu cards distinguish incomplete reviews from reported issues.
+- Give targeted rechecks up to five minutes by default within the remaining review time. API rechecks reserve time for the verdict. Adjust the limit under **Settings → Reviewing → Running**, which now stays expanded.
+
 ## [0.1.11] - 2026-12-21
 
 ### Added

@@ -1160,12 +1160,6 @@ details.round > summary > span.round-who { white-space: normal; overflow-wrap: a
 .lists-grid .input.tags input { min-width: 48px; }
 .lists > p.muted { margin: 0; }
 
-details.advanced > summary { display: flex; align-items: baseline; gap: 8px; list-style: none; cursor: pointer; margin-bottom: 10px; color: var(--text); }
-details.advanced > summary::-webkit-details-marker { display: none; }
-details.advanced > summary .icon { color: var(--text-3); align-self: center; transition: transform 150ms var(--ease); }
-details.advanced[open] > summary .icon { transform: rotate(90deg); }
-details.advanced > summary .muted { font-size: 12px; }
-
 .about-brand-row { padding-top: 2px; padding-bottom: 14px; }
 .about-brand { display: flex; align-items: center; gap: 12px; }
 .about-logo { width: 34px; height: 34px; border-radius: 8px; }

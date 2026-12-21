@@ -527,7 +527,8 @@ pub fn decide(
     {
         r.push("introduced_medium".into());
     }
-    if !v.approve_recommended {
+    // An incomplete review also clears the recommendation. It is not a second, negative verdict.
+    if !v.approve_recommended && v.unable_reason.is_empty() {
         r.push("model_not_recommended".into());
     }
     if v.meta.no_approve {
