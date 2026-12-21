@@ -4,12 +4,16 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.1.12] - 2026-12-21
+
 ### Changed
 
-- Use the fetched target branch when the host reports an outdated target SHA. Recheck the PR head and merge base before posting. A push during checkout no longer consumes a review attempt.
+- Before posting a review, Nod checks the PR head and merge base against freshly fetched Git refs. If the diff has changed, Nod discards the old verdict and reviews the PR again.
 
 ### Fixed
 
+- Fixed `PR target moved during checkout` when the host reports an outdated target SHA. A push to the PR during checkout no longer consumes a review attempt.
 - Exclude Rust test bodies from targeted recheck triggers when the test attribute falls outside the diff. Feishu cards distinguish incomplete reviews from reported issues.
 - Give targeted rechecks up to five minutes by default within the remaining review time. API rechecks reserve time for the verdict. Adjust the limit under **Settings → Reviewing → Running**, which now stays expanded.
 
