@@ -1,13 +1,23 @@
-# Connecting Gitee and Gitea
+# Connecting code hosts
 
 [简体中文](forges.zh-CN.md)
 
-GitHub: click **Sign in to GitHub** on the GitHub plugin page. Nod shows a one-time code and opens GitHub; paste the code and authorize. Nod acts as you and reaches the repositories you can reach. If an organization restricts third-party apps, request access for Nod on the authorization page (or later under Settings → Applications) and an owner approves it once. GitHub Enterprise: register an OAuth App with Device Flow on your instance and fill in its Client ID on the same page. Gitee and Gitea / Forgejo need an access token,
-which Nod keeps in the system keychain — never in the settings file.
+GitHub: click **Sign in to GitHub** on the GitHub plugin page. Nod shows a one-time code and opens GitHub; paste the code and authorize. Nod acts as you and reaches the repositories you can reach. If an organization restricts third-party apps, request access for Nod on the authorization page (or later under Settings → Applications) and an owner approves it once. GitHub Enterprise: register an OAuth App with Device Flow on your instance and fill in its Client ID on the same page. GitLab, Gitee and Gitea / Forgejo need an access token,
+which Nod saves in the system keychain when available.
 
 In Nod, go to *Plugins → Code hosts → Add account*, pick the platform, enter the token (and the address for
 Gitea), and click *Self-test*. Connect as many accounts as you like, e.g. your company's Gitee and your personal
 GitHub.
+
+## GitLab.com and self-managed GitLab
+
+1. Create a [personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/) with the **api** scope and an expiration date. This scope lets Nod fetch code, comment and approve merge requests as you.
+2. In *Plugins → Code hosts*, add a GitLab account with a unique ID such as `gitlab-work`. Leave the address empty for GitLab.com. For a self-managed instance, enter the web root including any mount path, for example `https://code.example.org/gitlab`. Omit `/api/v4`.
+3. Paste the token, run *Self-test*, verify your username and save. The test checks your identity. GitLab controls access to each project.
+
+Nod finds open merge requests (MRs) that list you as a reviewer. In *Reviews*, paste a link such as `https://gitlab.com/group/sub/project/-/merge_requests/42` or enter `group/sub/project!42`. The short form uses the first enabled GitLab account. Use a full link to select an instance. Scope and approval rules take paths like `group/sub/project` or `group/sub/*`.
+
+Nod checks the MR pipeline and posts inline discussions and a summary. Findings without a valid line position go in the summary. Approvals include the reviewed head SHA. Projects that require re-authentication need manual approval in GitLab. Nod checks the account and approval timestamp before withdrawing a vote. If it cannot verify them, withdraw the approval in GitLab. See the [GitLab approvals API](https://docs.gitlab.com/api/merge_request_approvals/).
 
 ## Gitee
 

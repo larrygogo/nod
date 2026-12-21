@@ -264,7 +264,7 @@ function setChannels(c: Config, list: string[]) {
   c.notify.channel = "none"; // the list replaces the legacy single channel
 }
 
-const hostOf = (a: Account) => a.url || (a.kind === "github" ? "github.com" : a.kind === "gitee" ? "gitee.com" : "");
+const hostOf = (a: Account) => a.url || (["github", "gitlab", "gitee"].includes(a.kind) ? `${a.kind}.com` : "");
 
 // ------------------------------------------------------------------ page
 

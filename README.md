@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-**你的个人代码审查助手。** 别人在 GitHub、Gitee 或 Gitea 上请你审查 PR 时，Nod 在你自己的电脑上用你选的 AI 审查（Claude Code、Codex、Antigravity、Kimi Code 或任何兼容 OpenAI 接口的模型），只在**你定的规则**允许时才 approve，并通知你。
+**你的个人代码审查助手。** 别人在 GitHub、GitLab、Gitee 或 Gitea 上请你审查 PR 或合并请求（MR）时，Nod 在你自己的电脑上用你选的 AI 审查（Claude Code、Codex、Antigravity、Kimi Code 或任何兼容 OpenAI 接口的模型），只在**你定的规则**允许时才 approve，并通知你。
 
 它是一个常驻在系统托盘的桌面应用。装好后走完一次引导，之后有人点名请你审查，它就把 PR 检出到本地，让 AI 在只读环境里审查，再**以你的身份**把结果发到代码平台：真实存在的问题写成行内评论；只有固定规则判定改动干净时才 approve。结果会通过系统通知、飞书卡片（带「直接通过」按钮）、钉钉、企业微信、Slack 或 Webhook 告诉你。
 
@@ -16,7 +16,7 @@
 ## 工作原理
 
 ```
-代码平台（GitHub / Gitee / Gitea，有人点名请你审查）
+代码平台（GitHub / GitLab / Gitee / Gitea，有人点名请你审查）
    │  一分钟内发现新的审查请求（GitHub 通过通知收件箱感知）
    ▼
 Nod（托盘里常驻） ──► 通知「审查中」（飞书卡片 / Webhook）
@@ -32,7 +32,7 @@ Nod（托盘里常驻） ──► 通知「审查中」（飞书卡片 / Webhoo
 以你的身份发评审  +  通知（系统、飞书、钉钉、企业微信、Slack、Webhook）
 ```
 
-已经审过的 PR 有新提交或更换目标分支时会重新审查。等待 CI 时如果目标分支有新提交，Nod 会核对共同祖先（merge-base），变更范围发生变化就重新审查。如果 Nod 之前 approve 过旧提交，而新提交有问题，它会撤销自己之前的 approve（你手动给的不会动）。
+已经审过的 PR 有新提交或更换目标分支时会重新审查。等待 CI 时如果目标分支有新提交，Nod 会核对共同祖先（merge-base），变更范围发生变化就重新审查。如果 Nod 之前 approve 过旧提交，而新提交有问题，它会尝试撤销自己之前的 approve。各平台的撤销条件见[代码平台说明](docs/forges.zh-CN.md)。
 
 ### 审查覆盖范围
 
@@ -50,7 +50,7 @@ Nod 会用 Git 的改动文件清单核对完整补丁。API 引擎记录发给�
 
 | | |
 |---|---|
-| 代码平台 | GitHub：在插件页点「登录 GitHub」；Gitee / Gitea：一个访问令牌，见 [docs/forges.zh-CN.md](docs/forges.zh-CN.md) |
+| 代码平台 | GitHub：在插件页点「登录 GitHub」；GitLab / Gitee / Gitea：一个访问令牌，见 [docs/forges.zh-CN.md](docs/forges.zh-CN.md) |
 | 审查引擎（任选） | [Claude Code](https://claude.com/claude-code)、[Codex CLI](https://developers.openai.com/codex/cli)、[Antigravity CLI](https://antigravity.google/docs/cli)、[Kimi Code](https://moonshotai.github.io/kimi-code/) 已登录；或一个 OpenAI 兼容接口的地址和密钥（本地 Ollama 也行） |
 | git | 已安装 |
 | Windows 10 1809 及以上、macOS 12 及以上，或带桌面环境的 Linux | Linux 托盘需要 AppIndicator 支持（GNOME 要装 AppIndicator 扩展） |
@@ -76,7 +76,7 @@ Nod 会用 Git 的改动文件清单核对完整补丁。API 引擎记录发给�
 
 引导分三步：
 
-1. **代码平台**：选 GitHub、Gitee 或 Gitea，填好登录信息，点「检查」确认能连上。
+1. **代码平台**：选 GitHub、GitLab、Gitee 或 Gitea，填好登录信息，点「检查」确认能连上。
 2. **审查引擎**：先选一个引擎（之后可以在「插件」里多启用几个），点「检查」（会真实调用一次）。没通过的项旁边有「去修复」：需要登录的会打开终端并填好命令，需要安装的会打开下载页。
 3. **通知**：可以选多个渠道，各发一条测试消息确认能收到。默认勾选「登录电脑时自动启动」。
 
@@ -121,12 +121,12 @@ Nod 会用 Git 的改动文件清单核对完整补丁。API 引擎记录发给�
 | `review.targeted_recheck` | `true` | 「设置 → 审查 → 运行 → 重点复核」。复核可能产生额外的模型费用。 |
 | `review.recheck_timeout_seconds` | `300` | 重点复核上限（秒），最小值为 15，实际时长受本轮审查剩余时间限制。 |
 | `review.debug` | `false` | 在「设置 → 通用」开启「审查调试日志」并保存。点击「查看日志」定位 `autoreview.log`。按 PR 或提交筛选 `DEBUG` 行，可查看阶段耗时、API 用量、重试原因、工具调用状态和审批依据。Windows 还会采样审查进程的私有内存。 |
-| `review.progress_comment` | `false` | 在「设置 → 审查 → PR 评论」开启。Nod 会以你的身份在 GitHub、Gitee 或 Gitea 的 PR 上显示正在审查的提交，结束和重审时更新同一条评论。试审时跳过。 |
+| `review.progress_comment` | `false` | 在「设置 → 审查 → PR 评论」开启。Nod 会以你的身份在 GitHub、GitLab、Gitee 或 Gitea 的 PR 上显示正在审查的提交，结束和重审时更新同一条评论。试审时跳过。 |
 | `review.model` | Claude Code 默认模型 | 例如小仓库可以换成更快的模型 |
 | `review.claude_config_dir` | | 留空即可，用终端里登录的账号；只有让 Nod 用另一个 Claude 账号时才填那个账号的配置目录（`CLAUDE_CONFIG_DIR`，平时是 `~/.claude`），不是用户目录 |
 | `review.engine` | `claude` | 默认审查引擎：`claude`、`codex`、`antigravity`、`kimi`、`api` 或 `ext:<插件名>` |
 | `review.per_repo` | | 按仓库改用别的引擎，例如 `[{ repo = "my-org/infra", engine = "codex" }]` |
-| `[[forges]]` | 一个 GitHub 账号 | 代码平台账号：`id`、`kind`（`github`、`gitee`、`gitea`）、`url`、`enabled` |
+| `[[forges]]` | 一个 GitHub 账号 | 代码平台账号：`id`、`kind`（`github`、`gitlab`、`gitee`、`gitea`）、`url`、`enabled` |
 | `notify.channels` | | 同时启用的通知渠道：`system`、`feishu`、`dingtalk`、`wecom`、`slack`、`webhook` |
 
 示例：审查组织里除一个仓库以外的所有仓库，但只自动 approve Dependabot 的 PR 和你自己仓库里的 PR：
@@ -178,7 +178,7 @@ authors = ["dependabot[bot]"]
 ## 计划
 
 - 自动更新。
-- 更多代码平台（GitLab、Bitbucket、Azure DevOps）和通知渠道，欢迎以外部插件的形式贡献。
+- 更多代码平台（Bitbucket、Azure DevOps）和通知渠道，欢迎以外部插件的形式贡献。
 
 ## 参与开发
 

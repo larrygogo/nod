@@ -3,6 +3,8 @@ import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { createPortal } from "preact/compat";
 import { Icon } from "./icons";
+import type { Account } from "./api";
+import { useStore } from "./store";
 import { t } from "./i18n";
 
 export function Button(p: {
@@ -157,11 +159,24 @@ export function SecretInput({ value, onInput, placeholder, address }: {
 
 /** A repository pattern as the backend accepts it (config.rs is_repo_pattern): owner/repo, owner/*, any-owner/repo, a lone star,
  *  @me/*. A pasted link becomes owner/repo. Returns null when it is not one. */
-export function cleanRepo(raw: string): string | null {
-  let s = raw.trim().replace(/\.git$/, "");
-  const url = s.match(/^(?:https?:\/\/)?[^/\s]+\.[a-z]{2,}\/([^/\s]+)\/([^/\s#?]+)/i);
-  if (url) s = `${url[1]}/${url[2]}`;
-  s = s.replace(/#\d+$/, "");
+export function cleanRepo(raw: string, accounts: Account[] = []): string | null {
+  let s = raw.trim();
+  const url = s.match(/^(?:https?:\/\/([^/\s]+)|([^/\s]+\.[a-z]{2,}(?::\d+)?))\/([^?#\s]+\/[^?#\s]+)/i);
+  if (url) {
+    const host = (url[1] || url[2]).toLowerCase();
+    const path = url[3].replace(/\/+$/, "");
+    // A GitLab project can have any number of subgroups under a configured web root.
+    const prefix = accounts.filter(a => a.kind === "gitlab" && a.enabled)
+      .map(a => a.url.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "") || "gitlab.com")
+      .filter(base => base.split("/")[0].toLowerCase() === host)
+      .map(base => (base + "/").slice(host.length + 1))
+      .filter(mount => path.startsWith(mount))
+      .sort((a, b) => b.length - a.length)[0];
+    const gitlab = prefix !== undefined || host === "gitlab.com" || path.includes("/-/") || path.includes("/merge_requests/");
+    s = gitlab ? path.slice(prefix?.length ?? 0).split(/\/(?:-|merge_requests)\//)[0]
+      : path.split("/").slice(0, 2).join("/");
+  }
+  s = s.replace(/[#!]\d+$/, "").replace(/\.git$/, "");
   if (s === "*") return s;
   const parts = s.split("/");
   const ok = (p: string) => p === "*" || p === "@me" || /^[\p{L}\p{N}_.-]+$/u.test(p);
@@ -177,7 +192,7 @@ export function cleanLogin(raw: string): string | null {
   if (s.toLowerCase() === "@me") return "@me";
   s = s.replace(/^@/, "");
   const core = s.endsWith("[bot]") ? s.slice(0, -5) : s;
-  return core && /^[A-Za-z0-9*-]+$/.test(core) ? s : null;
+  return core && /^[A-Za-z0-9*._-]+$/.test(core) ? s : null;
 }
 
 /** A list edited as chips: type and press Enter (or comma, space, Tab), paste several at once, Backspace removes the
@@ -193,7 +208,8 @@ export function TagInput({ value, onChange, kind, placeholder, suggest = [] }: {
   // Esc hides the menu while the field keeps focus; typing or focusing again brings it back
   const [shut, setShut] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const clean = kind === "repo" ? cleanRepo : cleanLogin;
+  const { draft } = useStore();
+  const clean = kind === "repo" ? (raw: string) => cleanRepo(raw, draft.forges) : cleanLogin;
   const has = (x: string) => value.some((v) => v.toLowerCase() === x.toLowerCase());
   const q = text.trim().toLowerCase();
   const focused = focus || (typeof document !== "undefined" && document.activeElement === input.current);

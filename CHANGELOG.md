@@ -5,6 +5,10 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Review merge requests on GitLab.com and self-managed GitLab. Add a GitLab account under Plugins, or paste an MR link or `group/project!123` in Reviews after setup.
+
 ## [0.1.12] - 2026-12-21
 
 ### Changed

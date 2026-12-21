@@ -2,8 +2,8 @@
 
 [简体中文](README.md) · **English**
 
-**Your personal code-review agent.** When someone requests your review on GitHub, Gitee or Gitea, Nod reviews
-the pull request on your own computer with the AI you choose (Claude Code, Codex, Antigravity, Kimi Code, or any OpenAI-compatible
+**Your personal code-review agent.** When someone requests your review on GitHub, GitLab, Gitee or Gitea, Nod reviews
+the pull request or merge request on your own computer with the AI you choose (Claude Code, Codex, Antigravity, Kimi Code, or any OpenAI-compatible
 model), approves only when **your rules** allow it, and lets you know.
 
 It is a desktop app that lives in the system tray. Set it up once; from then on, when you are asked to review, it
@@ -26,7 +26,7 @@ ones without changing Nod — see [docs/plugins.md](docs/plugins.md).
 ## How it works
 
 ```
-code host (GitHub / Gitee / Gitea: someone requests your review)
+code host (GitHub / GitLab / Gitee / Gitea: someone requests your review)
    │  within a minute: new review requests (GitHub: watched through the notification inbox)
    ▼
 Nod (in the tray) ──► "reviewing" notification (Feishu card / webhook)
@@ -43,7 +43,7 @@ review posted as you  +  notifications (desktop, Feishu, DingTalk, WeCom, Slack,
 ```
 
 Nod reviews a PR again after a push or a change of target branch. If the target advances while CI runs, Nod checks the merge base and reviews the PR again if its diff changed. If Nod approved an earlier commit and a
-later one has problems, it dismisses its own approval (never one you gave by hand).
+later one has problems, it tries to dismiss its own approval. See [code host limitations](docs/forges.md).
 
 ### Review coverage
 
@@ -61,7 +61,7 @@ When Git only reports a binary change, Nod lists files that need human review an
 
 | | |
 |---|---|
-| A code host | GitHub: click *Sign in to GitHub* on the GitHub plugin page; Gitee / Gitea: an access token, see [docs/forges.md](docs/forges.md) |
+| A code host | GitHub: click *Sign in to GitHub* on the GitHub plugin page; GitLab / Gitee / Gitea: an access token, see [docs/forges.md](docs/forges.md) |
 | A review engine (any one) | [Claude Code](https://claude.com/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [Antigravity CLI](https://antigravity.google/docs/cli) or [Kimi Code](https://moonshotai.github.io/kimi-code/), signed in; or an OpenAI-compatible endpoint and key (a local Ollama works) |
 | git | installed |
 | Windows 10 1809+, macOS 12+, or Linux with a desktop | the Linux tray needs AppIndicator support (on GNOME, the AppIndicator extension) |
@@ -87,7 +87,7 @@ The installers are not code-signed yet, so the first launch shows a warning:
 
 Setup has three steps:
 
-1. **Code host**: GitHub, Gitee or Gitea; enter the sign-in details and click *Check*.
+1. **Code host**: GitHub, GitLab, Gitee or Gitea; enter the sign-in details and click *Check*.
 2. **Review engine**: pick the default and click *Check* (one real call). Anything that fails has a *Fix* button:
    sign-ins open a terminal with the command ready, missing tools open the download page.
 3. **Notifications**: pick any number of channels and send each a test. *Start when I sign in* is on by default.
@@ -156,13 +156,13 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `review.targeted_recheck` | `true` | **Settings → Reviewing → Running → Targeted recheck**. This can incur additional model charges. |
 | `review.recheck_timeout_seconds` | `300` | Maximum recheck duration in seconds. The minimum setting is 15. The remaining review time also limits this duration. |
 | `review.debug` | `false` | Enable **Review debug logging** in Settings → General and save. **Show log** locates `autoreview.log`. Filter `DEBUG` lines by PR or commit to inspect timings, API usage, retry reasons, tool outcomes and approval decisions. Windows also samples the review worker's private memory. |
-| `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
+| `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, GitLab, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
 | `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |
 | `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one by weight (see `review.pool`); when it fails, the next takes over |
 | `review.pool` | each engine's own model, weight 1 | several models of one engine in the draw, each with a weight, e.g. `claude = [{ model = "claude-opus-5-5", weight = 3 }, { model = "claude-sonnet-5-5", weight = 1 }]`; weight 0 sits out |
 | `review.per_repo` | | another engine for some repositories, e.g. `[{ repo = "my-org/infra", engine = "codex" }]` |
-| `[[forges]]` | one GitHub account | code-host accounts: `id`, `kind` (`github`, `gitee`, `gitea`), `url`, `enabled` |
+| `[[forges]]` | one GitHub account | code-host accounts: `id`, `kind` (`github`, `gitlab`, `gitee`, `gitea`), `url`, `enabled` |
 | `notify.channels` | | channels on at once: `system`, `feishu`, `dingtalk`, `wecom`, `slack`, `webhook` |
 
 Example: review everything in an organisation except one repository, but auto-approve only Dependabot's PRs and PRs
@@ -241,7 +241,7 @@ Details and known limits: [docs/security.md](docs/security.md). To report a vuln
 ## Roadmap
 
 - Automatic updates.
-- More code hosts (GitLab, Bitbucket, Azure DevOps) and channels — contributions welcome as external plugins.
+- More code hosts (Bitbucket, Azure DevOps) and channels — contributions welcome as external plugins.
 
 ## Contributing
 

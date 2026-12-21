@@ -1292,7 +1292,7 @@ impl Engine {
             e.posted_at = now();
             e.post_attempts = 0;
             e.ci_deadline = 0.0;
-            if event == "APPROVE" {
+            if event == "APPROVE" && self.forge.owns_approval(id) {
                 e.approve_ids.push(id);
             }
             e.record_outcome(&pr.head, event, &url, false);
@@ -1350,7 +1350,9 @@ impl Engine {
             e.reasons.clear();
             e.review_url = Some(url.clone());
             e.posted_at = now();
-            e.approve_ids.push(id);
+            if self.forge.owns_approval(id) {
+                e.approve_ids.push(id);
+            }
             e.record_outcome(&pr.head, "APPROVE", &url, false);
         });
         self.store.save();
@@ -1641,9 +1643,11 @@ impl Engine {
                     e.direct_at = now();
                     e.posted_at = now();
                     e.event = Some("APPROVE".into());
-                    if let Some(previous) = e.direct_approve_id.replace(id) {
-                        if previous != id && !e.prior_direct_ids.contains(&previous) {
-                            e.prior_direct_ids.push(previous);
+                    if self.forge.owns_approval(id) {
+                        if let Some(previous) = e.direct_approve_id.replace(id) {
+                            if previous != id && !e.prior_direct_ids.contains(&previous) {
+                                e.prior_direct_ids.push(previous);
+                            }
                         }
                     }
                     e.action_msg.clear();
