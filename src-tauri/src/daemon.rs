@@ -154,6 +154,10 @@ impl Daemon {
     /// Queue `pr` unless `ok` says no, checked under the store's lock so that nothing changes in between.
     fn enqueue_if(&self, pr: Pr, ok: impl Fn(&crate::record::Entry) -> bool) -> bool {
         let key = pr.key();
+        // A receipt for the old head must be recorded before the new head is
+        // queued. Otherwise it can overwrite the new entry's status and verdict.
+        let lock = self.store().pr_lock(&key);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (queued, superseded) = self.store().with(&key, |e| {
             if !ok(e) {
                 return (false, None);
@@ -166,9 +170,7 @@ impl Daemon {
                 e.reviewed_at = 0.0;
                 e.direct_busy = false;
             }
-            e.sha = pr.head.clone();
-            e.base_ref = pr.base.clone();
-            e.base_sha = pr.base_sha.clone();
+            e.select_revision(&pr);
             e.status = "queued".into();
             e.retry_at = 0.0;
             e.queued_at = now();
@@ -177,6 +179,7 @@ impl Daemon {
             e.author = pr.author.clone();
             (true, superseded)
         });
+        drop(guard);
         if !queued {
             return false;
         }
@@ -192,23 +195,13 @@ impl Daemon {
     pub fn work_one(&self, pr: &Pr) {
         let key = pr.key();
         let _busy = self.hold(&key);
-        let go = self.store().with(&key, |e| {
-            if e.status != "queued" || !e.matches_pr(pr) {
-                return false; // approved directly or superseded while waiting
-            }
-            e.status = "reviewing".into();
-            e.started_at = now();
-            true
-        });
-        if !go {
+        if !self.engine.start_review(pr, true) {
             return;
         }
-        self.engine.refresh(&key, None, false);
-        self.engine.review_one(pr);
         // A retry that has to wait (out of quota, or a pause after an error) is left as "retry"; the poll picks it
         // up once its time comes.
         let retry = self.store().with(&key, |e| {
-            if e.status == "retry" && !e.waiting() {
+            if e.status == "retry" && !e.waiting() && e.matches_pr(pr) {
                 e.status = "queued".into();
                 true
             } else {

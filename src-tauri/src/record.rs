@@ -124,6 +124,10 @@ pub struct Entry {
     pub base_ref: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base_sha: String,
+    /// Sticky across retries and worker restarts. A later engine outage cannot
+    /// authorize a fallback approval after coverage was known to be incomplete.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub coverage_blocked: bool,
     pub title: String,
     pub url: String,
     pub author: String,
@@ -204,6 +208,16 @@ fn is_zero_f(n: &f64) -> bool {
 impl Entry {
     pub fn matches_pr(&self, pr: &crate::forge::Pr) -> bool {
         self.sha == pr.head && (self.base_ref.is_empty() || self.base_ref == pr.base)
+    }
+
+    /// Select a revision without losing known gaps on a retry of the same PR diff.
+    pub fn select_revision(&mut self, pr: &crate::forge::Pr) {
+        if !self.matches_pr(pr) {
+            self.coverage_blocked = false;
+        }
+        self.sha.clone_from(&pr.head);
+        self.base_ref.clone_from(&pr.base);
+        self.base_sha.clone_from(&pr.base_sha);
     }
 
     /// This commit was not approved, but an earlier approval of yours (Nod's, or "Approve now") still counts on the

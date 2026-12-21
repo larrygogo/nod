@@ -131,8 +131,39 @@ mod lifecycle;
 pub(crate) mod trace;
 pub use lifecycle::reconcile;
 
+/// Preserve a known coverage failure through failover. Do not route it
+/// through the optional approval-on-engine-error path.
+#[derive(Debug)]
+pub(crate) struct CoverageFailure(pub String);
+
+impl std::fmt::Display for CoverageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CoverageFailure {}
+
+impl From<anyhow::Error> for CoverageFailure {
+    fn from(e: anyhow::Error) -> Self {
+        Self(format!("{e:#}"))
+    }
+}
+
 /// Model output is untrusted: anything with the wrong shape is a failure, never guessed.
 pub fn validate_verdict(v: &Value) -> Result<Verdict> {
+    // Malformed marker types fail before FileReview::verify can run. Preserve
+    // their category so retry and failover cannot treat them as an outage.
+    if let Some(markers) = v.get("coverage") {
+        if !markers
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            bail!(CoverageFailure(
+                "malformed verdict: coverage must be a string array".into()
+            ));
+        }
+    }
     let mut verdict: Verdict =
         serde_json::from_value(v.clone()).map_err(|e| anyhow!("malformed verdict: {e}"))?;
     // Metadata, including coverage, is always populated by the adapter.

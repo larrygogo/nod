@@ -13,7 +13,7 @@ pub mod api_tools;
 pub mod claude;
 pub mod codex;
 mod coverage;
-pub(crate) use coverage::CoverageFailure;
+pub(crate) use crate::review::CoverageFailure;
 pub mod draw;
 pub mod external;
 pub mod kimi;
@@ -703,14 +703,17 @@ impl Reviewer for Router {
         // Validate before failover too. No alternative engine can fix a
         // missing or inconsistent patch.
         let files = coverage::load(ctx).map_err(CoverageFailure::from)?;
-        if files.iter().all(|f| api_tools::opaque_section(&f.text)) {
+        // Preserve the preflight result even if every engine fails before
+        // it can attach unseen paths to a verdict for the text files.
+        let opaque: Vec<_> = files
+            .iter()
+            .filter(|f| api_tools::opaque_section(&f.text))
+            .map(|f| f.path.clone())
+            .collect();
+        if opaque.len() == files.len() {
             let mut verdict = Verdict::default();
             verdict.meta.engine = self.primary(cfg, pr).engine;
-            coverage::mark_opaque(
-                &mut verdict,
-                files.into_iter().map(|f| f.path).collect(),
-                cfg.language == "en",
-            );
+            coverage::mark_opaque(&mut verdict, opaque, cfg.language == "en");
             return Ok(verdict);
         }
         let plan = cfg
@@ -732,6 +735,14 @@ impl Reviewer for Router {
                 })?;
             }
             Ok(v)
+        })
+        .map_err(|err| {
+            if opaque.is_empty() {
+                err
+            } else {
+                let reason = coverage::opaque_reason(&opaque, cfg.language == "en");
+                CoverageFailure(format!("{reason}\n{err:#}")).into()
+            }
         })
     }
 

@@ -1,32 +1,13 @@
 //! The list of files comes from Git independently of the patch parser. File-based
 //! reviewers also return the markers in their per-attempt copy of the patch.
 use super::api_tools::{opaque_section, split_diff, FileDiff};
-use crate::review::Verdict;
+use crate::review::{CoverageFailure, Verdict};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-
-/// Preserve a known coverage failure through failover. Do not route it
-/// through the optional approval-on-engine-error path.
-#[derive(Debug)]
-pub(crate) struct CoverageFailure(pub String);
-
-impl std::fmt::Display for CoverageFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for CoverageFailure {}
-
-impl From<anyhow::Error> for CoverageFailure {
-    fn from(e: anyhow::Error) -> Self {
-        Self(format!("{e:#}"))
-    }
-}
 
 pub(super) const MANIFEST: &str = "changed-files.z";
 const INPUT: &str = "review-input.patch";
@@ -109,23 +90,27 @@ pub(super) fn valid_increment(ctx: &Path) -> bool {
     incremental_files(ctx).is_some()
 }
 
-/// A binary marker describes a change without showing its contents. Keep the
-/// text review available, but never certify this round or reuse it as a baseline.
-pub(super) fn mark_opaque(v: &mut Verdict, paths: Vec<String>, en: bool) {
-    if paths.is_empty() {
-        return;
-    }
+pub(super) fn opaque_reason(paths: &[String], en: bool) -> String {
     let listed = paths
         .iter()
         .take(12)
         .cloned()
         .collect::<Vec<_>>()
         .join(", ");
-    let reason = crate::i18n::tf(
+    crate::i18n::tf(
         if en { "en" } else { "zh-CN" },
         "review.opaque",
         &[("count", &paths.len().to_string()), ("files", &listed)],
-    );
+    )
+}
+
+/// A binary marker describes a change without showing its contents. Keep the
+/// text review available, but never certify this round or reuse it as a baseline.
+pub(super) fn mark_opaque(v: &mut Verdict, paths: Vec<String>, en: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let reason = opaque_reason(&paths, en);
     v.unable_reason = format!("{reason}\n{}", v.unable_reason)
         .trim_end()
         .to_owned();
@@ -311,6 +296,51 @@ mod tests {
         v.coverage.reverse();
         review.verify(&mut v).unwrap();
         assert!(v.coverage.is_empty());
+    }
+
+    #[test]
+    fn audit_wrong_marker_types_are_coverage_failures_in_cli_verdicts() {
+        let mut v = serde_json::to_value(clean()).unwrap();
+        for invalid in [
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!([42]),
+        ] {
+            v["coverage"] = invalid;
+            let err = super::super::verdict_from_text(&v.to_string()).unwrap_err();
+            assert!(err.is::<CoverageFailure>(), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn audit_mixed_opaque_patch_keeps_coverage_failure_when_text_engine_is_down() {
+        use crate::reviewer::{Reviewer, Router, Workspace};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = tmp.path();
+        fs::write(ctx.join(MANIFEST), "a.rs\0asset.bin\0").unwrap();
+        fs::write(ctx.join("diff.patch"), "diff --git a/a.rs b/a.rs\n+x\ndiff --git a/asset.bin b/asset.bin\nBinary files a/asset.bin and b/asset.bin differ\n").unwrap();
+        let router = Router {
+            ws: Arc::new(Workspace {
+                root: ctx.into(),
+                account: "test".into(),
+                forge: Arc::new(crate::forge::gitea::Gitea::new(
+                    "https://example.invalid",
+                    "",
+                )),
+            }),
+            platform: "Gitea",
+            me: "bob".into(),
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.review.engines = Some(vec![]);
+        let mut p = crate::review::tests::pr("alice");
+        p.number = 9519;
+        let err = router
+            .ask(&cfg, &p, ctx, ctx, "", &mut vec![], &|_, _| {})
+            .unwrap_err();
+        assert!(err.is::<CoverageFailure>(), "{err:#}");
+        assert!(err.to_string().contains("asset.bin"));
     }
 
     #[test]

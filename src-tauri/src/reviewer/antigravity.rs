@@ -205,7 +205,12 @@ impl Engine for Antigravity {
             response(&o.stdout, &o.stderr, o.status)
         };
         let (mut text, conversation) = turn(&ask, None)?;
-        if verdict_from_text(&text).is_err() && !conversation.is_empty() {
+        let mut parsed = verdict_from_text(&text);
+        if !conversation.is_empty()
+            && parsed
+                .as_ref()
+                .is_err_and(|err| !err.is::<super::CoverageFailure>())
+        {
             crate::info!(
                 "{key}: Antigravity ended without a verdict ({}); asking for it",
                 reply_head(&text)
@@ -214,9 +219,10 @@ impl Engine for Antigravity {
                 bail!("the review was stopped");
             }
             text = turn(follow_up(&cfg.language), Some(&conversation))?.0;
+            parsed = verdict_from_text(&text);
         }
-        let mut v = verdict_from_text(&text)
-            .map_err(|e| anyhow!("{e}; Antigravity replied: {}", reply_head(&text)))?;
+        let mut v =
+            parsed.map_err(|e| e.context(format!("Antigravity replied: {}", reply_head(&text))))?;
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.model = cfg.review.antigravity.model.clone();
         v.meta.engine = "antigravity".into();
