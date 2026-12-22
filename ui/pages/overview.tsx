@@ -139,11 +139,17 @@ function Digest() {
       </div>
       {needs.length > 0 && (
         <div class="digest-chips">
-          {needs.slice(0, 4).map((r) => (
-            <button key={id(r)} class="chip warn" title={needWhy(r).hint} onClick={() => go("reviews", id(r))}>
-              <span class={`state-dot ${r.status === "failed" ? "bad" : "warn"}`} /><b class="mono">{short(r.key)}</b><span class="ellipsis">{needWhy(r).text}</span>
-            </button>
-          ))}
+          {needs.slice(0, 4).map((r) => {
+            const [repo, number] = short(r.key).split(/(?=#\d+$)/);
+            const { text, hint } = needWhy(r);
+            return (
+              <button key={id(r)} class="chip warn" title={`${r.key}\n${hint}`} onClick={() => go("reviews", id(r))}>
+                <span class={`state-dot ${r.status === "failed" ? "bad" : "warn"}`} />
+                <b class="mono"><span class="ellipsis">{repo}</span>{number}</b>
+                <span class="ellipsis">{text}</span>
+              </button>
+            );
+          })}
           {needs.length > 4 && <button class="chip" onClick={() => go("reviews", "__filter:needs")}>{t("ov.more_needs", { n: needs.length - 4 })}</button>}
         </div>
       )}

@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::config::{Config, ForgeAccount};
 use crate::notify::Notifier;
@@ -347,7 +346,10 @@ fn claude_check(c: &mut Ctx, claude: &str, cfg: &Config, live_claude: bool) {
                 )),
             );
             if ok && live_claude {
-                let (good, detail) = claude_live(&exe, cfg);
+                let (good, detail) = match crate::reviewer::probe::claude_login(&exe, cfg) {
+                    Ok(model) => (true, format!("model {model}")),
+                    Err(e) => (false, e.to_string()),
+                };
                 let detail_raw = detail.clone();
                 c.push(
                     "claude_login",
@@ -686,55 +688,6 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
                 )),
             );
         }
-    }
-}
-
-/// A tiny real request, so an expired login is found now rather than at the first review.
-fn claude_live(exe: &str, cfg: &Config) -> (bool, String) {
-    let mut args = vec![
-        exe,
-        "-p",
-        "--restricted",
-        "--tools",
-        "",
-        "--output-format",
-        "json",
-        "--no-session-persistence",
-        "--settings",
-        "{\"disableAllHooks\":true}",
-    ];
-    if !cfg.review.model.is_empty() {
-        args.extend(["--model", cfg.review.model.as_str()]);
-    }
-    let env = crate::reviewer::claude::claude_env(cfg);
-    let r = run_raw(
-        &args,
-        RunOpts {
-            stdin: Some("Reply with the single word: ok"),
-            timeout: Duration::from_secs(180),
-            env: Some(&env),
-            ..Default::default()
-        },
-    );
-    match r {
-        Ok(o) => match serde_json::from_str::<Value>(o.stdout.trim()) {
-            Ok(res) if o.status == Some(0) && res["is_error"].as_bool() != Some(true) => {
-                let model = res["modelUsage"]
-                    .as_object()
-                    .and_then(|m| m.keys().next().cloned())
-                    .unwrap_or("?".into());
-                (true, format!("model {model}"))
-            }
-            Ok(res) => (
-                false,
-                crate::util::truncate(&res["result"].to_string(), 200),
-            ),
-            Err(_) => (
-                false,
-                crate::util::truncate(format!("{}{}", o.stdout, o.stderr).trim(), 200),
-            ),
-        },
-        Err(e) => (false, e.to_string()),
     }
 }
 

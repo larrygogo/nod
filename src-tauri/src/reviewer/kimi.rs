@@ -227,10 +227,21 @@ fn session_usage(
     (any && input > 0).then_some((input, cached, output))
 }
 
-fn agent_file(ctx: &Path) -> Result<PathBuf> {
+pub(super) fn agent_file(ctx: &Path) -> Result<PathBuf> {
     let p = ctx.join("nod-reviewer.md");
     std::fs::write(&p, AGENT)?;
     Ok(p)
+}
+
+pub(super) fn env() -> std::collections::HashMap<String, String> {
+    let mut env = safe_env(&["KIMI_MODEL_API_KEY"]);
+    // no trust prompt for the checkout, and no waiting on background tasks once the answer is in
+    env.insert("KIMI_CODE_TRUST_WORKSPACE".into(), "1".into());
+    env.insert(
+        "KIMI_CODE_BACKGROUND_PRINT_BACKGROUND_MODE".into(),
+        "exit".into(),
+    );
+    env
 }
 
 impl Engine for Kimi {
@@ -246,7 +257,7 @@ impl Engine for Kimi {
         let exe = which(&cfg.review.kimi.exe)
             .ok_or_else(|| anyhow!("Kimi Code ({:?}) not found on PATH", cfg.review.kimi.exe))?;
         let exe = exe.to_string_lossy().to_string();
-        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
+        let input = super::coverage::FileReview::prepare_for(ctx, cfg)?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
@@ -256,13 +267,7 @@ impl Engine for Kimi {
         let agent = agent_file(ctx)?;
         let a = args(cfg, &exe, ctx, &agent, &ask);
         let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-        let mut env = safe_env(&["KIMI_MODEL_API_KEY"]);
-        // no trust prompt for the checkout, and no waiting on background tasks once the answer is in
-        env.insert("KIMI_CODE_TRUST_WORKSPACE".into(), "1".into());
-        env.insert(
-            "KIMI_CODE_BACKGROUND_PRINT_BACKGROUND_MODE".into(),
-            "exit".into(),
-        );
+        let env = env();
         let start = Instant::now();
         let started = std::time::SystemTime::now();
         let key = pr.tracking_key();
@@ -271,7 +276,8 @@ impl Engine for Kimi {
             RunOpts {
                 cwd: Some(wt),
                 stdin: None,
-                timeout: Duration::from_secs_f64(cfg.review.timeout_min * 60.0),
+                timeout: cfg
+                    .reserve_request(Duration::from_secs_f64(cfg.review.timeout_min * 60.0))?,
                 env: Some(&env),
                 track: Some(&key),
             },
@@ -308,7 +314,7 @@ impl Engine for Kimi {
             v.meta.cached_tokens = Some(cached);
             v.meta.output_tokens = Some(output);
         }
-        input.verify(&mut v)?;
+        input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
 }

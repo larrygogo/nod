@@ -16,6 +16,8 @@ export function needWhy(r: Row): { text: string; hint: string } {
 
 /** Nod's review result. The PR's own state (merged, closed) is shown apart, by prState. */
 export function statusLabel(r: Row): string {
+  if (r.linked && r.status === "reviewed" && r.linked.state === "reviewing") return t("link.waiting_peers");
+  if (r.linked && r.status === "stale") return t("link.held");
   if (r.status === "retry" && r.wait_until > 0) return t(r.wait_signin ? "st.waiting_signin" : "st.waiting");
   // approved by you after Nod held back: say so, or its reasons below read like Nod approved despite them
   const k = (r.status === "posted" || r.status === "closed") && r.direct ? "st.direct_approved"

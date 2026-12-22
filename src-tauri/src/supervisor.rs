@@ -443,7 +443,45 @@ pub struct Reviews {
     active: usize,
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct ExecutionTask {
+    pub task: String,
+    pub attempt: u32,
+    pub state: String,
+    pub engine: String,
+    pub model: String,
+    pub requests: u32,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct ExecutionView {
+    pub tasks: Vec<ExecutionTask>,
+    pub requests: u32,
+    pub limit: u32,
+    pub attempts: u32,
+    pub interrupted: u32,
+    pub deadline: f64,
+    pub active: bool,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct DeliveryCheck {
+    pub id: String,
+    pub head: String,
+    pub event: String,
+}
+
 impl Reviews {
+    pub(crate) fn feedback(
+        &self,
+        account: &str,
+        key: &str,
+        entry: &crate::record::Entry,
+        issue: &str,
+    ) -> anyhow::Result<Option<crate::feedback::FeedbackView>> {
+        crate::feedback::view(&self.conn, account, key, entry, issue)
+    }
+
     pub fn open() -> anyhow::Result<Self> {
         Self::from_connection(crate::db::open()?)
     }
@@ -485,6 +523,76 @@ impl Reviews {
         })
     }
 
+    pub(crate) fn execution(
+        &self,
+        account: &str,
+        key: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<ExecutionView>> {
+        use rusqlite::OptionalExtension;
+        let mut view = self
+            .conn
+            .query_row(
+                "SELECT r.requests,r.request_limit,count(t.attempt),
+                    count(*) FILTER (WHERE t.state='interrupted'),r.deadline,r.state='active'
+             FROM review_runs r LEFT JOIN review_tasks t ON t.run_id=r.id
+             WHERE r.account=?1 AND r.key=?2 AND r.id=?3 GROUP BY r.id",
+                [account, key, id],
+                |row| {
+                    Ok(ExecutionView {
+                        tasks: vec![],
+                        requests: row.get(0)?,
+                        limit: row.get(1)?,
+                        attempts: row.get(2)?,
+                        interrupted: row.get(3)?,
+                        deadline: row.get(4)?,
+                        active: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(row) = &mut view {
+            // The run was matched against both account and PR above. Never
+            // expose checkpoint contents, prompts or model-generated task names.
+            let mut query = self.conn.prepare(
+                "SELECT task_id,attempt,state,coalesce(engine,''),coalesce(model,''),requests
+                 FROM review_tasks WHERE run_id=?1 AND instr(task_id,'/')>0 ORDER BY rowid",
+            )?;
+            row.tasks = query
+                .query_map([id], |r| {
+                    Ok(ExecutionTask {
+                        task: r.get(0)?,
+                        attempt: r.get(1)?,
+                        state: r.get(2)?,
+                        engine: r.get(3)?,
+                        model: r.get(4)?,
+                        requests: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(view)
+    }
+
+    pub(crate) fn delivery_checks(
+        &self,
+        account: &str,
+        key: &str,
+    ) -> anyhow::Result<Vec<DeliveryCheck>> {
+        let mut query = self.conn.prepare(
+            "SELECT id,head,json_extract(intent,'$.event') FROM review_effects
+             WHERE account=?1 AND key=?2 AND state='attention' ORDER BY rowid DESC",
+        )?;
+        let rows = query.query_map([account, key], |row| {
+            Ok(DeliveryCheck {
+                id: row.get(0)?,
+                head: row.get(1)?,
+                event: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn detail(&self, account: &str, key: &str) -> anyhow::Result<((String, String), Entry)> {
         let kind = self
             .kinds
@@ -502,6 +610,67 @@ impl Reviews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_summary_belongs_to_one_account_pr_and_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::open_at(&tmp.path().join("nod.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO review_runs(id,account,key,head,branch,dry_run,generation,state,
+                started,deadline,attempt_limit,request_limit,requests)
+             VALUES('id','github','o/r#1','abc','main',0,2,'active',1,30,2,3,2);
+             INSERT INTO review_tasks(run_id,task_id,attempt,generation,input_hash,state,started)
+             VALUES('id','base',1,1,'a','interrupted',1),('id','base',2,2,'a','running',2),
+                   ('id','base/plan',1,2,'secret','succeeded',3);",
+        )
+        .unwrap();
+        let reviews = Reviews::from_connection(db).unwrap();
+        let x = reviews.execution("github", "o/r#1", "id").unwrap().unwrap();
+        assert_eq!(
+            (x.requests, x.limit, x.attempts, x.interrupted),
+            (2, 3, 3, 1)
+        );
+        assert_eq!(x.tasks.len(), 1);
+        assert_eq!(x.tasks[0].task, "base/plan");
+        assert_eq!(x.tasks[0].state, "succeeded");
+        assert!(x.active);
+        assert_eq!(x.deadline, 30.);
+        assert!(reviews
+            .execution("github", "o/r#1", "old")
+            .unwrap()
+            .is_none());
+        assert!(reviews
+            .execution("github", "o/r#2", "id")
+            .unwrap()
+            .is_none());
+        assert!(reviews.execution("work", "o/r#1", "id").unwrap().is_none());
+    }
+
+    #[test]
+    fn delivery_actions_show_only_the_requested_accounts_unresolved_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::open_at(&tmp.path().join("nod.db")).unwrap();
+        for (id, account, key, state) in [
+            ("mine", "github", "o/r#1", "attention"),
+            ("other", "work", "o/r#1", "attention"),
+            ("different", "github", "o/r#2", "attention"),
+            ("done", "github", "o/r#1", "manual"),
+            ("complete", "github", "o/r#1", "sent"),
+            ("active", "github", "o/r#1", "sending"),
+        ] {
+            db.execute(
+                "INSERT INTO review_effects(id,account,key,head,scope,intent,state)
+                VALUES(?1,?2,?3,?1,'final','{\"event\":\"COMMENT\"}',?4)",
+                [id, account, key, state],
+            )
+            .unwrap();
+        }
+        let reviews = Reviews::from_connection(db).unwrap();
+        let pending = reviews.delivery_checks("github", "o/r#1").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "mine");
+        assert_eq!(pending[0].event, "COMMENT");
+    }
 
     #[test]
     fn explains_errors() {

@@ -5,9 +5,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+pub(crate) mod quality;
 
 pub const LANGUAGES: [&str; 2] = ["zh-CN", "en"];
 pub const APPROVE_MODES: [&str; 2] = ["auto", "never"];
@@ -51,9 +53,163 @@ pub fn feishu_recipient(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Followup {
+    Off,
+    SameTargeted,
+    OtherTargeted,
+    DualFull,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    #[default]
+    Single,
+    Smart,
+    Multi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Smart {
+    pub files: usize,
+    pub changed_lines: usize,
+    pub modules: usize,
+}
+
+impl Default for Smart {
+    fn default() -> Self {
+        Self {
+            files: 20,
+            changed_lines: 800,
+            modules: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeRule {
+    pub repo: String,
+    pub mode: ReviewMode,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Callers {
+    #[default]
+    Off,
+    Observe,
+    On,
+    Required,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Orchestration {
+    pub mode: ReviewMode,
+    pub smart: Smart,
+    pub max_children: usize,
+    pub parallel_per_pr: usize,
+    pub parallel_total: usize,
+    pub max_replans: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub per_repo: Vec<ModeRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followup: Option<Followup>,
+    pub callers: Callers,
+    pub context_lines: u16,
+    pub deletion_checks: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_aliases: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for Orchestration {
+    fn default() -> Self {
+        Self {
+            mode: ReviewMode::Single,
+            smart: Smart::default(),
+            max_children: 6,
+            parallel_per_pr: 3,
+            parallel_total: 4,
+            max_replans: 2,
+            per_repo: vec![],
+            followup: None,
+            callers: Callers::Off,
+            context_lines: 20,
+            deletion_checks: false,
+            model_aliases: Default::default(),
+        }
+    }
+}
+
+impl Orchestration {
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl Review {
+    pub fn followup(&self) -> Followup {
+        self.orchestration
+            .followup
+            .unwrap_or(if self.targeted_recheck {
+                Followup::SameTargeted
+            } else {
+                Followup::Off
+            })
+    }
+
+    pub fn mode_for(&self, repo: &str, me: &str) -> ReviewMode {
+        let policy = &self.orchestration;
+        policy
+            .per_repo
+            .iter()
+            .find(|r| repo_matches(&r.repo, repo, me))
+            .map_or(policy.mode, |r| r.mode)
+    }
+
+    pub fn required_checks(&self, repo: &str, me: &str) -> bool {
+        self.quality_for(repo)
+            .is_some_and(quality::Quality::required)
+            || self.orchestration.callers == Callers::Required
+            || matches!(
+                self.followup(),
+                Followup::OtherTargeted | Followup::DualFull
+            )
+            || self.mode_for(repo, me) != ReviewMode::Single
+    }
+
+    pub fn required_policy(&self, repo: &str, me: &str) -> String {
+        if !self.required_checks(repo, me) {
+            return String::new();
+        }
+        let mut effective = self.orchestration.clone();
+        effective.mode = self.mode_for(repo, me);
+        effective.per_repo.clear();
+        let checks = self
+            .quality_for(repo)
+            .filter(|q| q.formal())
+            .map(quality::Quality::fingerprint);
+        let data = if let Some(checks) = checks {
+            serde_json::to_vec(&(2, effective, self.followup(), checks))
+        } else {
+            serde_json::to_vec(&(1, effective, self.followup()))
+        }
+        .expect("review policy contains only settings");
+        crate::review_task::digest(data)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Review {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quality: Vec<quality::Quality>,
+    #[serde(skip_serializing_if = "Orchestration::empty")]
+    pub orchestration: Orchestration,
     /// Before: the default engine, always switched on. Read from older settings into `engines`, never written.
     #[serde(skip_serializing)]
     pub engine: String,
@@ -67,6 +223,8 @@ pub struct Review {
     pub claude_config_dir: String,
     pub model: String,
     pub timeout_min: f64,
+    /// Shared by all model invocations for the same run. Zero disables the count limit.
+    pub max_requests: u32,
     /// Check selected high-risk paths in a fresh context before accepting a clean verdict.
     pub targeted_recheck: bool,
     /// Upper bound within the time left on this engine's review.
@@ -342,6 +500,8 @@ impl ApiEngine {
 impl Default for Review {
     fn default() -> Self {
         Review {
+            quality: vec![],
+            orchestration: Orchestration::default(),
             engine: String::new(),
             per_repo: vec![],
             fallback: String::new(),
@@ -349,6 +509,7 @@ impl Default for Review {
             claude_config_dir: String::new(),
             model: String::new(),
             timeout_min: 25.0,
+            max_requests: 0,
             targeted_recheck: true,
             recheck_timeout_seconds: 300,
             max_attempts: 2,
@@ -675,6 +836,13 @@ pub struct Config {
     /// Runtime only: the model picked with `engine_first`; empty = the engine's models drawn as usual.
     #[serde(skip)]
     pub model_first: String,
+    /// Bound only for the duration of one scheduled task.
+    #[serde(skip)]
+    pub(crate) task: Option<std::sync::Arc<dyn crate::review_task::TaskBudget>>,
+    #[serde(skip)]
+    pub(crate) inputs: Option<std::sync::Arc<crate::review_task::Inputs>>,
+    #[serde(skip)]
+    pub(crate) assignment: String,
 }
 
 impl Default for Config {
@@ -692,6 +860,9 @@ impl Default for Config {
             test_direct_button_on_own_pr: false,
             engine_first: String::new(),
             model_first: String::new(),
+            task: None,
+            inputs: None,
+            assignment: String::new(),
         }
     }
 }
@@ -741,6 +912,13 @@ pub(crate) fn valid_gitlab_url(url: &str) -> bool {
 }
 
 impl Config {
+    pub(crate) fn reserve_request(&self, timeout: Duration) -> Result<Duration> {
+        match &self.task {
+            Some(task) => task.reserve(timeout),
+            None => Ok(timeout),
+        }
+    }
+
     /// Settings written by earlier versions, in their current form.
     pub fn upgrade(&mut self) {
         // Gemini CLI became Antigravity CLI: the engine choice carries over, its program and model do not (another
@@ -935,6 +1113,7 @@ impl Config {
     }
 
     fn validate_settings(self, mut errs: Vec<String>) -> Result<Self> {
+        self.review.validate_quality(&self.forges, &mut errs);
         for r in &self.approve.always {
             let ok = (!r.repo.is_empty() || !r.author.is_empty())
                 && (r.repo.is_empty() || is_repo_pattern(&r.repo))
@@ -968,6 +1147,35 @@ impl Config {
             if v < 0.0 {
                 errs.push(format!("review.{name} must be >= 0"));
             }
+        }
+        let o = &r.orchestration;
+        if !(1..=32).contains(&o.max_children)
+            || !(1..=8).contains(&o.parallel_per_pr)
+            || o.parallel_per_pr > o.max_children
+            || !(1..=16).contains(&o.parallel_total)
+            || o.max_replans > 3
+        {
+            errs.push("review.orchestration: max_children 1..32, parallel_per_pr 1..8 (at most max_children), parallel_total 1..16, max_replans 0..3".into());
+        }
+        if r.followup() == Followup::DualFull && o.max_children < 2 {
+            errs.push("review.orchestration.dual_full requires max_children >= 2".into());
+        }
+        if [o.smart.files, o.smart.changed_lines, o.smart.modules].contains(&0)
+            || o.per_repo.iter().any(|rule| !is_repo_pattern(&rule.repo))
+        {
+            errs.push("review.orchestration: invalid repository pattern or smart threshold".into());
+        }
+        if !(1..=100).contains(&r.orchestration.context_lines) {
+            errs.push("review.orchestration.context_lines must be between 1 and 100".into());
+        }
+        if r.orchestration.model_aliases.iter().any(|(k, v)| {
+            k.trim().is_empty()
+                || v.trim().is_empty()
+                || k.len() > 200
+                || v.len() > 200
+                || k.chars().chain(v.chars()).any(char::is_control)
+        }) {
+            errs.push("review.orchestration.model_aliases contains an invalid model ID".into());
         }
         if r.recheck_timeout_seconds < 15 {
             errs.push("review.recheck_timeout_seconds must be >= 15".into());
@@ -1278,6 +1486,54 @@ mod tests {
         assert_eq!(back.scope.repos, vec!["acme/*"]);
         assert_eq!(back.approve.authors, vec!["dependabot[bot]"]);
         assert_eq!(back.notify.webhook.url, "https://example.com/h");
+    }
+
+    #[test]
+    fn orchestration_preserves_legacy_settings_and_rejects_invalid_policies() {
+        let old = parse("[review]\ntargeted_recheck=false").unwrap();
+        assert_eq!(old.review.followup(), Followup::Off);
+        assert!(!dumps(&old).contains("orchestration"));
+        assert!(!old.review.required_checks("o/r", "me"));
+        let cfg = parse(
+            r#"[review]
+targeted_recheck=false
+[review.orchestration]
+callers="required"
+context_lines=12
+followup="other_targeted"
+deletion_checks=true
+[review.orchestration.model_aliases]
+"my-provider/gpt"="example"
+"#,
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert_eq!(cfg.review.followup(), Followup::OtherTargeted);
+        assert!(cfg.review.required_checks("o/r", "me"));
+        assert_eq!(
+            parse(&dumps(&cfg)).unwrap().review.orchestration,
+            cfg.review.orchestration
+        );
+        for invalid in [
+            "callers='auto'",
+            "mode='unknown'",
+            "max_children=33",
+            "parallel_per_pr=7",
+            "parallel_total=0",
+            "max_replans=4",
+            "smart={ files=0 }",
+            "per_repo=[{repo='bad',mode='multi'}]",
+            "max_children=1\nparallel_per_pr=1\nfollowup='dual_full'",
+            "followup='other'",
+            "context_lines=0",
+            "context_lines=101",
+            "model_aliases={ foo='' }",
+            "typo=true",
+        ] {
+            let text = format!("[review.orchestration]\n{invalid}");
+            assert!(parse(&text).and_then(Config::validate).is_err(), "{text}");
+        }
     }
 
     #[test]

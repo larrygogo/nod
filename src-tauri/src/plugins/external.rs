@@ -53,6 +53,10 @@ pub struct Capabilities {
     pub repo_access: String,
     /// Review engines: "strong" (OS sandbox, read-only) or "weak". Weak engines never lead to an approval.
     pub isolation: String,
+    /// Code hosts can return remote reviews for marker-based reconciliation.
+    pub lookup_receipt: bool,
+    /// Code hosts that expose individual notes and votes as separate writes.
+    pub review_parts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,6 +137,9 @@ fn validate(m: &Manifest) -> Result<()> {
     }
     if m.command.is_empty() {
         bail!("command is empty");
+    }
+    if m.kind != "forge" && (m.capabilities.lookup_receipt || m.capabilities.review_parts) {
+        bail!("lookup_receipt and review_parts require a code host plugin");
     }
     Ok(())
 }

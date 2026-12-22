@@ -21,7 +21,8 @@ language = "en"
 claude = "claude"            # Claude Code executable
 claude_config_dir = ""       # CLAUDE_CONFIG_DIR for a non-default Claude Code profile
 model = ""                   # empty = Claude Code's default model
-timeout_min = 25
+timeout_min = 25             # shared across retries, model changes, discussion updates and restarts
+max_requests = 0             # 0 means unlimited. Counts API attempts, CLI starts and plugin review calls
 targeted_recheck = true       # one additional focused review of risky changes within the remaining time
 recheck_timeout_seconds = 300 # at least 15, capped by the remaining review time
 max_attempts = 2             # tries per commit before giving up; "out of quota" / rate limits do not count
@@ -33,6 +34,35 @@ rereview_days = 14           # re-review PRs you already reviewed when new commi
 progress_comment = false      # show review progress in one reusable comment on the PR
 footer_enabled = true         # add a short signature at the end of every review Nod posts
 footer = ""                   # the signature (Markdown); empty = Nod's own; {engine} = the engine that reviewed
+
+# Optional orchestration. Leave this section commented for the original behaviour.
+# [review.orchestration]
+# mode = "single"             # single, smart or multi. A lead requires an enabled API model.
+# per_repo = [{ repo = "my-org/*", mode = "smart" }]  # first match wins
+# smart = { files = 20, changed_lines = 800, modules = 3 }
+# max_children = 6            # includes additional checks and the second full review
+# parallel_per_pr = 3         # 1..8 and no greater than max_children
+# parallel_total = 4          # 1..16 concurrent tasks per worker
+# max_replans = 2             # 0..3 extensions after the initial plan
+# followup = "same_targeted"  # off, same_targeted, other_targeted or dual_full. Overrides targeted_recheck.
+# deletion_checks = false    # also recheck removed query bounds, locks and idempotency guards
+# callers = "off"            # off, observe (local only), on (send source), required (hold on gaps)
+# context_lines = 20         # 1 to 100 lines on each side of a source change or call site
+# model_aliases = { "deployment-a" = "provider-model-a" }
+
+# Optional, one exact repository per account. Clauses are stored and exported
+# with this configuration. Use public-safe descriptions and never add secrets.
+# [[review.quality]]
+# account = "github"
+# repo = "my-org/orders"
+# spec = "observe"            # off, observe (local), on (API), required (hold on gaps)
+# standards = "observe"       # standard findings are capped at low severity
+# requirements = [{ id = "R1", version = "v2", pr = 42, source = "Orders §3", text = "Cancelled orders can be retried from the list." }]
+# guidelines = [{ id = "S1", version = "v1", source = "GUIDE.md §2", text = "Display prices with a currency label." }]
+# packs = { sql = "observe", concurrency = "off", payments = "off", contract = "off", reliability = "off", frontend = "off" }
+# use_lessons = false          # separately approved hints expire in 90 days
+# feishu_feedback = false      # optional feedback buttons on interactive Feishu cards
+# rules = [{ id = "bounded-list", version = "v1", mode = "observe", removed = ["LIMIT ", ".limit("], max_severity = "medium", instruction = "Check for another bound before reporting unbounded list reads." }]
 
 # Which pull requests get reviewed.
 [scope]

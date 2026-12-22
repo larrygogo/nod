@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
+use super::api_stream;
 use super::api_tools::{
     covered, is_low_value, is_priority_path, is_secondary_path, opaque_section, pack, result_max,
     FileDiff, Tools,
@@ -397,6 +398,14 @@ fn message_for_batch(
         read("diffstat.txt").trim(),
         read("commits.txt").trim(),
     );
+    if let Some(inputs) = &cfg.inputs {
+        if !inputs.windows.is_empty() {
+            user.push_str(crate::review_task::Inputs::instruction(en));
+            for w in inputs.windows.iter() {
+                user.push_str(&w.render());
+            }
+        }
+    }
     if let Some(b) = batch {
         user.push_str(&batch_banner(en, b));
     }
@@ -560,17 +569,17 @@ fn list_files(user: &mut String, files: &[(String, usize)], en: bool) {
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn post(
-    cfg: &Config,
+type DecodeReply = fn(&Value) -> Value;
+
+/// Both reviews and manual tests use the same endpoint, authentication and protocol adapters.
+fn completion_request(
+    a: &crate::config::ApiEngine,
     body: &Value,
     timeout: Duration,
-    retry_transport: bool,
-) -> std::result::Result<Value, ureq::Error> {
-    let a = &cfg.review.api;
+) -> (ureq::Request, Value, DecodeReply) {
     let base = a.base_url.trim_end_matches('/');
     // other protocols: the same conversation, translated on the way out and back
-    let (path, out, back): (String, Value, fn(&Value) -> Value) = match a.protocol.as_str() {
+    let (path, out, back): (String, Value, DecodeReply) = match a.protocol.as_str() {
         "anthropic" => (
             "messages".into(),
             super::api_anthropic::request(body),
@@ -591,17 +600,45 @@ fn post(
         }),
     };
     let url = format!("{base}/{path}");
+    let req = signed(a, agent().post(&url))
+        .timeout(timeout)
+        .set("Content-Type", "application/json");
+    (req, out, back)
+}
+
+#[allow(clippy::result_large_err)]
+fn post(
+    cfg: &Config,
+    body: &Value,
+    timeout: Duration,
+    retry_transport: bool,
+) -> std::result::Result<Value, ureq::Error> {
+    // A gateway timeout may already have consumed most of the review's remaining time.
+    // Retrying must not give each attempt a fresh timeout.
+    let start = Instant::now();
+    let remaining = || timeout.saturating_sub(start.elapsed());
+    let (req, out, back) = completion_request(&cfg.review.api, body, timeout);
+    let streaming = out["stream"] == true;
+    let req = if streaming {
+        req.set("Accept", "text/event-stream, application/json")
+    } else {
+        req
+    };
+    let url = req.url();
     let mut tries = 0;
     let mut gw_tries = 0;
     loop {
-        let req = signed(a, agent().post(&url))
-            .timeout(timeout)
-            .set("Content-Type", "application/json");
-        match req.send_json(out.clone()) {
+        let remaining_request = cfg
+            .reserve_request(remaining())
+            .map_err(std::io::Error::other)?;
+        match req.clone().timeout(remaining_request).send_json(&out) {
             // the request never got to the server (refused, no local port free, name not resolved): nothing was
             // asked of the model yet, so asking again costs nothing
             Err(ureq::Error::Transport(e))
-                if retry_transport && tries < CONNECT_RETRIES.len() && not_connected(&e) =>
+                if retry_transport
+                    && tries < CONNECT_RETRIES.len()
+                    && not_connected(&e)
+                    && remaining() > CONNECT_RETRIES[tries] =>
             {
                 crate::warn!("cannot reach {url} ({e}); trying again");
                 std::thread::sleep(CONNECT_RETRIES[tries]);
@@ -609,18 +646,152 @@ fn post(
             }
             // transient upstream gateway blip (502/503/504): retry briefly before failing a long review
             Err(ureq::Error::Status(code @ (502..=504), _))
-                if retry_transport && gw_tries < GATEWAY_RETRIES.len() =>
+                if retry_transport
+                    && gw_tries < GATEWAY_RETRIES.len()
+                    && remaining() > GATEWAY_RETRIES[gw_tries] =>
             {
                 crate::warn!("{url} returned HTTP {code}; trying again");
                 std::thread::sleep(GATEWAY_RETRIES[gw_tries]);
                 gw_tries += 1;
             }
-            r => {
-                let res: Value = r?.into_json()?;
-                return Ok(back(&res));
+            Ok(res) => {
+                // Some compatible endpoints ignore stream and return a regular JSON reply.
+                if streaming
+                    && res
+                        .content_type()
+                        .trim()
+                        .eq_ignore_ascii_case("text/event-stream")
+                {
+                    return Ok(api_stream::read(res.into_reader())?);
+                }
+                return Ok(back(&res.into_json()?));
             }
+            Err(e) => return Err(e),
         }
     }
+}
+
+/// A single generation with the selected endpoint's protocol, credentials and explicit parameters.
+/// Lead turns are tool-free. The caller validates a narrow JSON command
+/// before it can become a checkpoint. No generated text can set an endpoint.
+pub(crate) fn lead(
+    cfg: &Config,
+    pick: &crate::config::Pick,
+    instruction: &str,
+    data: &str,
+    timeout: Duration,
+) -> Result<Verdict> {
+    let mut c = cfg.clone();
+    c.review.api = cfg
+        .api_for(&pick.engine)
+        .ok_or_else(|| anyhow!("lead requires an API"))?
+        .clone();
+    c.review.api.model.clone_from(&pick.model);
+    let mut body = json!({"model":pick.model, "messages":[
+        {"role":"system","content":instruction},{"role":"user","content":data}
+    ]});
+    for (key, value) in c.review.api.extra()? {
+        if !value.is_null()
+            && !matches!(
+                key.as_str(),
+                "model"
+                    | "messages"
+                    | "tools"
+                    | "tool_choice"
+                    | "stream"
+                    | "system"
+                    | "instructions"
+                    | "input"
+            )
+        {
+            body[key] = value;
+        }
+    }
+    let start = Instant::now();
+    let response = post(&c, &body, timeout, false).map_err(|_| anyhow!("lead request failed"))?;
+    let choice = &response["choices"][0];
+    if choice["finish_reason"] == "length" || choice["message"]["tool_calls"].is_array() {
+        bail!("incomplete lead response");
+    }
+    let summary = message_text(&choice["message"]);
+    if summary.is_empty() || summary.len() > 32 * 1024 {
+        bail!("invalid lead response size");
+    }
+    let u = &response["usage"];
+    let input_tokens = u["prompt_tokens"].as_u64();
+    let output_tokens = u["completion_tokens"].as_u64();
+    Ok(Verdict {
+        summary,
+        meta: crate::review::Meta {
+            engine: pick.engine.clone(),
+            model: response["model"]
+                .as_str()
+                .unwrap_or(&pick.model)
+                .to_string(),
+            input_tokens,
+            output_tokens,
+            cached_tokens: cached_tokens(u),
+            turns: Some(1),
+            partial_usage: input_tokens.is_none() || output_tokens.is_none(),
+            duration_s: start.elapsed().as_secs(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// Keep credentials, response bodies and URLs out of the window's diagnostics.
+pub(super) fn probe(a: &crate::config::ApiEngine, lang: &str) -> Result<()> {
+    use crate::i18n::t;
+    if a.base_url.trim().is_empty() || a.model.trim().is_empty() {
+        bail!(t(lang, "probe.missing"));
+    }
+    if !a.protocol.is_empty() && !crate::config::API_PROTOCOLS.contains(&a.protocol.as_str()) {
+        bail!(t(lang, "probe.protocol"));
+    }
+    let mut body = json!({
+        "model": a.model,
+        "messages": [{"role": "user", "content": super::probe::PROMPT}],
+    });
+    for (key, value) in a.extra()? {
+        if !value.is_null() {
+            body[key] = value;
+        }
+    }
+    let (req, out, decode) = completion_request(a, &body, super::probe::TIMEOUT);
+    let raw: Value = match req.send_json(out) {
+        Ok(res) => res
+            .into_json()
+            .map_err(|_| anyhow!(t(lang, "probe.invalid")))?,
+        Err(ureq::Error::Status(code, response)) => {
+            let key = match code {
+                401 => "probe.key",
+                403 => "probe.access",
+                404 => "probe.not_found",
+                429 => "probe.limit",
+                400 if requires_native_gemini(&response.into_string().unwrap_or_default()) => {
+                    "api.native_gemini"
+                }
+                400 | 422 => "probe.params",
+                _ => "probe.rejected",
+            };
+            bail!("HTTP {code} · {}", t(lang, key));
+        }
+        Err(ureq::Error::Transport(e)) => bail!("{} ({:?})", t(lang, "probe.network"), e.kind()),
+    };
+    // Some relays report an error in a 200 response. Check it before translating the reply.
+    if !raw["error"].is_null() {
+        bail!(t(lang, "probe.rejected"));
+    }
+    let res = decode(&raw);
+    let choice = &res["choices"][0];
+    if message_text(&choice["message"]).trim().is_empty() {
+        if choice["finish_reason"] == "length" {
+            bail!(t(lang, "probe.length"));
+        }
+        bail!(t(lang, "probe.empty"));
+    }
+    Ok(())
 }
 
 /// How long to wait before each new try when an endpoint cannot be reached.
@@ -658,7 +829,7 @@ fn not_connected(e: &ureq::Transport) -> bool {
 }
 
 /// The text of a reply: a string, or (some servers) a list of parts with text in them.
-fn message_text(m: &Value) -> String {
+pub(super) fn message_text(m: &Value) -> String {
     match &m["content"] {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -840,6 +1011,8 @@ struct Outcome {
     partial_usage: bool,
     unseen: Vec<String>,
     unseen_minor: Vec<String>,
+    /// Diagnostic offsets for partial files. These never confer coverage on a later batch.
+    missing_ranges: HashMap<String, String>,
     /// Files whose whole diff reached the model during this conversation (including earlier batches).
     seen: BTreeSet<String>,
 }
@@ -1186,12 +1359,66 @@ impl Talk<'_> {
     }
 
     /// A request was answered and not cut: what it held reached the model.
-    fn delivered(&mut self) {
-        self.seen_inline.extend(self.inline.iter().cloned());
+    fn delivered(&mut self) -> Result<()> {
+        use crate::review_task::{digest, Read, Source};
+        let mut reads = Vec::new();
+        let first_range = self.seen_ranges.len();
         for c in self.calls.iter_mut().filter(|c| !c.removed && !c.delivered) {
             c.delivered = true;
             self.seen_ranges.extend(c.ranges.iter().cloned());
         }
+        // Neither a previous review's coverage nor an unanswered tool
+        // call is a fresh read. Only journal bytes in an accepted request.
+        if let Some(task) = &self.cfg.task {
+            let new_inline = self
+                .inline
+                .iter()
+                .filter(|path| !self.seen_inline.contains(*path));
+            let ranges = &self.seen_ranges[first_range..];
+            if !ranges.is_empty() || new_inline.clone().next().is_some() {
+                let files: HashMap<_, _> = self
+                    .tools
+                    .files()
+                    .iter()
+                    .map(|f| (f.path.as_str(), f))
+                    .collect();
+                for path in new_inline {
+                    if let Some(f) = files
+                        .get(path.as_str())
+                        .filter(|f| !opaque_section(&f.text))
+                    {
+                        reads.push(Read {
+                            path,
+                            source: Source::Inline,
+                            start: 0,
+                            end: f.text.len(),
+                            sha256: digest(&f.text),
+                        });
+                    }
+                }
+                for (path, start, end) in ranges {
+                    let Some(f) = files
+                        .get(path.as_str())
+                        .filter(|f| !opaque_section(&f.text))
+                    else {
+                        continue;
+                    };
+                    if let Some(bytes) = f.text.get(*start..*end).filter(|s| !s.is_empty()) {
+                        reads.push(Read {
+                            path,
+                            source: Source::DiffTool,
+                            start: *start,
+                            end: *end,
+                            sha256: digest(bytes),
+                        });
+                    }
+                }
+                task.record_reads(self.ctx.join(crate::review::RECHECK).is_file(), &reads)
+                    .map_err(super::CoverageFailure::from)?;
+            }
+        }
+        self.seen_inline.extend(self.inline.iter().cloned());
+        Ok(())
     }
 
     /// The changed files whose whole diff reached the model: in the first message, or in get_diff results (also
@@ -1211,14 +1438,23 @@ impl Talk<'_> {
             .filter(|p| batch_scope.is_none_or(|scope| scope.contains(p)))
             .collect()
     }
+
+    fn missing_ranges(&self) -> HashMap<String, String> {
+        super::coverage::Intervals::from_ranges(&self.seen_ranges).partial_gaps(self.tools.files())
+    }
 }
 
-fn format_unseen_sample(files: &[String], en: bool) -> String {
+fn describe_file(path: &str, gaps: &HashMap<String, String>) -> String {
+    gaps.get(path)
+        .map_or_else(|| path.to_string(), |missing| format!("{path} ({missing})"))
+}
+
+fn format_unseen_sample(files: &[String], gaps: &HashMap<String, String>, en: bool) -> String {
     let sep = if en { ", " } else { "、" };
     let mut s = files
         .iter()
         .take(UNSEEN_HINT_MAX)
-        .cloned()
+        .map(|p| describe_file(p, gaps))
         .collect::<Vec<_>>()
         .join(sep);
     if files.len() > UNSEEN_HINT_MAX {
@@ -1233,7 +1469,7 @@ fn format_unseen_sample(files: &[String], en: bool) -> String {
 }
 
 /// Group changed files into a coarse module label for large-PR batching (e.g. `crates/persistence`, `migrations`, `src`).
-fn module_key(path: &str) -> String {
+pub(crate) fn module_key(path: &str) -> String {
     let norm = path.replace('\\', "/");
     let parts: Vec<&str> = norm.split('/').collect();
     match parts.as_slice() {
@@ -1393,6 +1629,7 @@ fn merge_batch_outcomes(
     en: bool,
 ) -> Outcome {
     let mut combined_seen = BTreeSet::new();
+    let mut missing_ranges = HashMap::new();
     let mut findings: Vec<crate::review::Finding> = Vec::new();
     let mut by_location = HashMap::<_, usize>::new();
     let mut by_id = HashMap::<String, usize>::new();
@@ -1422,6 +1659,7 @@ fn merge_batch_outcomes(
         }
         partial_usage |= o.partial_usage;
         combined_seen.extend(o.seen);
+        missing_ranges.extend(o.missing_ranges);
         approve_recommended &= o.verdict.approve_recommended;
         let s = o.verdict.summary.trim();
         if !s.is_empty() {
@@ -1501,6 +1739,7 @@ fn merge_batch_outcomes(
         partial_usage,
         unseen: unseen_hold,
         unseen_minor,
+        missing_ranges,
         seen: combined_seen,
     }
 }
@@ -1534,7 +1773,8 @@ fn converse(
     // The optional second pass shares the primary review's time limit.
     // No extra closing request or transport retries after exhausting it.
     let recheck = ctx.join(crate::review::RECHECK).is_file();
-    let tool_limit = if recheck {
+    let hard_deadline = recheck || cfg.task.is_some();
+    let tool_limit = if hard_deadline {
         recheck_tool_limit(limit)
     } else {
         limit
@@ -1617,11 +1857,13 @@ fn converse(
         let (url, model) = endpoint(cfg);
         (url, model, cfg.review.api.protocol.clone(), param)
     };
-    let mut temperature = !extra.contains_key("temperature")
-        && !rejected_defaults()
-            .lock()
-            .unwrap()
-            .contains(&scope("temperature"));
+    let use_default = |param| {
+        !extra.contains_key(param) && !rejected_defaults().lock().unwrap().contains(&scope(param))
+    };
+    let mut temperature = use_default("temperature");
+    let chat = matches!(cfg.review.api.protocol.as_str(), "" | "openai");
+    let mut stream = chat && use_default("stream");
+    let mut stream_options = use_default("stream_options");
     // OpenAI routes requests with the same key to the same cache, and relays keep them on the same upstream account:
     // without it the requests of one review can land where the conversation so far was never cached
     let mut cache_key = matches!(
@@ -1629,25 +1871,20 @@ fn converse(
         "" | "openai" | "openai-responses"
     )
     .then(|| cache_key(pr, batch.map(|b| b.index)))
-    .filter(|_| {
-        !rejected_defaults()
-            .lock()
-            .unwrap()
-            .contains(&scope("prompt_cache_key"))
-    });
+    .filter(|_| use_default("prompt_cache_key"));
     loop {
         if crate::util::stop_requested(&key) {
             bail!("the review was stopped");
         }
         let late = start.elapsed() >= limit;
-        if late && (recheck || late_sent) {
+        if late && (hard_deadline || late_sent) {
             bail!(
                 "the API review did not finish within {} minutes",
                 cfg.review.timeout_min
             );
         }
         let finish_recheck =
-            recheck && tool_limit.saturating_sub(start.elapsed()) <= Duration::from_secs(5);
+            hard_deadline && tool_limit.saturating_sub(start.elapsed()) <= Duration::from_secs(5);
         if with_tools && !closing && (late || finish_recheck) {
             closing = true;
             t.msgs.push(json!({"role": "user", "content": if en {
@@ -1661,6 +1898,12 @@ fn converse(
             "model": cfg.review.api.model,
             "messages": t.msgs,
         });
+        if stream {
+            body["stream"] = json!(true);
+            if stream_options {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+        }
         if temperature {
             body["temperature"] = json!(0);
         }
@@ -1675,7 +1918,7 @@ fn converse(
         }
         if let Value::Object(b) = &mut body {
             for (k, v) in &extra {
-                if v.is_null() {
+                if v.is_null() || (chat && k == "stream_options" && !stream) {
                     b.remove(k);
                 } else {
                     b.insert(k.clone(), v.clone());
@@ -1683,7 +1926,7 @@ fn converse(
             }
         }
         let sent = size(&body["messages"]);
-        let timeout = if recheck {
+        let timeout = if hard_deadline {
             let deadline = if with_tools && !closing {
                 tool_limit
             } else {
@@ -1710,7 +1953,8 @@ fn converse(
         trace::emit(pr, "api.request", || {
             json!({
                 "request": requests, "messages_bytes": sent, "window_bytes": t.window,
-                "tool_rounds": t.turns, "closing": closing, "timeout_ms": timeout.as_millis()
+                "tool_rounds": t.turns, "closing": closing, "stream": stream,
+                "timeout_ms": timeout.as_millis()
             })
         });
         let request_started = Instant::now();
@@ -1763,6 +2007,22 @@ fn converse(
                     retry("context_limit");
                     late_sent = false;
                     continue;
+                }
+                if stream && matches!(code, 400 | 422) {
+                    if let Some(param) = api_stream::rejected_parameter(&text)
+                        .filter(|p| *p == "stream" || stream_options)
+                    {
+                        if param == "stream" {
+                            stream = false;
+                            retry("unsupported_stream");
+                        } else {
+                            stream_options = false;
+                            retry("unsupported_stream_options");
+                        }
+                        rejected_defaults().lock().unwrap().insert(scope(param));
+                        late_sent = false;
+                        continue;
+                    }
                 }
                 match code {
                     // a model that takes no temperature (newer reasoning models): the default goes, once
@@ -1822,8 +2082,8 @@ fn converse(
                 if with_tools
                     && !broke_off
                     && !late_sent
-                    && (answered || (recheck && start.elapsed() >= tool_limit))
-                    && (!recheck || (!closing && start.elapsed() < limit)) =>
+                    && (answered || (hard_deadline && start.elapsed() >= tool_limit))
+                    && (!hard_deadline || (!closing && start.elapsed() < limit)) =>
             {
                 crate::warn!("{key}: an API request broke off ({e}); asking for the verdict");
                 retry("transport_interrupted");
@@ -1857,7 +2117,13 @@ fn converse(
             }
         }
         answered = true;
-        t.delivered();
+        if let Some(inputs) = &cfg.inputs {
+            inputs.reported(res["model"].as_str().unwrap_or_default());
+            inputs
+                .confirm(cfg.task.as_deref())
+                .map_err(super::CoverageFailure::from)?;
+        }
+        t.delivered()?;
         let prompt = res["usage"]["prompt_tokens"].as_u64();
         partial_usage |= prompt.is_none() || res["usage"]["completion_tokens"].as_u64().is_none();
         input += prompt.unwrap_or(0);
@@ -1992,7 +2258,7 @@ fn converse(
                         "核对还有哪些改动文件和历史问题缺证据。已覆盖就直接给精简 JSON 结论。还有具体疑点时，把独立查询放在同一轮，已核实的事实复用已有结果。影响判断的证据缺口写入 unable_reason。".to_string()
                     }
                 } else {
-                    let sample = format_unseen_sample(&remaining, en);
+                    let sample = format_unseen_sample(&remaining, &t.missing_ranges(), en);
                     if en {
                         format!(
                             "You still have {} unread changed file(s) ({sample}) and plenty of review time left. Do NOT stop early or fill unable_reason yet—continue reading them by batching independent lookups in parallel (pass `paths` to get_diff to read several small files per call). Note findings as you go.",
@@ -2047,7 +2313,7 @@ fn converse(
                         "api.continue_nudge",
                         || json!({"request": requests, "nudge": continue_nudges, "unseen": remaining.len()}),
                     );
-                    let sample = format_unseen_sample(&remaining, en);
+                    let sample = format_unseen_sample(&remaining, &t.missing_ranges(), en);
                     t.msgs.push(json!({"role": "assistant", "content": text}));
                     t.msgs.push(json!({"role": "user", "content": if en {
                         format!(
@@ -2072,6 +2338,7 @@ fn converse(
                     partial_usage,
                     unseen: unseen_hold,
                     unseen_minor,
+                    missing_ranges: t.missing_ranges(),
                     seen: seen_set,
                 })));
             }
@@ -2387,7 +2654,12 @@ impl Engine for Api {
             let mut files = o.unseen;
             files.extend(o.unseen_minor);
             let count = files.len();
-            let listed = files.into_iter().take(24).collect::<Vec<_>>().join(", ");
+            let listed = files
+                .iter()
+                .take(24)
+                .map(|p| describe_file(p, &o.missing_ranges))
+                .collect::<Vec<_>>()
+                .join(", ");
             let suffix = if count > 24 {
                 format!(" and {} more", count - 24)
             } else {
@@ -2648,21 +2920,272 @@ mod tests {
             (ROUTE, 400, "bad model".into()),
         ]);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
-        let mut cfg = config(&f.url, 0);
-        for lang in ["en", "zh-CN"] {
-            cfg.language = lang.into();
-            let err = Api
-                .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
-                .unwrap_err();
+        let cfg = config(&f.url, 0);
+        let review = Api
+            .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        let test = probe(&cfg.review.api, "zh-CN").unwrap_err();
+        for err in [review, test] {
             let message = err.to_string();
             assert!(message.contains("HTTP 400") && message.contains("Google GenAI"));
             assert!(message.contains("/v1beta") && !message.contains("sk-test"));
         }
-        let generic = Api
-            .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
-            .unwrap_err();
-        assert!(generic.to_string().contains("bad model"));
+        let generic = probe(&cfg.review.api, "en").unwrap_err();
+        assert!(generic
+            .to_string()
+            .contains(&crate::i18n::t("en", "probe.params")));
         assert_eq!(bodies(&f).len(), 3);
+    }
+
+    fn stream(chunks: &[Value]) -> fake::Route<'static> {
+        let mut body = String::from(": keep-alive\r\n\r\n");
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\r\n\r\n"));
+        }
+        body.push_str("data: [DONE]\r\n\r\n");
+        (
+            ROUTE,
+            200,
+            body,
+            vec![("Content-Type", "text/event-stream; charset=utf-8")],
+        )
+    }
+
+    #[test]
+    fn streamed_tools_are_reassembled_before_execution_and_usage_is_counted_once() {
+        let tools = stream(&[
+            json!({"choices":[{"index":0, "delta":{"role":"assistant", "reasoning_content":"check "}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"both", "tool_calls":[
+                {"index":1,"id":"b","type":"function","function":{"name":"get_diff","arguments":"{\"path\":"}},
+                {"index":0,"id":"a","type":"function","function":{"name":"read_","arguments":"{\"path\":\"src/"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"name":"file","arguments":"main.rs\"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":1,"function":{"arguments":"\"src/main.rs\"}"}}
+            ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":510}}),
+            json!({"choices":[],"usage":{"prompt_tokens":510,"completion_tokens":17,"prompt_tokens_details":{"cached_tokens":300}}}),
+        ]);
+        let text = verdict(true).replace("fine", "通过");
+        let answer = stream(&[
+            json!({"model":"grok-4.7","choices":[{"delta":{"content":&text[..5]}}]}),
+            json!({"choices":[{"delta":{"content":&text[5..]},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":720,"completion_tokens":33,"prompt_cache_hit_tokens":500}}),
+        ]);
+        let f = fake::serve_with(vec![tools, answer]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        assert_eq!(v.summary, "通过");
+        assert_eq!(v.meta.model, "grok-4.7");
+        assert_eq!(v.meta.input_tokens, Some(1230));
+        assert_eq!(v.meta.cached_tokens, Some(800));
+        assert_eq!(v.meta.output_tokens, Some(50));
+        assert!(!v.meta.partial_usage);
+        let b = bodies(&f);
+        assert_eq!(b.len(), 2);
+        assert!(b
+            .iter()
+            .all(|r| r["stream"] == true && r["stream_options"]["include_usage"] == true));
+        let messages = &b[1]["messages"];
+        assert_eq!(messages[2]["reasoning_content"], "check both");
+        let calls = &messages[2]["tool_calls"];
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(calls[1]["function"]["name"], "get_diff");
+        assert!(calls[0].get("index").is_none());
+        assert_eq!(messages[3]["tool_call_id"], "a");
+        assert_eq!(messages[4]["tool_call_id"], "b");
+        let results = tool_results(&b[1]);
+        assert!(results[0].contains("fn main"));
+        assert!(results[1].contains("+line 2 of src/main.rs"));
+    }
+
+    #[test]
+    fn an_interrupted_stream_cannot_supply_a_verdict_or_trigger_a_json_retry() {
+        for suffix in [
+            "",
+            "data: {broken}\n\n",
+            "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+        ] {
+            let mut response = stream(&[json!({"choices":[{"delta":{"content":verdict(true)}}]})]);
+            response.2 = response.2.replace("data: [DONE]\r\n\r\n", suffix);
+            let f = fake::serve_with(vec![response]);
+            let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+            assert!(Api
+                .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+                .is_err());
+            assert_eq!(bodies(&f).len(), 1);
+        }
+    }
+
+    #[test]
+    fn unsupported_stream_defaults_are_learned_separately_per_model() {
+        let f = fake::serve(vec![
+            (
+                ROUTE,
+                422,
+                r#"{"error":{"message":"Unknown field","param":"stream_options.include_usage"}}"#
+                    .into(),
+            ),
+            (
+                ROUTE,
+                400,
+                r#"{"error":{"message":"Streaming is not supported"}}"#.into(),
+            ),
+            (ROUTE, 200, reply(&verdict(true))),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let mut cfg = config(&f.url, 200);
+        let ask = |cfg: &Config| Api.ask(cfg, &pr("alice"), &wt, &ctx, "", "GitHub").unwrap();
+        assert!(ask(&cfg).approve_recommended);
+        assert!(ask(&cfg).approve_recommended);
+        cfg.review.api.model = "other".into();
+        assert!(ask(&cfg).approve_recommended);
+        let b = bodies(&f);
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[0]["stream_options"]["include_usage"], true);
+        assert!(b[1]["stream"] == true && b[1].get("stream_options").is_none());
+        for request in &b[2..4] {
+            assert!(request.get("stream").is_none() && request.get("stream_options").is_none());
+            assert_eq!(request["messages"], b[0]["messages"]);
+        }
+        assert_eq!(b[4]["stream_options"]["include_usage"], true);
+    }
+
+    fn sample_router(root: &Path) -> crate::reviewer::Router {
+        crate::reviewer::Router {
+            ws: std::sync::Arc::new(crate::reviewer::Workspace {
+                root: root.into(),
+                account: "test".into(),
+                forge: std::sync::Arc::new(crate::forge::gitea::Gitea::new(
+                    "https://example.invalid",
+                    "",
+                )),
+            }),
+            platform: "Gitea",
+            me: "bob".into(),
+        }
+    }
+
+    #[test]
+    fn independent_recheck_compares_reported_identities_and_fails_closed_for_aliases() {
+        use crate::config::{AlwaysRule, Followup, PoolModel};
+        use crate::reviewer::Reviewer;
+        let diff = diff_of("ui/tip.tsx", 2)
+            .replace("line 0 of ui/tip.tsx", "onMouseEnter={show}")
+            .replace("line 1 of ui/tip.tsx", "if (e.key === 'Escape') hide()");
+        let (dir, wt, ctx) = setup(&diff);
+        let router = sample_router(dir.path());
+        let mut sample = pr("alice");
+        sample.number = 7522;
+        for (model, valid) in [
+            ("model-b", true),
+            ("provider/deepseek-chat-high", false),
+            ("deepseek-chat-2025-01-01", false),
+            ("shared", false),
+            ("", false),
+        ] {
+            let response = reply(&verdict(true).replace(
+                "fine",
+                "ui/tip.tsx:2 Escape in input -> global handler closes",
+            ));
+            let server = fake::serve(vec![
+                (
+                    ROUTE,
+                    200,
+                    reply(&verdict(true).replace("fine", "primary-only-comment")),
+                ),
+                (ROUTE, 200, response.replace("deepseek-chat", model)),
+            ]);
+            let mut cfg = config(&server.url, 200);
+            cfg.approve.always = vec![AlwaysRule {
+                author: "alice".into(),
+                ..Default::default()
+            }];
+            cfg.review.engines = Some(vec!["api".into()]);
+            cfg.engine_first = "api".into();
+            cfg.model_first = "deepseek-chat".into();
+            cfg.review.pool.insert(
+                "api".into(),
+                vec![
+                    PoolModel {
+                        model: "deepseek-chat".into(),
+                        weight: 1,
+                    },
+                    PoolModel {
+                        model: "alias-b".into(),
+                        weight: 1,
+                    },
+                    PoolModel {
+                        model: "disabled".into(),
+                        weight: 0,
+                    },
+                ],
+            );
+            cfg.review.orchestration.followup = Some(Followup::OtherTargeted);
+            cfg.review.recheck_timeout_seconds = 15;
+            cfg.review
+                .orchestration
+                .model_aliases
+                .insert("shared".into(), "deepseek-chat".into());
+            let v = router
+                .ask(&cfg, &sample, &wt, &ctx, "", &mut vec![], &|_, _| {})
+                .unwrap();
+            let requests = bodies(&server);
+            assert_eq!(requests.len(), 2, "{v:?}");
+            assert_eq!(requests[1]["model"], "alias-b");
+            assert!(!requests[1]["messages"]
+                .to_string()
+                .contains("primary-only-comment"));
+            assert_eq!(v.approve_recommended, valid, "{model}: {v:?}");
+            assert_eq!(v.meta.has_coverage_gap(), !valid);
+            assert_eq!(
+                crate::review::decide(&cfg, &sample, &v, "success", "bob").0 == "APPROVE",
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn strict_caller_input_reaches_the_api_and_observation_stays_local() {
+        use crate::config::Callers;
+        use crate::reviewer::Reviewer;
+        let diff = diff_of("src/main.rs", 1).replace("line 0 of src/main.rs", "pub fn fee() {}");
+        let (dir, wt, ctx) = setup(&diff);
+        let router = sample_router(dir.path());
+        fs::write(wt.join("src/main.rs"), "pub fn fee() {}\n").unwrap();
+        fs::write(
+            wt.join("src/client.rs"),
+            "fn pay() {\n   fee(); // caller-specific-input\n}\n",
+        )
+        .unwrap();
+        crate::reviewer::git(&["init", "-q", "--template="], &wt, 10, None).unwrap();
+        crate::reviewer::git(&["add", "-f", "."], &wt, 10, None).unwrap();
+        let server = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
+        let mut cfg = config(&server.url, 200);
+        cfg.review.engines = Some(vec!["api".into()]);
+        cfg.review.orchestration.followup = Some(crate::config::Followup::OtherTargeted);
+        let mut sample = pr("alice");
+        sample.number = 7523;
+        for mode in [Callers::Observe, Callers::Required] {
+            cfg.review.orchestration.callers = mode;
+            let v = router
+                .ask(&cfg, &sample, &wt, &ctx, "", &mut vec![], &|_, _| {})
+                .unwrap();
+            assert!(v.approve_recommended && !v.partial(), "{v:?}");
+            assert!(v.meta.checks[0].contains("Candidate calls 1"));
+        }
+        let b = bodies(&server);
+        assert_eq!(b.len(), 2, "no risky changes should require another model");
+        assert!(!b[0]["messages"]
+            .to_string()
+            .contains("caller-specific-input"));
+        assert!(b[1]["messages"]
+            .to_string()
+            .contains("caller-specific-input"));
     }
 
     #[test]
@@ -2719,6 +3242,7 @@ mod tests {
         assert_eq!(v.meta.turns, Some(2));
         let requests = bodies(&server);
         assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r["stream"] == true));
         let first = requests[0]["messages"].to_string();
         let next = requests[1]["messages"].to_string();
         assert!(first.contains("other.rs") && first.contains("ui/tip.tsx"));
@@ -2782,6 +3306,7 @@ mod tests {
         let sent: Value = serde_json::from_str(&seen.last().unwrap().body).unwrap();
         assert!(sent["max_tokens"].is_u64() && sent["messages"][0]["role"] == "user");
         assert!(sent.get("response_format").is_none());
+        assert!(sent.get("stream").is_none() && sent.get("stream_options").is_none());
     }
 
     #[test]
@@ -3708,7 +4233,7 @@ mod tests {
             .unwrap_err();
         let text = err.to_string();
         assert!(
-            text.contains("src/data.rs") && text.contains("src/other.rs"),
+            text.contains("src/data.rs (bytes [") && text.contains("src/other.rs"),
             "{err}"
         );
     }
@@ -4491,6 +5016,24 @@ approve_recommended: {} unable: {:?}",
     }
 
     #[test]
+    fn gateway_retries_share_the_request_deadline() {
+        let f = fake::serve(vec![
+            (ROUTE, 504, r#"{"error":{"message":"timeout"}}"#.into()),
+            (ROUTE, 504, r#"{"error":{"message":"timeout"}}"#.into()),
+            (ROUTE, 200, reply(&verdict(true))),
+        ]);
+        // The second backoff alone would exhaust the original budget.
+        let result = post(
+            &config(&f.url, 0),
+            &json!({"model":"m","messages":[],"stream":true}),
+            GATEWAY_RETRIES[1],
+            true,
+        );
+        assert!(result.is_err());
+        assert!(bodies(&f).len() <= 2);
+    }
+
+    #[test]
     fn transient_502_is_retried_before_failing() {
         let f = fake::serve(vec![
             (ROUTE, 502, "<html>502 Bad Gateway</html>".into()),
@@ -4528,6 +5071,7 @@ approve_recommended: {} unable: {:?}",
                     partial_usage: false,
                     unseen: vec![],
                     unseen_minor: vec![],
+                    missing_ranges: HashMap::new(),
                     seen: BTreeSet::from(["a.py".to_string()]),
                 }
             };
@@ -4597,6 +5141,7 @@ approve_recommended: {} unable: {:?}",
             partial_usage: false,
             unseen: vec![],
             unseen_minor: vec![],
+            missing_ranges: HashMap::new(),
             seen: BTreeSet::from(["src/a.rs".to_string()]),
         };
         let o2 = Outcome {
@@ -4628,6 +5173,7 @@ approve_recommended: {} unable: {:?}",
             partial_usage: false,
             unseen: vec![],
             unseen_minor: vec![],
+            missing_ranges: HashMap::new(),
             seen: BTreeSet::new(),
         };
         let merged = merge_batch_outcomes(

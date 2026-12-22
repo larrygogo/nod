@@ -1,10 +1,10 @@
-//! A bounded second opinion for specific edge cases. It uses the same engine
+//! A bounded second opinion for specific edge cases. It uses a selected engine
 //! in a fresh context, without passing it the first verdict. Only a complete
 //! primary review can reach this point. A recheck can never authorize approval.
 use super::api_tools::{is_low_value, is_secondary_path, FileDiff, Tools};
 use crate::config::Config;
 use crate::forge::{commentable_lines, right_side_lines, Pr};
-use crate::review::{self, trace, Meta, Verdict};
+use crate::review::{self, trace, Verdict};
 use anyhow::{ensure, Result};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -22,11 +22,14 @@ enum Case {
     MissingObservation,
     Intermediate,
     Focus,
+    RemovedGuard,
 }
 
 impl Case {
     fn question(self, en: bool) -> &'static str {
         match (self, en) {
+            (Self::RemovedGuard, true) => "Trace the removed filter, row limit, lock or idempotency check. Compare the old statement and current path, including replacement guards. Demonstrate an actual affected caller or concurrent operation before reporting a regression. For a deleted file, use an old line number in the summary trace.",
+            (Self::RemovedGuard, false) => "核对被删除的过滤条件、行数上限、锁或幂等判断。对照旧语句与现有路径，查找替代保护。有实际受影响的调用方或并发时序才报告问题。整文件删除时在摘要推演中使用旧行号。",
             (Self::RepeatedWrite, true) => "Trace a successful write with a lost response followed by a retry. Inspect the transaction or deduplication boundary and the caller's error handling.",
             (Self::RepeatedWrite, false) => "推演写入成功、响应丢失、调用方重试的时序。核对事务或去重边界，以及调用方的异常处理。",
             (Self::Identity, true) => "Try two independent records sharing a key but belonging to different scopes, then a genuine retry. Trace which result survives and what consumes it.",
@@ -44,7 +47,7 @@ impl Case {
 /// Locate test bodies in the head file, including when neither the attribute
 /// nor the module declaration is in the patch. Token groups handle braces in
 /// comments and strings. No macro expansion or project code is executed.
-fn rust_test_lines(source: &str) -> Option<Vec<bool>> {
+pub(super) fn rust_test_lines(source: &str) -> Option<Vec<bool>> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     let mut lines = vec![false; source.lines().count() + 1];
     let mut pending = vec![source.parse::<TokenStream>().ok()?];
@@ -91,7 +94,7 @@ fn rust_test_lines(source: &str) -> Option<Vec<bool>> {
 /// Signals select questions, never findings. Restrict them to changes in the
 /// same file. Do not trigger a second model call on prose, tests or filenames.
 fn detect(f: &FileDiff, checkout: &Tools) -> Option<Case> {
-    if is_secondary_path(&f.path) || is_low_value(&f.path) || f.text.len() > MAX_BYTES {
+    if is_secondary_path(&f.path) || is_low_value(&f.path) {
         return None;
     }
     let ext = f.path.rsplit('.').next()?;
@@ -197,40 +200,138 @@ fn signals<'a>(ui: bool, lines: impl Iterator<Item = &'a str>) -> Option<Case> {
     }
 }
 
-pub(super) struct Plan(Vec<(FileDiff, Case)>);
+fn removed_guard(f: &FileDiff, checkout: &Tools) -> bool {
+    if is_secondary_path(&f.path)
+        || is_low_value(&f.path)
+        || !matches!(
+            f.path.rsplit('.').next(),
+            Some(
+                "sql"
+                    | "rs"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "kt"
+                    | "cs"
+                    | "rb"
+                    | "php"
+                    | "cpp"
+                    | "swift"
+                    | "ts"
+                    | "js"
+                    | "tsx"
+                    | "jsx"
+            )
+        )
+    {
+        return false;
+    }
+    static GUARD: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = GUARD.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(where\s+|limit\s+|for\s+update\b|(?:try_?lock|lock|acquire|lock_guard|with_lock)\s*\(|if\b.*(?:idempoten|dedup|already_?processed|seen\b|contains_key)|on\s+conflict\b)"
+        ).unwrap()
+    });
+    let added: HashSet<_> = right_side_lines(&f.text)
+        .filter_map(|(_, s)| s.strip_prefix('+').map(str::trim))
+        .collect();
+    let mut right = None;
+    let tests = std::cell::OnceCell::new();
+    for line in f.text.lines() {
+        if let Some(hunk) = line.strip_prefix("@@ -") {
+            right = hunk
+                .split_once(" +")
+                .and_then(|(_, s)| s.split([',', ' ']).next()?.parse::<usize>().ok());
+            continue;
+        }
+        let Some(position) = right else { continue };
+        if line.starts_with(['+', ' ']) {
+            right = position.checked_add(1);
+        }
+        let Some(old) = line.strip_prefix('-') else {
+            continue;
+        };
+        let s = old.trim();
+        if ["//", "/*", "*", "#", "--"]
+            .iter()
+            .any(|p| s.starts_with(*p))
+            || added.contains(s)
+            || !re.is_match(s)
+        {
+            continue;
+        }
+        // A deletion sits immediately before the next right-side line.
+        if f.path.ends_with(".rs")
+            && tests
+                .get_or_init(|| {
+                    checkout
+                        .small_source(&f.path)
+                        .and_then(|src| rust_test_lines(&src))
+                })
+                .as_ref()
+                .and_then(|mask| mask.get(position))
+                == Some(&true)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) struct Plan(Vec<(FileDiff, Case)>, Vec<String>, HashMap<String, Case>);
 
 impl Plan {
+    #[cfg(test)]
     pub(super) fn select(files: Vec<FileDiff>, ctx: &Path, wt: &Path) -> Self {
+        Self::build(files, ctx, wt, &Config::default())
+    }
+    pub(super) fn build(files: Vec<FileDiff>, ctx: &Path, wt: &Path, cfg: &Config) -> Self {
         let checkout = Tools::new(wt, Vec::new(), 0);
-        // Only additions since the last completed review can trigger another
+        let strict = cfg.review.followup() == crate::config::Followup::OtherTargeted;
+        let mut extra = HashMap::new();
+        let mut classify = |f: &FileDiff| {
+            let original = detect(f, &checkout);
+            if cfg.review.orchestration.deletion_checks && removed_guard(f, &checkout) {
+                if let Some(case) = original {
+                    extra.insert(f.path.clone(), case);
+                }
+                Some(Case::RemovedGuard)
+            } else {
+                original
+            }
+        };
+        // Only changes since the last completed review can trigger another
         // pass. Still show the full PR diff for each selected file.
         let incremental = review::Previous::read(ctx)
             .and_then(|_| super::coverage::incremental_files(ctx))
             .map(|diffs| {
                 diffs
                     .into_iter()
-                    .filter_map(|f| detect(&f, &checkout).map(|case| (f.path, case)))
+                    .filter_map(|f| classify(&f).map(|case| (f.path, case)))
                     .collect::<HashMap<_, _>>()
             });
         let mut left = MAX_BYTES;
         let mut selected = Vec::new();
+        let mut skipped = Vec::new();
         for f in files {
-            if f.text.len() > left {
+            if !strict && (f.text.len() > left || selected.len() == MAX_FILES) {
                 continue;
             }
             let case = match &incremental {
                 Some(changes) => changes.get(&f.path).copied(),
-                None => detect(&f, &checkout),
+                None => classify(&f),
             };
             if let Some(case) = case {
+                if f.text.len() > left || selected.len() == MAX_FILES {
+                    skipped.push(f.path);
+                    continue;
+                }
                 left -= f.text.len();
                 selected.push((f, case));
-                if selected.len() == MAX_FILES {
-                    break;
-                }
             }
         }
-        Self(selected)
+        Self(selected, skipped, extra)
     }
 
     fn context(&self, ctx: &Path, en: bool) -> Result<tempfile::TempDir> {
@@ -249,6 +350,9 @@ impl Plan {
         for (file, case) in &self.0 {
             let path = serde_json::to_string(&file.path)?;
             task.push_str(&format!("- {path} {}\n", case.question(en)));
+            if let Some(also) = self.2.get(&file.path) {
+                task.push_str(&format!("- {path} {}\n", also.question(en)));
+            }
             stat.push_str(&format!("{path}\n"));
             names.push_str(&file.path);
             names.push('\0');
@@ -272,7 +376,7 @@ impl Plan {
                 && v.resolved.is_empty(),
             "incomplete recheck"
         );
-        for (file, _) in &self.0 {
+        for (file, case) in &self.0 {
             let lines = commentable_lines(&file.text);
             let mut found = false;
             for f in v.findings.iter().filter(|f| f.path == file.path) {
@@ -289,8 +393,22 @@ impl Plan {
                 );
                 found = true;
             }
+            let deleted = *case == Case::RemovedGuard
+                && lines.is_empty()
+                && file.text.lines().any(|l| l == "+++ /dev/null");
+            let trace_lines = if deleted {
+                (1..=file
+                    .text
+                    .lines()
+                    .skip_while(|l| !l.starts_with("@@ -"))
+                    .filter(|l| l.starts_with('-'))
+                    .count() as u64)
+                    .collect()
+            } else {
+                lines
+            };
             ensure!(
-                found || has_trace(&v.summary, &file.path, &lines),
+                found || has_trace(&v.summary, &file.path, &trace_lines),
                 "missing counterexample trace"
             );
         }
@@ -312,7 +430,8 @@ impl Plan {
         v: &mut Verdict,
         ask: impl FnOnce(&Config, &Path) -> Result<Verdict>,
     ) -> Result<()> {
-        if self.0.is_empty()
+        if (self.0.is_empty() && self.1.is_empty())
+            || v.meta.has_coverage_gap()
             || !v.approve_recommended
             || !v.unable_reason.is_empty()
             || !v.meta.unseen.is_empty()
@@ -323,6 +442,22 @@ impl Plan {
             return Ok(());
         }
         let en = cfg.language == "en";
+        let strict = cfg.review.followup() == crate::config::Followup::OtherTargeted;
+        if !self.1.is_empty() {
+            let paths = self
+                .0
+                .iter()
+                .map(|(f, _)| f.path.as_str())
+                .chain(self.1.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(", ");
+            v.require_manual(if en {
+                format!("Independent recheck exceeds the file or size limit. Unchecked files include {paths}.")
+            } else {
+                format!("异模型复核超出文件数或大小上限，未核验文件包括 {paths}。")
+            });
+            return Ok(());
+        }
         let now = Instant::now();
         let time_left = Duration::from_secs_f64(cfg.review.timeout_min * 60.)
             .saturating_sub(now.duration_since(start));
@@ -339,6 +474,7 @@ impl Plan {
             );
             let dir = self.context(ctx, en)?;
             let mut limited = cfg.clone();
+            limited.inputs = None;
             let budget = remaining.saturating_sub(now.elapsed());
             ensure!(!budget.is_zero(), "no time left for recheck");
             limited.review.timeout_min = budget.as_secs_f64() / 60.;
@@ -347,13 +483,13 @@ impl Plan {
                 v.meta.partial_usage = true;
             }
             let second = response?;
-            add_usage(&mut v.meta, &second.meta);
+            v.meta.add_usage(&second.meta);
             ensure!(now.elapsed() <= remaining, "recheck timed out");
             self.validate(&second)?;
             Ok::<_, anyhow::Error>(second)
         })();
         ensure!(
-            !crate::util::was_aborted(&pr.tracking_key()),
+            !crate::util::stop_requested(&pr.tracking_key()),
             "the review was stopped"
         );
         v.meta.duration_s = start.elapsed().as_secs();
@@ -364,6 +500,13 @@ impl Plan {
         );
         match result {
             Ok(second) => {
+                if strict {
+                    v.meta.checks.push(if en {
+                        format!("Independent recheck · {}", second.meta.model)
+                    } else {
+                        format!("异模型重点复核 · {}", second.meta.model)
+                    });
+                }
                 v.approve_recommended &= second.approve_recommended
                     && !second.meta.no_approve
                     && !second.findings.iter().any(review::blocks_approval);
@@ -414,6 +557,21 @@ impl Plan {
                     .join(", ");
                 v.unable_reason =
                     crate::i18n::tf(&cfg.language, "review.recheck_manual", &[("files", &paths)]);
+                if strict {
+                    let why = if err.is::<super::independent::Unconfirmed>() {
+                        if en {
+                            "Distinct model identities could not be verified."
+                        } else {
+                            "无法确认两路模型身份不同。"
+                        }
+                    } else if en {
+                        "Independent recheck incomplete."
+                    } else {
+                        "异模型重点复核未完成。"
+                    };
+                    v.meta.checks.push(why.into());
+                    v.require_manual(why.into());
+                }
             }
         }
         Ok(())
@@ -453,25 +611,6 @@ fn has_trace(summary: &str, path: &str, lines: &HashSet<u64>) -> bool {
     })
 }
 
-fn add_usage(meta: &mut Meta, other: &Meta) {
-    meta.partial_usage |= other.partial_usage
-        || meta.input_tokens.is_some() != other.input_tokens.is_some()
-        || meta.output_tokens.is_some() != other.output_tokens.is_some();
-    for (total, extra) in [
-        (&mut meta.input_tokens, other.input_tokens),
-        (&mut meta.output_tokens, other.output_tokens),
-        (&mut meta.cached_tokens, other.cached_tokens),
-        (&mut meta.turns, other.turns),
-    ] {
-        if let Some(n) = extra {
-            *total = Some(total.unwrap_or(0).saturating_add(n));
-        }
-    }
-    if let Some(cost) = other.cost_usd {
-        *meta.cost_usd.get_or_insert(0.) += cost;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +637,77 @@ mod tests {
         );
         assert_eq!(plan.0.len(), 1);
         (d, plan)
+    }
+
+    #[test]
+    fn deleted_guards_trigger_only_when_enabled_and_require_a_reachable_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let mut cfg = Config::default();
+        cfg.review.orchestration.deletion_checks = true;
+        fs::write(
+            path.join("testbody.rs"),
+            "#[test]\nfn demo() {\n  check();\n}\n",
+        )
+        .unwrap();
+        let in_test="diff --git a/testbody.rs b/testbody.rs\n@@ -3,2 +3 @@\n-  guard.lock();\n   check();\n";
+        assert!(Plan::build(split_diff(in_test), path, path, &cfg)
+            .0
+            .is_empty());
+        for (name, line, expected) in [
+            ("queries.sql", "WHERE tenant_id = ?", true),
+            ("read.sql", "LIMIT 100", true),
+            ("s.rs", "let guard = payments.lock().await;", true),
+            ("t.py", "if idempotency_key in seen:", true),
+            ("tests/query.sql", "WHERE deleted=0", false),
+            ("docs/demo.js", "lock()", false),
+            ("example.md", "LIMIT 3", false),
+            ("s.go", "// LIMIT 7", false),
+            ("q.sql", "-- where x=1", false),
+        ] {
+            let patch=format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1,2 +1 @@\n query\n-{line}\n");
+            assert!(Plan::select(split_diff(&patch), path, path).0.is_empty());
+            let plan = Plan::build(split_diff(&patch), path, path, &cfg);
+            assert_eq!(!plan.0.is_empty(), expected, "{name}: {line}");
+            if expected {
+                assert!(plan.validate(&clean()).is_err());
+            }
+        }
+        let patch="diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-SELECT * FROM t\n-LIMIT 1\n";
+        let plan = Plan::build(split_diff(patch), path, path, &cfg);
+        let mut check = clean();
+        check.summary = "q.sql:2 a full table -> bound enforced by caller".into();
+        assert!(plan.validate(&check).is_ok());
+        check.summary = "q.sql:3 fake -> past end".into();
+        assert!(plan.validate(&check).is_err());
+    }
+
+    #[test]
+    fn mandatory_recheck_does_not_silently_skip_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.review.orchestration.followup = Some(crate::config::Followup::OtherTargeted);
+        let diff = (0..4)
+            .map(|i| {
+                patch(
+                    &format!("ui/{i}.tsx"),
+                    "onMouseEnter={show}; hideOnEscape('Escape')",
+                )
+            })
+            .collect::<String>();
+        let plan = Plan::build(split_diff(&diff), tmp.path(), tmp.path(), &cfg);
+        let mut v = clean();
+        plan.run(
+            &cfg,
+            &pr("alice"),
+            tmp.path(),
+            Instant::now(),
+            &mut v,
+            |_, _| panic!("over limit"),
+        )
+        .unwrap();
+        assert!(v.meta.has_coverage_gap() && !v.approve_recommended);
+        assert!(v.unable_reason.contains("ui/3.tsx"));
     }
 
     #[test]

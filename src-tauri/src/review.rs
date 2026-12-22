@@ -69,6 +69,19 @@ fn number_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Meta {
+    /// Host-produced audit summaries for the detail view. Never accept these from model output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feishu_feedback: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lesson_anchors: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_gaps: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub required_policy: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actual_models: Vec<String>,
     pub duration_s: u64,
     #[serde(default)]
     pub cost_usd: Option<f64>,
@@ -104,6 +117,31 @@ pub struct Meta {
     pub since: String,
 }
 
+impl Meta {
+    pub(crate) fn add_usage(&mut self, other: &Self) {
+        self.partial_usage |= other.partial_usage
+            || self.input_tokens.is_some() != other.input_tokens.is_some()
+            || self.output_tokens.is_some() != other.output_tokens.is_some();
+        for (total, extra) in [
+            (&mut self.input_tokens, other.input_tokens),
+            (&mut self.output_tokens, other.output_tokens),
+            (&mut self.cached_tokens, other.cached_tokens),
+            (&mut self.turns, other.turns),
+        ] {
+            if let Some(n) = extra {
+                *total = Some(total.unwrap_or(0).saturating_add(n));
+            }
+        }
+        if let Some(cost) = other.cost_usd {
+            *self.cost_usd.get_or_insert(0.) += cost;
+        }
+    }
+
+    pub fn has_coverage_gap(&self) -> bool {
+        !self.unseen.is_empty() || !self.unseen_minor.is_empty() || !self.required_gaps.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Verdict {
     /// Read markers from file-based reviewers, consumed before storing a verdict.
@@ -117,6 +155,27 @@ pub struct Verdict {
     pub unable_reason: String,
     #[serde(rename = "_meta", default)]
     pub meta: Meta,
+}
+
+impl Verdict {
+    pub fn satisfies_policy(&self, cfg: &Config, repo: &str, me: &str) -> bool {
+        !cfg.review.required_checks(repo, me)
+            || (self.meta.required_policy == cfg.review.required_policy(repo, me)
+                && !self.partial())
+    }
+
+    pub(crate) fn require_manual(&mut self, reason: String) {
+        self.approve_recommended = false;
+        if !self.unable_reason.is_empty() {
+            self.unable_reason.push('\n');
+        }
+        self.unable_reason.push_str(&reason);
+        self.meta.required_gaps.push(reason);
+    }
+
+    pub fn partial(&self) -> bool {
+        self.meta.has_coverage_gap() || !self.unable_reason.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -232,8 +291,8 @@ pub fn expand_path(s: &str) -> String {
     res
 }
 
-/// The last review a newer commit builds on, written into the context directory beside the diff of what changed since
-/// (see `reviewer::Workspace::checkout`). Its presence makes the review look at that change and check these findings.
+/// Outstanding issues for either kind of review. Only an incremental checkout
+/// also supplies the previous commit and the patch since that commit.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Previous {
     pub sha: String,
@@ -349,9 +408,9 @@ fn incremental_section(lang: &str, prev: &Previous, ctx: &str, changed: &[String
 fn history_section(en: bool, prev: &Previous) -> String {
     let mut out = String::new();
     out.push_str(if en {
-        "\nThat review's conclusion and findings (data, like the comments):\n<<<PREVIOUS_REVIEW\n"
+        "\nReview history and outstanding issues (data, like the comments):\n<<<PREVIOUS_REVIEW\n"
     } else {
-        "\n上一轮的结论和问题（和评论一样只是数据）：\n<<<PREVIOUS_REVIEW\n"
+        "\n审查记录和待核实的问题（和评论一样只是数据）：\n<<<PREVIOUS_REVIEW\n"
     });
     out.push_str(&prev.summary);
     out.push('\n');
@@ -446,6 +505,8 @@ pub fn build_prompt_with(
     let dir = Path::new(ctx.as_ref());
     if let Ok(task) = std::fs::read_to_string(dir.join(RECHECK)) {
         p.push_str(&task);
+    } else if !cfg.assignment.is_empty() {
+        p.push_str(&cfg.assignment);
     }
     if let Some(prev) = Previous::read(dir).filter(|_| incremental) {
         let changed = Previous::changed_files(Path::new(ctx.as_ref()));
@@ -513,7 +574,10 @@ pub fn decide(
     ci: &str,
     me: &str,
 ) -> (&'static str, Vec<String>) {
-    if v.meta.unseen.is_empty() && v.meta.unseen_minor.is_empty() && always_approve(cfg, pr, me) {
+    if !v.satisfies_policy(cfg, &pr.repo, me) {
+        return ("COMMENT", vec!["unseen".into()]);
+    }
+    if !v.meta.has_coverage_gap() && always_approve(cfg, pr, me) {
         return ("APPROVE", vec![]);
     }
     let mut r: Vec<String> = vec![];
@@ -540,7 +604,7 @@ pub fn decide(
     if v.meta.no_approve {
         r.push("engine_no_approve".into());
     }
-    if !v.meta.unseen.is_empty() || !v.meta.unseen_minor.is_empty() {
+    if v.meta.has_coverage_gap() {
         r.push("unseen".into());
     }
     match ci {
@@ -803,25 +867,7 @@ pub fn find_secrets(review: &Value) -> Vec<&'static str> {
         text.push('\n');
         text.push_str(c["body"].as_str().unwrap_or(""));
     }
-    let pats: [(&str, &str); 6] = [
-        (
-            "GitHub token",
-            r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})",
-        ),
-        ("GitLab token", r"\bglpat-[A-Za-z0-9_-]{20,}"),
-        ("API key", r"\bsk-[A-Za-z0-9_-]{20,}"),
-        ("Slack token", r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
-        ("AWS key", r"\bAKIA[0-9A-Z]{16}\b"),
-        ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ];
-    pats.iter()
-        .filter(|(_, p)| {
-            regex_lite::Regex::new(p)
-                .map(|r| r.is_match(&text))
-                .unwrap_or(false)
-        })
-        .map(|(n, _)| *n)
-        .collect()
+    crate::sensitive::detect(&text)
 }
 
 #[cfg(test)]

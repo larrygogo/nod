@@ -65,11 +65,17 @@ pub(crate) struct Row {
     pub(crate) at: f64,
     pub(crate) queued_at: f64,
     pub(crate) has_summary: bool,
+    pub(crate) delivery_checks: Vec<supervisor::DeliveryCheck>,
+    pub(crate) execution: Option<supervisor::ExecutionView>,
+    pub(crate) checks: Vec<String>,
+    pub(crate) linked: Option<crate::record::linked::LinkedReview>,
+    pub(crate) linked_members: Vec<(String, String, Vec<crate::record::linked::ContractFact>)>,
 }
 
 /// A finding as the window shows it.
 #[derive(Serialize, TS)]
 pub(crate) struct FindingView {
+    pub(crate) feedback: Option<crate::feedback::FeedbackView>,
     pub(crate) severity: String,
     pub(crate) title: String,
     pub(crate) path: String,
@@ -80,6 +86,7 @@ pub(crate) struct FindingView {
 impl From<&crate::review::Finding> for FindingView {
     fn from(f: &crate::review::Finding) -> Self {
         FindingView {
+            feedback: None,
             severity: f.severity.clone(),
             title: f.title.clone(),
             path: f.path.clone(),
@@ -114,6 +121,7 @@ pub(crate) struct RoundView {
     pub(crate) output_tokens: Option<u64>,
     pub(crate) partial_usage: bool,
     pub(crate) has_summary: bool,
+    pub(crate) comments_pending: bool,
 }
 
 /// A round's token counts (input, cached, output). Rounds recorded before they kept them still have them on the
@@ -179,6 +187,7 @@ pub(crate) fn project_row(
             FindingView::from(f)
         } else {
             FindingView {
+                feedback: None,
                 severity: f.severity.clone(),
                 introduced_by_pr: f.introduced_by_pr,
                 title: String::new(),
@@ -263,6 +272,7 @@ pub(crate) fn project_row(
                         event: r.event.clone(),
                         url: r.url.as_ref().filter(|_| detail).cloned(),
                         comment_url: r.comment_url.as_ref().filter(|_| detail).cloned(),
+                        comments_pending: r.comments_pending,
                         direct: r.direct,
                         withdrawn: r.withdrawn,
                         model: r.model.clone(),
@@ -295,6 +305,16 @@ pub(crate) fn project_row(
                     .any(|f| f.introduced_by_pr && (f.severity == "high" || f.severity == "medium"))
         }),
         always: false,
+        delivery_checks: Vec::new(),
+        execution: None,
+        checks: Vec::new(),
+        linked: e.linked.as_ref().map(|g| {
+            let mut l = g.clone();
+            l.facts.clear();
+            l.edges.clear();
+            l
+        }),
+        linked_members: Vec::new(),
         queued_at: e.queued_at,
         at: e.posted_at.max(e.queued_at).max(e.direct_at),
     }
@@ -360,8 +380,77 @@ pub(crate) fn review_detail(account: String, key: String) -> Result<Row, String>
     let reviews = supervisor::Reviews::open().map_err(|e| e.to_string())?;
     let (acc, entry) = reviews.detail(&account, &key).map_err(|e| e.to_string())?;
     let mut r = row(&reviews.cfg.language, &acc, &key, &entry);
+    if let Some(g) = entry.linked.as_ref() {
+        r.linked = Some(g.clone());
+        for m in &g.plan.members {
+            let peer = reviews
+                .detail(&account, &m.key)
+                .ok()
+                .map(|(_, e)| e)
+                .filter(|e| {
+                    e.linked
+                        .as_ref()
+                        .is_some_and(|peer| peer.id == g.id && peer.plan == g.plan)
+                });
+            let (status, facts) = peer
+                .map(|e| (e.status, e.linked.unwrap().facts))
+                .unwrap_or_else(|| ("stale".into(), vec![]));
+            r.linked_members.push((m.key.clone(), status, facts));
+        }
+    }
+    if entry.verdict_sha == entry.sha
+        && !matches!(entry.status.as_str(), "queued" | "reviewing" | "retry")
+    {
+        if let Some(v) = &entry.verdict {
+            r.checks.clone_from(&v.meta.checks);
+            for (view, f) in r.findings.iter_mut().zip(&v.findings) {
+                view.feedback = reviews
+                    .feedback(&account, &key, &entry, &f.identity())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    r.execution = reviews
+        .execution(&account, &key, &entry.run_id)
+        .map_err(|e| e.to_string())?;
+    r.delivery_checks = reviews
+        .delivery_checks(&account, &key)
+        .map_err(|e| e.to_string())?;
     r.always = on_always(&reviews.cfg, &key, &entry.author);
     Ok(r)
+}
+
+#[tauri::command]
+pub(crate) fn preview_review_rules(
+    profile: config::quality::Quality,
+    path: String,
+    sample: String,
+) -> Option<Vec<(String, config::Callers, String)>> {
+    crate::engine::preview_rules(&profile, &path, &sample)
+}
+
+#[tauri::command]
+pub(crate) fn review_feedback(
+    request: crate::feedback::FeedbackRequest,
+) -> Result<crate::feedback::FeedbackView, String> {
+    crate::feedback::save(request).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn review_lessons(
+    account: String,
+    repo: String,
+) -> Result<Vec<crate::feedback::Lesson>, String> {
+    crate::db::open()
+        .and_then(|c| crate::feedback::lessons(&c, &account, &repo, crate::util::now()))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn revoke_lesson(account: String, repo: String, event: String) -> Result<(), String> {
+    crate::db::open()
+        .and_then(|mut c| crate::feedback::revoke(&mut c, &account, &repo, &event))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

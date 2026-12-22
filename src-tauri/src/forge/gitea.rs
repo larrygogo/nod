@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::http::{basic, diff_lines_from_patch, Api};
 use super::registry::Builtin;
-use super::{DiffLines, Forge, Pr, PrStatus, Remote};
+use super::{DiffLines, Forge, Pr, PrStatus, Remote, ReviewReceipt};
 use crate::plugins::form::{b, f, p, Plugin, L};
 
 pub struct Gitea {
@@ -221,14 +221,42 @@ impl Forge for Gitea {
             &format!("{}/reviews", Self::pull_path(&pr.repo, pr.number)),
             &json!({"body": review["body"], "event": event, "commit_id": review["commit_id"], "comments": comments}),
         )?;
+        anyhow::ensure!(
+            r["commit_id"].as_str().is_none_or(|head| head == pr.head)
+                && r["state"].as_str().is_none_or(|state| {
+                    state == event || (event == "COMMENT" && state == "COMMENTED")
+                }),
+            "Gitea returned a different review commit or state"
+        );
         let id = r["id"]
             .as_u64()
+            .filter(|id| *id != 0)
             .ok_or_else(|| anyhow!("Gitea did not return a review id"))?;
         let url = r["html_url"]
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| pr.url.clone());
         Ok((url, id))
+    }
+
+    fn review_endpoint(&self) -> Option<&str> {
+        Some(&self.web)
+    }
+
+    fn lookup_review(&self, pr: &Pr, me: &str, marker: &str) -> Result<Option<ReviewReceipt>> {
+        let path = Self::pull_path(&pr.repo, pr.number);
+        let mut found = None;
+        for page in 1..=20 {
+            let v = self
+                .api
+                .get(&format!("{path}/reviews?limit=50&page={page}"))?;
+            let items = v.as_array().ok_or_else(|| anyhow!("invalid review list"))?;
+            ReviewReceipt::match_page(&mut found, items, pr, me, marker)?;
+            if items.len() < 50 {
+                return Ok(found);
+            }
+        }
+        Err(anyhow!("incomplete review history"))
     }
 
     fn list_reviews(&self, pr: &Pr) -> Result<Vec<(u64, String)>> {
@@ -327,6 +355,29 @@ mod tests {
             ("POST /api/v1/repos/o/r/issues/3/comments", 201, json!({"id": 78}).to_string()),
             ("PATCH /api/v1/repos/o/r/issues/comments/78", 200, "{}".into()),
         ])
+    }
+
+    #[test]
+    fn delivery_lookup_reads_the_next_page_and_requires_a_commit() {
+        let f = fake::serve(vec![
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews?limit=50&page=1",
+                200,
+                Value::Array(vec![json!({"user":{"login":"me"},"body":"marker"}); 50]).to_string(),
+            ),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews?limit=50&page=2",
+                200,
+                json!([{"id":8,"user":{"login":"me"},"body":"msg\nmarker","commit_id":"a1",
+                    "state":"COMMENT","html_url":"https://host/o/r/pulls/3#8"}])
+                .to_string(),
+            ),
+        ]);
+        let g = Gitea::new(&f.url, "tok");
+        let pr = Gitea::to_pr("o/r", &json!({"number":3,"head":{"sha":"a1"}}));
+        let found = g.lookup_review(&pr, "me", "marker").unwrap().unwrap();
+        assert_eq!((found.id, found.event.as_str()), (8, "COMMENT"));
+        assert_eq!(f.seen.lock().unwrap().len(), 2);
     }
 
     #[test]

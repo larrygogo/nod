@@ -146,6 +146,18 @@ pub fn response(stdout: &str, stderr: &str, status: Option<i32>) -> Result<(Stri
     ))
 }
 
+pub(super) fn env() -> std::collections::HashMap<String, String> {
+    safe_env(&[
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ])
+}
+
 impl Engine for Antigravity {
     fn ask(
         &self,
@@ -163,22 +175,14 @@ impl Engine for Antigravity {
             )
         })?;
         let exe = exe.to_string_lossy().to_string();
-        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
+        let input = super::coverage::FileReview::prepare_for(ctx, cfg)?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
             json_only(&cfg.language)
         );
         let ask = prompt_in_file(ctx, &prompt)?;
-        let env = safe_env(&[
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-            "GOOGLE_GENAI_USE_VERTEXAI",
-        ]);
+        let env = env();
         let start = Instant::now();
         let limit = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
         let key = pr.tracking_key();
@@ -191,7 +195,7 @@ impl Engine for Antigravity {
                 RunOpts {
                     cwd: Some(wt),
                     stdin: None,
-                    timeout: limit.saturating_sub(start.elapsed()),
+                    timeout: cfg.reserve_request(limit.saturating_sub(start.elapsed()))?,
                     env: Some(&env),
                     track: Some(&key),
                 },
@@ -215,7 +219,7 @@ impl Engine for Antigravity {
                 "{key}: Antigravity ended without a verdict ({}); asking for it",
                 reply_head(&text)
             );
-            if crate::util::was_aborted(&key) {
+            if crate::util::stop_requested(&key) {
                 bail!("the review was stopped");
             }
             text = turn(follow_up(&cfg.language), Some(&conversation))?.0;
@@ -227,7 +231,7 @@ impl Engine for Antigravity {
         v.meta.model = cfg.review.antigravity.model.clone();
         v.meta.engine = "antigravity".into();
         v.meta.no_approve = !cfg.review.antigravity.allow_approve;
-        input.verify(&mut v)?;
+        input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
 }

@@ -1,7 +1,7 @@
 //! A PR's review record: what was reviewed, what came of it, and the rounds so far. Plain data, stored by `db` and
 //! moved along by `engine`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,15 @@ pub struct Note {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Round {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<u64>,
+    /// A split approval was accepted, but the discussion is not fully delivered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub comments_pending: bool,
     pub sha: String,
     /// The common ancestor used to generate diff.patch. Older reviews lack this checkpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -84,6 +93,76 @@ pub struct Round {
     pub partial_usage: bool,
 }
 
+impl Round {
+    fn has_review(&self) -> bool {
+        self.error.is_none()
+            && (self.partial()
+                || !self.engine.is_empty()
+                || !self.summary.is_empty()
+                || !self.findings.is_empty())
+    }
+
+    fn partial(&self) -> bool {
+        self.unable || !self.unseen.is_empty() || !self.unseen_minor.is_empty()
+    }
+}
+
+/// Unresolved findings outlive the displayed rounds. They never grant diff coverage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenIssues {
+    base_ref: String,
+    merge_base: String,
+    pub findings: Vec<review::Finding>,
+    pub published: BTreeSet<String>,
+}
+
+impl OpenIssues {
+    fn matches(&self, branch: &str, base: &str) -> bool {
+        // Records predating target checkpoints follow the first compatible review.
+        (self.base_ref.is_empty() || self.base_ref == branch)
+            && (self.merge_base.is_empty() || self.merge_base == base)
+    }
+
+    fn apply(groups: &mut Vec<Self>, r: &Round) {
+        if !r.has_review() {
+            return;
+        }
+        let mut open = groups
+            .iter()
+            .position(|g| g.matches(&r.base_ref, &r.merge_base))
+            .map(|i| groups.swap_remove(i))
+            .unwrap_or_default();
+        open.base_ref.clone_from(&r.base_ref);
+        open.merge_base.clone_from(&r.merge_base);
+        if !r.partial() {
+            // Only a complete, reconciled verdict replaces the open set.
+            open.findings.clear();
+        }
+        let posted =
+            r.comment_url.is_some() || (r.event.is_some() && !r.direct && !r.comments_pending);
+        let mut ids: BTreeSet<_> = open
+            .findings
+            .iter()
+            .map(review::Finding::identity)
+            .collect();
+        for f in &r.findings {
+            let id = f.identity();
+            if posted {
+                open.published.insert(id.clone());
+            }
+            // A partial result can contribute evidence for a new issue but cannot
+            // downgrade, close or replace one already awaiting verification.
+            if ids.insert(id) {
+                open.findings.push(f.clone());
+            }
+        }
+        open.published.retain(|id| ids.contains(id));
+        if !open.findings.is_empty() {
+            groups.push(open);
+        }
+    }
+}
+
 /// An engine (and model) someone picked for reviewing one commit of a PR.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Pick {
@@ -96,7 +175,7 @@ pub struct Pick {
 }
 
 /// Rounds kept per PR (the oldest go first).
-const ROUNDS_KEPT: usize = 20;
+pub(crate) const ROUNDS_KEPT: usize = 20;
 
 /// Saved before the first write. A crash can lose the response even if the host created the comment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,6 +188,11 @@ pub struct PendingProgress {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) linked: Option<linked::LinkedReview>,
+    /// One execution of the review. A manual rerun gets a new ID even on the same commit.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub status: String,
     /// The engine (and its model, "" = the engine's own default) reviewing now, while the status is "reviewing".
@@ -193,6 +277,10 @@ pub struct Entry {
     /// Every review of this PR, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rounds: Vec<Round>,
+    /// Folded prefix only. Replay the visible suffix to include later publication
+    /// receipts and support databases written before this checkpoint existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issue_checkpoints: Vec<OpenIssues>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -241,9 +329,19 @@ impl Entry {
         self.rounds
             .iter()
             .rev()
-            // a round with neither is an approval that went up without a review
-            .find(|r| r.error.is_none() && !(r.engine.is_empty() && r.summary.is_empty()))
-            .filter(|r| r.sha != head && !r.unable)
+            .find(|r| r.has_review())
+            .filter(|r| r.sha != head && !r.partial())
+    }
+
+    pub fn open_issues(&self, branch: &str, base: &str) -> OpenIssues {
+        let mut groups = self.issue_checkpoints.clone();
+        for r in &self.rounds {
+            OpenIssues::apply(&mut groups, r);
+        }
+        groups
+            .into_iter()
+            .find(|g| g.matches(branch, base))
+            .unwrap_or_default()
     }
 
     /// The latest round for `sha` that is not a failed review, if there is one.
@@ -251,7 +349,25 @@ impl Entry {
         self.rounds
             .iter_mut()
             .rev()
-            .find(|r| r.sha == sha && r.error.is_none())
+            .find(|r| r.sha == sha && r.error.is_none() && r.run_id == self.run_id)
+    }
+
+    pub fn ensure_run_id(&mut self) {
+        if self.run_id.is_empty() {
+            let run_id = uuid::Uuid::new_v4().simple().to_string();
+            if let Some(round) = self.round_mut(&self.sha.clone()) {
+                round.run_id.clone_from(&run_id);
+            }
+            self.run_id = run_id;
+        }
+    }
+
+    pub fn review_base(&self) -> &str {
+        self.rounds
+            .iter()
+            .rev()
+            .find(|r| r.sha == self.sha && r.run_id == self.run_id && r.error.is_none())
+            .map_or("", |r| r.merge_base.as_str())
     }
 
     /// A review of `sha` by `engine` that gave no verdict. Folds into a failed round of the same commit and engine
@@ -272,6 +388,7 @@ impl Entry {
             return;
         }
         self.push_round(Round {
+            run_id: self.run_id.clone(),
             sha: sha.into(),
             at: now(),
             engine: engine.into(),
@@ -287,7 +404,9 @@ impl Entry {
         self.rounds.push(r);
         if self.rounds.len() > ROUNDS_KEPT {
             let extra = self.rounds.len() - ROUNDS_KEPT;
-            self.rounds.drain(..extra);
+            for old in self.rounds.drain(..extra) {
+                OpenIssues::apply(&mut self.issue_checkpoints, &old);
+            }
         }
     }
 
@@ -295,12 +414,17 @@ impl Entry {
     pub fn record_outcome(&mut self, sha: &str, event: &str, url: &str, direct: bool) {
         if self.round_mut(sha).is_none() {
             self.push_round(Round {
+                run_id: self.run_id.clone(),
                 sha: sha.into(),
                 at: now(),
                 ..Default::default()
             });
         }
         let r = self.round_mut(sha).expect("just made");
+        if direct && r.event.as_deref() == Some("COMMENT") && r.comment_url.is_none() {
+            r.comment_url.clone_from(&r.url);
+            r.comment_id = r.review_id;
+        }
         r.event = Some(event.into());
         r.url = Some(url.into());
         r.direct = direct;
@@ -321,6 +445,7 @@ impl Entry {
 
     /// Start over on the same commit: the user asked for another review of a failed or waiting one.
     pub fn reset_for_retry(&mut self) {
+        self.run_id.clear();
         self.attempts = 0;
         self.post_attempts = 0;
         self.waits = 0;
@@ -362,6 +487,8 @@ impl Entry {
         self.status = "closed".into();
     }
 }
+
+pub(crate) mod linked;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct StateData {
@@ -431,6 +558,49 @@ mod tests {
             engine: engine.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn legacy_issues_survive_partial_reviews_and_remain_scoped_after_pruning() {
+        use crate::review::tests::finding;
+
+        let mut e = Entry::default();
+        let mut first = finding("high", true, 1);
+        first.issue_id = "first".into();
+        e.rounds.push(Round {
+            findings: vec![first.clone()],
+            ..round("a", "api")
+        });
+        e.record_outcome("a", "APPROVE", "manual", true);
+        let mut weaker = first.clone();
+        weaker.severity = "low".into();
+        let partial = Round {
+            base_ref: "main".into(),
+            merge_base: "base".into(),
+            unseen_minor: vec!["lock".into()],
+            findings: vec![weaker],
+            ..round("b", "api")
+        };
+        for _ in 0..=ROUNDS_KEPT {
+            e.push_round(partial.clone());
+        }
+        assert!(e.reviewed_before("c").is_none());
+        e.push_round(Round {
+            base_ref: "release".into(),
+            merge_base: "base".into(),
+            ..round("c", "api")
+        });
+        let e = parse_entry(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(e.rounds.len(), ROUNDS_KEPT);
+        let open = e.open_issues("main", "base");
+        assert_eq!(open.findings.len(), 1);
+        assert_eq!(open.findings[0].severity, "high");
+        assert!(
+            open.published.is_empty(),
+            "manual approval is not a comment"
+        );
+        assert!(e.open_issues("release", "base").findings.is_empty());
+        assert!(e.open_issues("main", "rebased").findings.is_empty());
     }
 
     /// A newer commit builds on the latest review that gave a verdict: not on a failed run, an approval without a

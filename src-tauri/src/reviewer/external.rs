@@ -42,7 +42,7 @@ impl Engine for ExternalEngine {
         } else {
             crate::reviewer::api::tools(&cfg.language)
         };
-        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
+        let input = super::coverage::FileReview::prepare_for(ctx, cfg)?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools),
@@ -53,12 +53,12 @@ impl Engine for ExternalEngine {
             json!({"pr": pr_json(pr), "checkout": if full { wt.to_string_lossy().to_string() } else { String::new() },
                    "context_dir": ctx, "prompt": prompt, "schema": serde_json::from_str::<Value>(SCHEMA)?,
                    "language": cfg.language, "platform": platform}),
-            Duration::from_secs_f64(cfg.review.timeout_min * 60.0),
+            cfg.reserve_request(Duration::from_secs_f64(cfg.review.timeout_min * 60.0))?,
         )?;
         let mut v = plugin_verdict(&r, cfg.language == "en")?;
         v.meta.engine = format!("ext:{}", self.host.manifest.name);
         v.meta.no_approve = caps.isolation != "strong";
-        input.verify(&mut v)?;
+        input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
 }

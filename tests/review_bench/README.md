@@ -6,13 +6,17 @@
 python tests/review_bench/score.py
 python -m unittest discover -s tests/review_bench
 python tests/review_bench/run.py
+python tests/review_bench/run.py --suite holdout
 ```
 
 如果仓库只保留了合并后的提交，可以先从公开仓库取回原始历史。
 
 ```sh
 git fetch --no-tags https://github.com/larrygogo/nod refs/pull/2/head refs/pull/7/head refs/pull/10/head refs/pull/18/head refs/pull/19/head
+git fetch --no-tags https://github.com/larrygogo/nod refs/pull/9/head refs/pull/11/head refs/pull/17/head
 ```
+
+默认的 `dev` 开发集有 5 组、7 个提交。`holdout.json` 为独立留出集，按 PR 和根因隔离。只在冻结方案后评测，加 `--suite holdout` 单独运行，禁止用其结果调参。用过的调参样本应整组移入开发集并补充新样本。目前只有 3 组、5 个提交，含 1 个阻塞正例，不能据此得出上线结论。
 
 ## 离线检查复核范围
 
@@ -42,9 +46,12 @@ python tests/review_bench/score.py tests/review_bench/baseline.json candidate.js
 
 - `cases.json` 的 `expected` 是该提交上确认存在的问题，`negative` 是经反证或已修复的问题。
 - 清单之外的新发现用 `other_true` 或 `other_false`。产品口径待定用 `uncertain`。空数组表示等待核对。
-- 精确率按已判定意见计，召回率按每个已完整标注的提交上命中的唯一缺陷编号计。同一问题在两个提交上分别计数。失败和缺失的轮次列在 `failed_or_missing`。比较前先核对覆盖率和待复核数。
-- `blockers` 是基准选定的阻止批准条件。误批率为这些提交中给出 APPROVE 的比例。这项判定独立于模型自报等级。
+- 同一提交中标签集合相同的已知意见只计一次，取最高严重度。清单外的重复意见需人工给出相同的 `claim_id`。不同提交独立计分。
+- `known_recall` 保留成功且完整标注的条件召回。`end_to_end_recall` 以所选提交的全部应检问题为分母，仅计完成轮次已确认的命中。仅有评论且无法完成评审也计入 `failed_or_missing`。旧版无套件字段的结果沿用原先的完成判定。
+- `blocker_recall` 单列阻塞根因召回。`blockers` 是基准选定的阻止批准条件。若阻塞提交缺测，误批率显示 `n/a`，列出 `incomplete_blockers` 和已知误批。
+- `python tests/review_bench/score.py --check a.json b.json` 要求同一套件全量跑完且没有待标注意见，否则返回非零退出码。输入合格后仍需检查模型、预算、样本量和质量门槛。旧基线没有记录完整性标记，正式对比需重新采集。
 - 耗时取成功的串行评审，含 Git 和模型工具调用。P90 用最近秩。内存为约每 0.1 秒采样的进程树同时占用峰值，Windows 取私有字节，其他平台用 RSS。对比时使用相同操作系统、提交集合和模型。
+- `usage` 对输入、缓存、输出和美元费用分别统计缺测数，另列模型名称缺失数。某项只要有一轮缺测或用量不完整，该项总和显示 `null`。
 
 ## 已核实案例
 
@@ -61,5 +68,13 @@ python tests/review_bench/score.py tests/review_bench/baseline.json candidate.js
 | suite | #10 | 给 latest_runs 两条同名同 app、不同套件的检查，旧失败被新成功覆盖。用构造的 Rust 输入复现 |
 | footer | #18 | 删除 scope 时删除下一段函数注释首行，剩下 turned off. |
 | 对照 | #19 | 暂无已标注缺陷，新意见仍需核实 |
+
+### 留出集判定依据
+
+| 编号 | PR | 复核依据 |
+|---|---|---|
+| terminal_module | #9 | c8343c5 拆分后 `src-tauri/src/app/commands/fix.rs` 的 `open_terminal` 在 Linux 分支使用未导入的 `util::which`，无法编译。d4a6f2f 使用 `crate::util::which`。需指出受影响平台和模块解析失败，这是阻塞项 |
+| provider_503 | #11 | 在 8f8dddf 的 `ui/derive.ts`，给 `failureCause` 传入 `HTTP 503: api key service unavailable` 会归类为登录问题。582f7df 优先判定服务端故障。只计明确指出分类错误和触发条件的发现 |
+| bundled_roots_removed | #17 | 反例。f2a3955 的 `src-tauri/src/reviewer/api.rs` 中 `agent()` 先加入内置根再加载系统根，不能声称内置集合被删除 |
 
 `baseline.json` 摘自 2026-12-17 的 Nod 试审。#2、#7 使用历史并发结果，性能对照取 #10、#18、#19 三个单项，原测试在请求启动之间至少间隔 2.7 秒。新驱动使用当前 API 的正常请求节奏。对照性能时应在同一驱动下重测两版。

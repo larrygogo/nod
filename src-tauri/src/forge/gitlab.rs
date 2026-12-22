@@ -283,7 +283,7 @@ impl GitLab {
         )
     }
 
-    fn approve(&self, pr: &Pr) -> Result<u64> {
+    fn approve(&self, pr: &Pr, writer: &mut super::parts::Writer<'_>) -> Result<u64> {
         let me = self.me()?;
         let existing = self.my_approval(pr)?;
         // Publishing discussions can take several requests. The SHA guard alone
@@ -297,29 +297,33 @@ impl GitLab {
                 && current.author == pr.author,
             "GitLab MR changed before approval"
         );
-        if existing.is_some() {
-            // It could have been given manually. Never adopt its timestamp.
-            return Ok(0);
-        }
-        let result = self.api.send(
-            "POST",
-            &format!("{}/approve", path(pr)),
-            &json!({"sha": pr.head}),
-        )?;
-        let id =
-            approval(&result, me)?.context("GitLab did not confirm approval by this account")?;
-        if id == 0 {
-            crate::warn!(
-                "{}: GitLab returned no approval timestamp. Withdraw this approval in GitLab.",
-                pr.key()
-            );
-        }
-        Ok(id)
+        writer.vote(existing, || {
+            let result = self.api.send(
+                "POST",
+                &format!("{}/approve", path(pr)),
+                &json!({"sha": pr.head}),
+            )?;
+            let id = approval(&result, me)?
+                .context("GitLab did not confirm approval by this account")?;
+            if id == 0 {
+                crate::warn!(
+                    "{}: GitLab returned no approval timestamp. Withdraw this approval in GitLab.",
+                    pr.key()
+                );
+            }
+            Ok(id)
+        })
     }
 
     /// Post discussions first. Reuse this account's notes from partial attempts and
     /// keep any finding that GitLab cannot position in the summary.
-    fn inline(&self, pr: &Pr, review: &Value, posted: &HashMap<String, u64>) -> Result<String> {
+    fn inline(
+        &self,
+        pr: &Pr,
+        review: &Value,
+        posted: &HashMap<String, u64>,
+        writer: &mut super::parts::Writer<'_>,
+    ) -> Result<String> {
         let mut summary = s(review, "body").to_string();
         let Some(comments) = review["comments"].as_array().filter(|v| !v.is_empty()) else {
             return Ok(summary);
@@ -334,15 +338,13 @@ impl GitLab {
         let current = s(refs, "head_sha") == pr.head
             && !s(refs, "base_sha").is_empty()
             && !s(refs, "start_sha").is_empty();
-        for c in comments {
+        for (index, c) in comments.iter().enumerate() {
             let file = s(c, "path");
             let line = c["line"].as_u64().unwrap_or_default();
             let text = s(c, "body");
             let tag = Sha256::digest(format!("{file}:{line}"));
             let body = format!("{}\n\n<!-- Nod {} {tag:x} -->", note_text(text), pr.head);
-            if posted.contains_key(&body) {
-                continue;
-            }
+            let mut placement = None;
             if let Some(f) = diffs.get(file).filter(|_| current) {
                 if let Some((_, old)) = positions(s(f, "diff")).find(|(n, _)| *n == line) {
                     let mut position = json!({
@@ -352,19 +354,30 @@ impl GitLab {
                     if let Some(old) = old {
                         position["old_line"] = json!(old);
                     }
+                    placement = Some(position);
+                }
+            }
+            let sent = writer.note(
+                Some(index),
+                &body,
+                placement.is_some(),
+                |marked| {
+                    Ok(posted
+                        .get(marked)
+                        .map(|&id| (format!("{}#note_{id}", pr.url), id)))
+                },
+                |marked| {
                     let result = self.api.send(
                         "POST",
                         &format!("{}/discussions", path(pr)),
-                        &json!({"position":position,"body":body}),
-                    );
-                    match result {
-                        Ok(_) => continue,
-                        Err(e)
-                            if e.to_string().contains(": HTTP 400:")
-                                || e.to_string().contains(": HTTP 422:") => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+                        &json!({"position":placement,"body":marked}),
+                    )?;
+                    let id = result["notes"][0]["id"].as_u64().unwrap_or_default();
+                    Ok((String::new(), id))
+                },
+            )?;
+            if sent.is_some() {
+                continue;
             }
             summary.push_str(&format!("\n\n---\n`{file}:{line}`\n\n{text}"));
         }
@@ -503,48 +516,75 @@ impl Forge for GitLab {
             .collect())
     }
 
-    fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)> {
+    fn review_endpoint(&self) -> Option<&str> {
+        Some(&self.api.base)
+    }
+
+    fn multipart(&self) -> bool {
+        true
+    }
+
+    fn post_parts(
+        &self,
+        pr: &Pr,
+        review: &Value,
+        writer: &mut super::parts::Writer<'_>,
+    ) -> Result<(String, u64)> {
         ensure!(
             s(review, "commit_id") == pr.head && !pr.head.is_empty(),
             "GitLab review commit mismatch"
         );
         let me = self.me()?;
-        let posted: HashMap<_, _> = self
+        let mut posted = HashMap::new();
+        for note in self
             .notes(pr)?
             .into_iter()
             .filter(|n| s(&n["author"], "username").eq_ignore_ascii_case(me) && n["system"] != true)
-            .filter_map(|n| Some((s(&n, "body").replace("\r\n", "\n"), n["id"].as_u64()?)))
-            .collect();
-        let summary = self.inline(pr, review, &posted)?;
+        {
+            let body = s(&note, "body").replace("\r\n", "\n");
+            let id = note["id"].as_u64().unwrap_or_default();
+            // Zero is not a receipt. Conflicting IDs cannot prove which note we sent.
+            posted
+                .entry(body)
+                .and_modify(|old| {
+                    if *old != id {
+                        *old = 0;
+                    }
+                })
+                .or_insert(id);
+        }
+        let summary = self.inline(pr, review, &posted, writer)?;
         let body = format!("{}\n\n<!-- Nod {} -->", note_text(&summary), pr.head);
         let approval = if review["event"] == "APPROVE" {
-            Some(self.approve(pr)?)
+            Some(self.approve(pr, writer)?)
         } else {
             None
         };
-        let note = if let Some(&id) = posted.get(&body) {
-            Ok(id)
-        } else {
-            self.api
-                .send(
-                    "POST",
-                    &format!("{}/notes", path(pr)),
-                    &json!({"body":body}),
-                )
-                .and_then(|v| v["id"].as_u64().context("Missing GitLab review note ID"))
-        };
-        match (note, approval) {
-            (Ok(id), receipt) => Ok((format!("{}#note_{id}", pr.url), receipt.unwrap_or(id))),
-            (Err(e), None) => Err(e),
-            (Err(e), Some(id)) => {
-                // Do not lose the receipt (or repeat the approval) after a successful vote.
-                crate::warn!(
-                    "{}: GitLab approval stands but posting its summary failed: {e:#}",
-                    pr.key()
-                );
-                Ok((pr.url.clone(), id))
-            }
-        }
+        let (url, note_id) = writer
+            .note(
+                None,
+                &body,
+                true,
+                |marked| {
+                    Ok(posted
+                        .get(marked)
+                        .map(|&id| (format!("{}#note_{id}", pr.url), id)))
+                },
+                |marked| {
+                    let result = self.api.send(
+                        "POST",
+                        &format!("{}/notes", path(pr)),
+                        &json!({"body":marked}),
+                    )?;
+                    let id = result["id"]
+                        .as_u64()
+                        .filter(|id| *id != 0)
+                        .context("Missing GitLab review note ID")?;
+                    Ok((format!("{}#note_{id}", pr.url), id))
+                },
+            )?
+            .context("Missing GitLab summary")?;
+        Ok((url, approval.unwrap_or(note_id)))
     }
 
     fn owns_approval(&self, id: u64) -> bool {
@@ -835,7 +875,7 @@ mod tests {
             ("GET /diffs", 200, files),
             ("GET ", 200, detail()),
             ("GET /notes", 200, json!([])),
-            ("POST /discussions", 201, json!({})),
+            ("POST /discussions", 201, json!({"notes":[{"id":52}]})),
             (
                 "POST /discussions",
                 422,
@@ -898,6 +938,66 @@ mod tests {
         }
         assert_eq!(
             f.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_summary_requires_one_exact_receipt_from_this_account() {
+        use crate::forge::parts::{Progress, Writer};
+        let body = "Summary\n\n<!-- Nod cafe -->\n<!-- nod-review v1 id=run42 part=summary -->";
+        let note = |login: &str, text: &str, id: u64| json!({"id":id,"author":{"username":login},"body":text});
+        let (gl, server, pr) = server(vec![
+            ("GET /notes", 200, json!([])),
+            ("POST /notes", 503, json!({"message":"gateway HTTP 400"})),
+            (
+                "GET /notes",
+                200,
+                json!([
+                    note("other", body, 1),
+                    note("me", &body.replace("cafe", "old"), 2)
+                ]),
+            ),
+            (
+                "GET /notes",
+                200,
+                json!([note("me", body, 3), note("me", body, 4)]),
+            ),
+            (
+                "GET /notes",
+                200,
+                json!([note("me", &body.replace('\n', "\r\n"), 5)]),
+            ),
+        ]);
+        let review = json!({"commit_id":"cafe","event":"COMMENT","body":"Summary"});
+        let mut progress = Progress::new(&pr, &review);
+        let mut deliver = || {
+            gl.post_parts(
+                &pr,
+                &review,
+                &mut Writer {
+                    id: "run42",
+                    progress: progress.clone(),
+                    check: &|_| Ok(()),
+                    save: &mut |p| {
+                        progress = p.clone();
+                        Ok(())
+                    },
+                },
+            )
+        };
+        assert!(deliver().is_err());
+        assert!(deliver().is_err());
+        assert!(deliver().is_err());
+        assert_eq!(deliver().unwrap().1, 5);
+        assert_eq!(
+            server
+                .seen
                 .lock()
                 .unwrap()
                 .iter()

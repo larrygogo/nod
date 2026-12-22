@@ -14,7 +14,7 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
 use super::http::{basic, Api};
@@ -186,63 +186,80 @@ impl Gitee {
     }
 
     /// Inline comments and the summary comment; returns the summary's address and id.
-    fn post_comments(&self, pr: &Pr, review: &Value, path: &str) -> Result<(String, u64)> {
-        // Gitee places inline comments by their position in the file's diff, not by line number.
+    fn post_comments(
+        &self,
+        pr: &Pr,
+        review: &Value,
+        path: &str,
+        writer: &mut super::parts::Writer<'_>,
+    ) -> Result<(String, u64)> {
         let patches = self.patches(pr)?;
-        // A retry after a failure partway through finds the comments it already posted for this commit and skips
-        // them. Every comment carries a hidden marker with the commit, so the same finding on a new commit is posted.
-        let mark = format!(
-            "\n\n<!-- Nod {} -->",
-            review["commit_id"].as_str().unwrap_or("")
-        );
+        let mark = format!("\n\n<!-- Nod {} -->", pr.head);
         let posted = self.my_comments(path)?;
-        let mut unplaced = vec![];
-        for c in review["comments"].as_array().into_iter().flatten() {
+        let lookup = |file: &str, marked: &str| {
+            let mut hits = posted
+                .iter()
+                .filter(|(p, b, _, id)| p == file && b == marked && *id != 0);
+            let hit = hits.next().map(|(_, _, url, id)| {
+                (
+                    if url.is_empty() {
+                        pr.url.clone()
+                    } else {
+                        url.clone()
+                    },
+                    *id,
+                )
+            });
+            ensure!(hits.next().is_none(), "Multiple matching Gitee comments");
+            Ok(hit)
+        };
+        let send = |data: Value| {
+            let result = self.api.send("POST", path, &data)?;
+            let id = result["id"]
+                .as_u64()
+                .filter(|id| *id != 0)
+                .context("Missing Gitee comment ID")?;
+            Ok((
+                result["html_url"].as_str().unwrap_or(&pr.url).to_owned(),
+                id,
+            ))
+        };
+        let mut summary = review["body"].as_str().unwrap_or("").to_string();
+        for (index, c) in review["comments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let file = c["path"].as_str().unwrap_or("");
             let line = c["line"].as_u64().unwrap_or(0);
-            let text = format!("`{file}:{line}`\n\n{}", c["body"].as_str().unwrap_or(""));
-            let Some(position) = patches.get(file).and_then(|p| diff_position(p, line)) else {
-                unplaced.push(text);
-                continue;
-            };
-            let body = format!("{}{mark}", c["body"].as_str().unwrap_or(""));
-            if posted.iter().any(|(p, b, _, _)| p == file && *b == body) {
-                continue;
-            }
-            let inline = json!({"body": body, "commit_id": review["commit_id"], "path": file, "position": position});
-            match self.api.send("POST", path, &inline) {
-                Ok(_) => {}
-                // refused by Gitee (4xx): keep the finding in the summary rather than lose it
-                Err(e) if format!("{e:#}").contains("HTTP 4") => unplaced.push(text),
-                // network or server trouble: let the engine retry the whole post
-                Err(e) => return Err(e),
-            }
-        }
-        let mut body = review["body"].as_str().unwrap_or("").to_string();
-        for u in &unplaced {
-            body.push_str("\n\n---\n");
-            body.push_str(u);
-        }
-        body.push_str(&mark);
-        if let Some((_, _, url, id)) = posted
-            .iter()
-            .find(|(p, b, _, _)| p.is_empty() && *b == body)
-        {
-            return Ok((
-                if url.is_empty() {
-                    pr.url.clone()
-                } else {
-                    url.clone()
+            let text = c["body"].as_str().unwrap_or("");
+            let position = patches.get(file).and_then(|p| diff_position(p, line));
+            let sent = writer.note(
+                Some(index),
+                &format!("{text}{mark}"),
+                position.is_some(),
+                |marked| lookup(file, marked),
+                |marked| {
+                    send(
+                        json!({"body":marked, "commit_id":pr.head,"path":file,"position":position}),
+                    )
                 },
-                *id,
-            ));
+            )?;
+            if sent.is_none() {
+                summary.push_str(&format!("\n\n---\n`{file}:{line}`\n\n{text}"));
+            }
         }
-        let summary = self.api.send("POST", path, &json!({"body": body}))?;
-        let url = summary["html_url"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| pr.url.clone());
-        Ok((url, summary["id"].as_u64().unwrap_or_default()))
+        summary.push_str(&mark);
+        writer
+            .note(
+                None,
+                &summary,
+                true,
+                |marked| lookup("", marked),
+                |marked| send(json!({"body":marked})),
+            )?
+            .context("Missing Gitee summary")
     }
 
     /// Comments this account already left on the pull request: (path or "" for a plain comment, body, url, id).
@@ -252,7 +269,7 @@ impl Gitee {
         // every page: on a busy PR the comments of the failed attempt can be past the first hundred
         for page in 1..=20 {
             let v = self.api.get(&format!("{path}?per_page=100&page={page}"))?;
-            let items = v.as_array().cloned().unwrap_or_default();
+            let items = v.as_array().context("Invalid Gitee comments response")?;
             out.extend(
                 items
                     .iter()
@@ -260,7 +277,7 @@ impl Gitee {
                     .map(|c| {
                         (
                             s(c, "path"),
-                            s(c, "body"),
+                            s(c, "body").replace("\r\n", "\n"),
                             s(c, "html_url"),
                             c["id"].as_u64().unwrap_or_default(),
                         )
@@ -448,25 +465,46 @@ impl Forge for Gitee {
             .collect())
     }
 
-    fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)> {
+    fn review_endpoint(&self) -> Option<&str> {
+        Some(&self.api.base)
+    }
+
+    fn multipart(&self) -> bool {
+        true
+    }
+
+    fn owns_approval(&self, id: u64) -> bool {
+        id == APPROVAL_ID
+    }
+
+    fn post_parts(
+        &self,
+        pr: &Pr,
+        review: &Value,
+        writer: &mut super::parts::Writer<'_>,
+    ) -> Result<(String, u64)> {
+        ensure!(
+            review["commit_id"] == pr.head && !pr.head.is_empty(),
+            "Gitee review commit mismatch"
+        );
         let pull = Self::pull(&pr.repo, pr.number);
         let path = format!("{pull}/comments");
-        // Approve first: if it fails nothing has been posted yet, so the engine's retry does not duplicate comments.
-        let approve = review["event"] == "APPROVE";
-        // A retry after a later step failed finds the approval already given and does not send it again.
-        if approve && self.list_reviews(pr)?.is_empty() {
-            self.api
-                .send("POST", &format!("{pull}/review"), &json!({}))?;
-        }
-        let posted = self.post_comments(pr, review, &path);
-        if approve {
-            // the approval stands even if the comments never get through: say so instead of a plain failure
-            let (url, _) = posted.map_err(|e| {
-                e.context(
-                    "the pull request is already approved on Gitee (this cannot be withdrawn), but posting the review comments failed",
-                )
-            })?;
-            return Ok((url, APPROVAL_ID));
+        let vote = if review["event"] == "APPROVE" {
+            let existing = self.list_reviews(pr)?.first().map(|(id, _)| *id);
+            Some(writer.vote(existing, || {
+                self.api
+                    .send("POST", &format!("{pull}/review"), &json!({}))?;
+                Ok(APPROVAL_ID)
+            })?)
+        } else {
+            None
+        };
+        let posted = self.post_comments(pr, review, &path, writer);
+        if let Some(id) = vote {
+            let (url, _) = posted.context(
+                "the pull request is already approved on Gitee (this cannot be withdrawn), but posting the review comments failed",
+            )?;
+            return Ok((url, id));
         }
         posted
     }
@@ -474,9 +512,19 @@ impl Forge for Gitee {
     fn list_reviews(&self, pr: &Pr) -> Result<Vec<(u64, String)>> {
         let me = self.me()?;
         let d = self.api.get(&Self::pull(&pr.repo, pr.number))?;
-        let mine = d["assignees"].as_array().into_iter().flatten().any(|a| {
-            a["login"].as_str() == Some(me.as_str()) && a["accept"].as_bool() == Some(true)
-        });
+        let assignees = d["assignees"]
+            .as_array()
+            .context("Missing Gitee review state")?;
+        let mine = assignees
+            .iter()
+            .find(|a| a["login"].as_str() == Some(me.as_str()))
+            .map(|a| {
+                a["accept"]
+                    .as_bool()
+                    .context("Unknown Gitee approval state")
+            })
+            .transpose()?
+            .unwrap_or(false);
         Ok(if mine {
             vec![(APPROVAL_ID, "APPROVED".into())]
         } else {
@@ -643,6 +691,53 @@ mod tests {
         let id = g.progress_comment(&pr, None, "reviewing").unwrap();
         assert_eq!(id, Some(77));
         g.progress_comment(&pr, id, "done").unwrap();
+    }
+
+    #[test]
+    fn delayed_inline_receipt_is_bound_to_the_file_and_author() {
+        use crate::forge::parts::{Progress, Writer};
+        let body = "nit\n\n<!-- Nod c0ffee -->\n<!-- nod-review v1 id=run42 part=line-0 -->";
+        let file = |login: &str, path: &str| json!({"id":18,"user":{"login":login},"path":path,"body":body});
+        let get = "GET /api/v5/repos/o/r/pulls/5/comments";
+        let post = "POST /api/v5/repos/o/r/pulls/5/comments";
+        let f=fake::serve(vec![
+            ("GET /api/v5/user",200,json!({"login":"me"}).to_string()),
+            ("GET /api/v5/repos/o/r/pulls/5/files",200,
+                json!([{"filename":"a.py","status":"modified","patch":{"diff":"@@ -0,0 +1,2 @@\n+x\n+y\n"}}]).to_string()),
+            (get,200,"[]".into()),
+            (post,502,"{}".into()),
+            (get,200,json!([file("other","a.py"),file("me","b.py")]).to_string()),
+            (get,200,json!([file("me","a.py")]).to_string()),
+            (post,201,json!({"id":19}).to_string()),
+        ]);
+        let g = Gitee::new(&f.url, "tok");
+        let pr=g.to_pr("o/r",&json!({"number":5,"head":{"sha":"c0ffee"},"user":{"login":"alice"},"state":"open"})).unwrap();
+        let review = json!({"commit_id":"c0ffee","event":"COMMENT","body":"see notes",
+            "comments":[{"path":"a.py","line":2,"body":"nit"}]});
+        let mut progress = Progress::new(&pr, &review);
+        let mut deliver = || {
+            g.post_parts(
+                &pr,
+                &review,
+                &mut Writer {
+                    id: "run42",
+                    progress: progress.clone(),
+                    check: &|_| Ok(()),
+                    save: &mut |p| {
+                        progress = p.clone();
+                        Ok(())
+                    },
+                },
+            )
+        };
+        assert!(deliver().is_err());
+        assert!(deliver().is_err());
+        assert_eq!(deliver().unwrap().1, 19);
+        let seen = f.seen.lock().unwrap();
+        let writes: Vec<_> = seen.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].body.contains("part=line-0"));
+        assert!(writes[1].body.contains("part=summary"));
     }
 
     #[test]

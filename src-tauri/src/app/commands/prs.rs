@@ -1,6 +1,7 @@
 //! Acting on pull requests from the window: approve or withdraw by hand, review one by hand, a dry run.
 
 use crate::config;
+use crate::engine::linked::{self, LinkedPreview};
 use crate::record::Entry;
 use crate::supervisor;
 use crate::{util, worker};
@@ -37,6 +38,25 @@ pub(crate) fn withdraw_approval(account: String, key: String) -> Result<(), Stri
     hand_to_worker(&account, &format!("withdraw {key}"))
 }
 
+#[tauri::command]
+pub(crate) fn resolve_delivery(
+    account: String,
+    key: String,
+    id: String,
+    resume: bool,
+) -> Result<(), String> {
+    if key.is_empty()
+        || key.chars().any(|c| c.is_whitespace() || c.is_control())
+        || crate::forge::split_key(&key).is_err()
+        || id.len() != 32
+        || !id.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("bad PR or delivery ID".into());
+    }
+    let action = if resume { "resume" } else { "handled" };
+    hand_to_worker(&account, &format!("delivery {key} {id} {action}"))
+}
+
 /// One request for the account's worker (see `Daemon::take_approvals`), and wake it.
 pub(crate) fn hand_to_worker(account: &str, line: &str) -> Result<(), String> {
     crate::db::hand_over(
@@ -68,6 +88,19 @@ pub(crate) async fn track_pr(
     }
     let (acc, r, n) = crate::forge::resolve(&routing, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
+    if crate::db::open()
+        .and_then(|c| crate::db::review(&c, &acc.id, &key))
+        .and_then(|row| row.map(|s| crate::record::parse_entry(&s)).transpose())
+        .map_err(|e| e.to_string())?
+        .is_some_and(|e| e.linked.is_some())
+    {
+        return Err(if c.language == "en" {
+            "Review the linked group again or release it first."
+        } else {
+            "请在评审详情中复审整组或先解除联审。"
+        }
+        .into());
+    }
     let (cc, mut acc2, r2) = (c.clone(), acc.clone(), r.clone());
     let zh = c.language != "en";
     let msg = move |z: &str, e: &str| if zh { z.to_string() } else { e.to_string() };
@@ -165,4 +198,95 @@ pub(crate) async fn dry_run(pr: String) -> Result<Value, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Preview and submission both resolve the saved account and re-fetch
+/// members. The client cannot supply a plan, identity or authoritative SHA.
+#[tauri::command]
+pub(crate) async fn linked_review(
+    account: String,
+    links: Vec<String>,
+    fields: Vec<String>,
+    version: String,
+) -> Result<LinkedPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<LinkedPreview> {
+        let mut c = crate::vault::load()?;
+        let acc = c
+            .accounts()
+            .into_iter()
+            .find(|a| a.enabled && a.id == account)
+            .ok_or_else(|| anyhow::anyhow!("Account unavailable"))?;
+        c.forges = vec![acc.clone()];
+        c.validate_account(&acc)?;
+        let forge = crate::forge::make(&acc, &c)?;
+        let mut p = linked::preview(
+            &c,
+            &account,
+            forge.as_ref(),
+            &crate::db::open()?,
+            &links,
+            fields,
+        )?;
+        if !version.is_empty() && p.issues.is_empty() {
+            if p.version != version {
+                p.issues.push(
+                    if c.language == "en" {
+                        "The preview changed. Check it before starting."
+                    } else {
+                        "预览版本已变化，请核对后再启动。"
+                    }
+                    .into(),
+                );
+            } else {
+                p.ticket = uuid::Uuid::new_v4().to_string();
+                let request = linked::Request {
+                    id: p.ticket.clone(),
+                    plan: p.plan.clone(),
+                    release: false,
+                };
+                crate::db::hand_over(
+                    &crate::db::path(),
+                    &account,
+                    crate::db::kind::LINKED,
+                    &[serde_json::to_string(&request)?],
+                )?;
+            }
+        }
+        Ok(p)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn linked_receipt(ticket: String) -> Option<String> {
+    uuid::Uuid::parse_str(&ticket).ok()?;
+    crate::db::value(&format!("linked/{ticket}"))
+}
+
+#[tauri::command]
+pub(crate) fn release_linked(account: String, key: String, id: String) -> Result<String, String> {
+    let run = || -> anyhow::Result<String> {
+        let row = crate::db::review(&crate::db::open()?, &account, &key)?
+            .ok_or_else(|| anyhow::anyhow!("Review unavailable"))?;
+        let group = crate::record::parse_entry(&row)?
+            .linked
+            .filter(|g| g.id == id && g.plan.account == account)
+            .ok_or_else(|| anyhow::anyhow!("Group changed"))?;
+        let request = linked::Request {
+            id: id.clone(),
+            plan: group.plan,
+            release: true,
+        };
+        crate::db::remove_value(&format!("linked/{id}"))?;
+        crate::db::hand_over(
+            &crate::db::path(),
+            &account,
+            crate::db::kind::LINKED,
+            &[serde_json::to_string(&request)?],
+        )?;
+        Ok(id)
+    };
+    run().map_err(|e| e.to_string())
 }

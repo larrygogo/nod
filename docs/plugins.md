@@ -47,7 +47,7 @@ required = true
 placeholder = "~/notifications.jsonl"
 help = ""
 
-[capabilities]                 # review engines only
+[capabilities]                 # example for a review engine
 repo_access = "full"           # "full": reads the checkout; "diff": only gets the diff
 isolation = "weak"             # "strong" only if the engine runs in a read-only OS sandbox
 ```
@@ -124,6 +124,37 @@ the account's `url` and `token` (the token comes from the system keychain).
 | `forge.dismissReview` | `{pr, id, message}` | anything — withdraws Nod's own approval |
 | `forge.remote` | `{repo}` | `{url, header?}` — HTTPS clone URL and an optional auth header for git |
 | `forge.headRef` | `{number}` | the ref holding the PR head, e.g. `"refs/pull/12/head"` |
+
+### Recovering code-host reviews
+
+Nod records a delivery before submitting it. A plugin with no delivery capabilities keeps the original
+`forge.postReview` payload and receives no additional RPCs. If the call fails after a possible write,
+Nod holds the request for manual review. An empty result or a plugin error never authorizes a duplicate.
+Keep the account URL stable and use a separate account ID for each instance.
+
+For a host that publishes the whole review in one request, set `lookup_receipt = true` in
+`[capabilities]`. Preserve the final HTML comment in the review body. Implement
+`forge.lookupReceipt({pr, login, marker})` and return an array of remote reviews for this PR, checking
+all pages. Each entry includes `repo`, `number`, `commit_id`, `user.login`, `body`, `state`
+(`APPROVED` or `COMMENTED`), a positive numeric `id` and `html_url`. Return the host's original values.
+Nod accepts one matching receipt and checks the recorded event.
+
+For hosts with separate votes and comments, set `review_parts = true` in `[capabilities]`.
+This selects the following methods for new submissions. The plugin must check the exact PR and commit
+before every write and preserve the body markers. Keep `lookup_receipt` enabled during migration if
+the account also has pending atomic reviews.
+
+| Method | Params | Result |
+|---|---|---|
+| `forge.lookupParts` | `{pr, login, delivery_id}` | `{repo, number, commit_id, login, approval_id, notes}` |
+| `forge.postPart` | `{pr, delivery_id, part}` | `{id, url}` for one accepted write |
+
+Return a positive numeric `approval_id` for the account's current approval, or `null` only when the host
+confirms there is none. Each note includes a positive numeric `id`, `url`, `commit_id`, `user.login` and
+`body`. Inline notes include `path` and `line`. Omit `path` on the summary. Report lookup failures as RPC
+errors. The three forms of `part` are `{kind:"approval"}`, `{kind:"inline",index,path,line,side:"RIGHT",body}`
+and `{kind:"summary",body}`. Use `delivery_id`, `kind` and the zero-based inline index as an idempotency key
+when supported. Approval IDs must identify a specific vote so `forge.dismissReview` can reject stale IDs.
 
 ## Writing a built-in plugin
 

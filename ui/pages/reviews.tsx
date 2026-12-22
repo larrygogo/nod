@@ -8,6 +8,8 @@ import { ago, cacheLabel, duration, t, type Key } from "../i18n";
 import { Button, cleanRepo, Dialog, Empty, InfoTip, Note, TextInput, errText } from "../ui";
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
+import { FindingFeedback } from "../components/finding-feedback";
+import { LinkedDialog, LinkedPanel } from "../components/linked-review";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
 
@@ -21,6 +23,34 @@ export function clock(ts: number): string {
 // "needs" is the overview's "N more": open PRs that wait on you; not a tab, a removable bar above the list
 
 type Filter = "all" | "approved" | "commented" | "active" | "failed" | "needs";
+const taskRoles: Record<string, Key> = {
+  quality: "qa.task",
+  plan: "rv.plan", lead: "rv.lead", module: "rv.module", bugs: "rv.bugs",
+  verify: "rv.verify", contract: "rv.contract", second: "rv.second",
+};
+const taskStates: Record<string, Key> = {
+  running: "rv.running_task", succeeded: "rv.finished_task", waiting: "rv.waiting_task",
+  failed: "rv.failed_task", cancelled: "rv.cancelled_task", partial: "rv.partial_task", interrupted: "rv.interrupted_task",
+};
+
+function TaskList({ execution }: { execution: Row["execution"] }) {
+  if (!execution?.tasks?.length) return null;
+  return <details class="review-tasks" open={execution.active}>
+    <summary>{t("rv.task_details", { n: execution.tasks.length })}</summary>
+    {execution.tasks.map((task) => {
+      const [pass, id] = task.task.split("/");
+      const [role, index] = id.split("_");
+      const name = taskRoles[role] ? t(taskRoles[role]) : role;
+      const state = taskStates[task.state] ? t(taskStates[task.state]) : task.state;
+      return <div class="review-task small" key={task.task + "/" + task.attempt}>
+        <span>{pass === "discussion" && t("rv.discussion_task")}{name}{index !== undefined && ` #${Number(index) + 1}`}</span>
+        <span class="muted ellipsis" title={task.model}>{[task.engine, task.model].filter(Boolean).join(" · ")}</span>
+        <span>{t("rv.requests", { n: task.requests })}</span>
+        <span>{state}</span>
+      </div>;
+    })}
+  </details>;
+}
 const match: Record<Filter, (r: Row) => boolean> = {
   all: () => true,
   approved: isApproved,
@@ -55,7 +85,7 @@ export function ReviewsPage() {
   // a PR just sent for review by hand: opened as soon as its row is there (it may take a poll to appear)
   const [want, setWant] = useState<string | null>(null);
   useEffect(() => {
-    const r = want && ov.rows.find((x) => x.key === want);
+    const r = want && ov.rows.find((x) => x.key === want || `${x.account}/${x.key}` === want);
     if (r) {
       setWant(null); setQ(""); setFilter("all"); setEngineFilter(null); go("reviews", `${r.account}/${r.key}`);
       // it may sit far down the list
@@ -207,6 +237,7 @@ function FindingItems({ findings }: { findings: Row["findings"] }) {
             {/* a long path is cut from the left, so the file name and line stay in view */}
             {f.path && <div class="find-path mono small muted" title={`${f.path}${f.line ? `:${f.line}` : ""}`}>
               <bdi>{f.path}{f.line ? `:${f.line}` : ""}</bdi></div>}
+            {f.feedback && <FindingFeedback key={f.feedback.run + f.feedback.issue} value={f.feedback} title={f.title} />}
           </div>
         </li>
       ))}
@@ -256,7 +287,9 @@ function RoundTrend({ rounds }: { rounds: Round[] }) {
 function roundOutcome(x: Round): { text: string; tone: string } {
   if (x.error) return { text: (x.tries ?? 1) > 1 ? t("rd.failed_n", { n: x.tries! }) : t("rd.failed"), tone: "bad" };
   if (x.event === "APPROVE") {
-    return x.withdrawn ? { text: t("rd.withdrawn"), tone: "muted" } : { text: t(x.direct ? "rd.direct" : "rd.approved"), tone: "good" };
+    if (x.withdrawn) return { text: t("rd.withdrawn"), tone: "muted" };
+    if (x.comments_pending) return { text: t("rd.comments_pending"), tone: "warn" };
+    return { text: t(x.direct ? "rd.direct" : "rd.approved"), tone: "good" };
   }
   if (x.event === "COMMENT") return { text: t("rd.commented"), tone: "warn" };
   if (x.comment_url) return { text: t("rd.commented_waiting"), tone: "warn" };
@@ -267,24 +300,39 @@ const LIST_W = { def: 376, min: 340, store: "reviews.listW" };
 // the right side keeps at least 420 px: the overview (week chart, engine cards) is drawn for that
 const HOME_MIN = 420;
 const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6), window.innerWidth - HOME_MIN));
-const clampW = (w: number) => Math.round(Math.min(maxListW(), Math.max(LIST_W.min, w)));
 
 /** The review list's width: dragged by the sash, kept between visits. */
 function useListWidth() {
-  const [w, setW] = useState(() => {
-    try { const v = Number(localStorage.getItem(LIST_W.store)); return v > 0 ? clampW(v) : LIST_W.def; } catch { return LIST_W.def; }
+  const [preferred, setPreferred] = useState(() => {
+    try { const v = Number(localStorage.getItem(LIST_W.store)); return v > 0 ? v : LIST_W.def; } catch { return LIST_W.def; }
   });
-  const save = (v: number) => { const c = clampW(v); setW(c); try { localStorage.setItem(LIST_W.store, String(c)); } catch { /* not kept */ } };
-  return { w, set: (v: number) => setW(clampW(v)), save };
+  // Keep the preferred width so it comes back when the window grows again.
+  const [max, setMax] = useState(maxListW);
+  useEffect(() => {
+    const resize = () => setMax(maxListW());
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const clamp = (w: number) => Math.round(Math.min(max, Math.max(LIST_W.min, w)));
+  const set = (v: number) => {
+    const width = clamp(v);
+    setPreferred(width);
+    return width;
+  };
+  const save = (v: number) => {
+    const width = set(v);
+    try { localStorage.setItem(LIST_W.store, String(width)); } catch { /* not kept */ }
+  };
+  return { w: clamp(preferred), max, set, save };
 }
 
 /** The draggable edge between the list and the review: drag, arrow keys, or double-click to reset. */
-function Sash({ w, set, save }: { w: number; set: (v: number) => void; save: (v: number) => void }) {
+function Sash({ w, max, set, save }: ReturnType<typeof useListWidth>) {
   const [drag, setDrag] = useState(false);
   const start = useRef({ x: 0, w: 0, last: 0 });
   return (
     <div class={`sash${drag ? " dragging" : ""}`} role="separator" aria-orientation="vertical" tabIndex={0}
-      aria-valuenow={w} aria-valuemin={LIST_W.min} aria-valuemax={maxListW()} title={t("rv.sash")}
+      aria-valuenow={w} aria-valuemin={LIST_W.min} aria-valuemax={max} title={t("rv.sash")}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
@@ -294,9 +342,7 @@ function Sash({ w, set, save }: { w: number; set: (v: number) => void; save: (v:
       }}
       onPointerMove={(e) => {
         if (!drag) return;
-        const v = clampW(start.current.w + e.clientX - start.current.x);
-        start.current.last = v;
-        set(v);
+        start.current.last = set(start.current.w + e.clientX - start.current.x);
       }}
       onPointerUp={() => { if (drag) { setDrag(false); save(start.current.last); } }}
       onPointerCancel={() => { if (drag) { setDrag(false); save(start.current.last); } }}
@@ -480,15 +526,26 @@ export function Detail({ r }: { r: Row }) {
   const unreviewed = r.status === "failed" || waiting;
   const checkEngine = <Button small onClick={() => go("plugins", `__plugin:engine:${r.engine}`)}>{t("rv.check_engine")}</Button>;
   const [confirm, setConfirm] = useState<"" | "approve" | "withdraw">("");
+  const [delivery, setDelivery] = useState<{ id: string; resume: boolean } | null>(null);
+  const selectedDelivery = r.delivery_checks.find((x) => x.id === delivery?.id);
+  const resolveDelivery = async () => {
+    if (!delivery || !selectedDelivery) return;
+    setDelivery(null);
+    try {
+      await api.resolveDelivery(r.account, r.key, selectedDelivery.id, delivery.resume);
+      toast(t("rv.delivery_queued"));
+      later();
+    } catch (e) { toast(errText(e), "bad"); }
+  };
   const [picking, setPicking] = useState(false);
   const [sent, setSent] = useState(false);
-  useEffect(() => { setConfirm(""); setSent(false); }, [r.key, r.head, r.status]);
+  useEffect(() => { setConfirm(""); setSent(false); setDelivery(null); }, [r.account, r.key, r.head, r.status]);
   const later = () => [800, 2500, 6000].forEach((ms) => setTimeout(refresh, ms));
   const open = r.pr_state !== "merged" && r.pr_state !== "closed";
   const canWithdraw = open && r.my_approvals;
   const canApprove = !!r.head && open && r.pr_state !== "draft"
     && r.status !== "direct_approved" && !(r.event === "APPROVE" && r.status === "posted");
-  const canAgain = open && r.pr_state !== "draft" && !["queued", "reviewing"].includes(r.status);
+  const canAgain = !r.linked && open && r.pr_state !== "draft" && !["queued", "reviewing"].includes(r.status);
   const again = async () => {
     try { await api.track(r.key, true, "", "", r.account); toast(t("rv.again_started")); later(); }
     catch (e) { toast(errText(e), "bad"); }
@@ -548,6 +605,14 @@ export function Detail({ r }: { r: Row }) {
             </span>
           )}
           {r.engine && <span class="meta-item detail-src" title={pname(r.engine)}><span class="sep">·</span><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span>}
+          {r.execution && (
+            <span class="meta-item" title={t("rv.request_help", { attempts: r.execution.attempts, interrupted: r.execution.interrupted })}>
+              <span class="sep">·</span>
+              {t("rv.requests", { n: r.execution.limit ? `${r.execution.requests}/${r.execution.limit}` : r.execution.requests })}
+              {r.execution.attempts > 1 && <> · {t("rv.attempts", { n: r.execution.attempts })}</>}
+              {r.execution.active && <> · {t("rv.deadline", { time: clock(r.execution.deadline) })}</>}
+            </span>
+          )}
           <span class="meta-item"><span class="sep">·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span></span>
           {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
         </div>
@@ -563,11 +628,30 @@ export function Detail({ r }: { r: Row }) {
           <p>{t(confirm === "approve" ? "rv.approve_body" : "rv.withdraw_body", { sha: r.sha, key: r.key })}</p>
         </Dialog>
       )}
+      {r.linked && <LinkedPanel key={r.linked.id} row={r} />}
+      {r.delivery_checks.map((item) => (
+        <Note key={item.id} tone="warn">
+          <p>{t("rv.delivery_attention", { sha: item.head.slice(0, 8), event: item.event })}</p>
+          <Button small icon="refresh" onClick={() => setDelivery({ id: item.id, resume: true })}>{t("rv.delivery_resume")}</Button>{" "}
+          <Button small kind="quiet" onClick={() => setDelivery({ id: item.id, resume: false })}>{t("rv.delivery_handled")}</Button>
+        </Note>
+      ))}
+      {delivery && selectedDelivery && (
+        <Dialog title={t(delivery.resume ? "rv.delivery_resume" : "rv.delivery_handled")} onClose={() => setDelivery(null)}
+          footer={<>
+            <Button kind="quiet" onClick={() => setDelivery(null)}>{t("btn.cancel")}</Button>
+            <Button kind="primary" onClick={resolveDelivery}>{t(delivery.resume ? "rv.delivery_resume" : "rv.delivery_handled")}</Button>
+          </>}>
+          <p>{t(delivery.resume ? "rv.delivery_resume_body" : "rv.delivery_handled_body", { sha: selectedDelivery.head.slice(0, 8), key: r.key })}</p>
+        </Dialog>
+      )}
       {r.status === "posted" && r.event === "COMMENT" && r.earlier_approved && <Note>{t("rv.still_approved", { sha: r.sha })}</Note>}
       {r.status === "closed" && !r.event && r.summary && (
         <Note>{t(r.commented ? "rv.closed_commented" : r.earlier_approved ? "rv.not_posted_earlier" : "rv.not_posted", { sha: r.sha })}</Note>
       )}
       {r.action_msg && !r.direct_busy && <Note tone="warn">{r.action_msg}</Note>}
+      <TaskList execution={r.execution} />
+      {r.checks?.map((check, i) => <Note key={i}>{check}</Note>)}
       {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
       {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
       {r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
@@ -688,6 +772,7 @@ function AgainWithDialog({ r, onClose }: { r: Row; onClose: (sent: boolean) => v
 
 /** `onClose(k)`: closed after starting a review of `k`, which the page then opens. */
 function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
+  const [linked,setLinked] = useState(false);
   const { loaded } = useStore();
   const accounts = loaded.config.forges;
   const [pr, setPr] = useState("");
@@ -697,6 +782,7 @@ function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
   const [choice, setChoice] = useState<EngineChoice>({ engine: "", model: "" });
   const [choosing, setChoosing] = useState(false);
   const key = recognizePr(pr, accounts);
+  if (linked) return <LinkedDialog initial={pr} onBack={() => setLinked(false)} onClose={onClose} />;
   const review = async () => {
     if (!key || running || started) return;
     setRunning(true); setMsg(null);
@@ -708,6 +794,7 @@ function HandDialog({ onClose }: { onClose: (started?: string) => void }) {
     // closing it (×, Esc, outside) opens nothing: only "Open this review" does
     <Dialog title={t("hand.title")} onClose={() => onClose()}>
       <p class="muted">{t("hand.intro")}</p>
+      <button class="link small" disabled={running||!!started} onClick={() => setLinked(true)}>{t("link.title")}</button>
       <div onKeyDown={(e) => { if (e.key === "Enter") review(); }}>
         <TextInput value={pr} onInput={(v) => { setPr(v); setStarted(null); setMsg(null); }}
           placeholder={accounts?.find(a => a.enabled)?.kind === "gitlab" ? "group/project!123" : "https://github.com/owner/repo/pull/123"} mono autoFocus />

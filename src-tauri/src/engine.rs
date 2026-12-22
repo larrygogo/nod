@@ -24,6 +24,13 @@ use crate::reviewer::Reviewer;
 use crate::util::{self, now, truncate};
 use crate::{error, info, paths, warn};
 
+mod delivery;
+pub(crate) mod linked;
+mod tasks;
+mod team;
+use delivery::Stage;
+pub(crate) use team::preview_rules;
+
 /// An account's PRs, kept in memory and written to the database. Long operations (GitHub, Claude) never hold the
 /// lock.
 pub struct Store {
@@ -33,9 +40,34 @@ pub struct Store {
     saved: Mutex<HashMap<String, String>>,
     data: Mutex<StateData>,
     pr_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    linked_delivery: Mutex<()>,
 }
 
 impl Store {
+    /// Commit the PR snapshot and its task or delivery changes together. Do not hold locks during HTTP.
+    fn entry_tx<T>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>, &mut Entry) -> Result<T>,
+    ) -> Result<T> {
+        let mut data = self.lock();
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            crate::db::review(&tx, &self.account, key)?.as_ref() == saved.get(key),
+            "review record changed in another worker"
+        );
+        let mut e = data.prs.get(key).cloned().unwrap_or_default();
+        let value = f(&tx, &mut e)?;
+        let text = serde_json::to_string(&e)?;
+        crate::db::write_prs_in(&tx, &self.account, &[(key, &text)], &[])?;
+        tx.commit()?;
+        saved.insert(key.into(), text);
+        data.prs.insert(key.into(), e);
+        Ok(value)
+    }
+
     /// The PRs of `account` in the database at `db` (the app's when `None`).
     pub fn open(db: Option<PathBuf>, account: &str) -> Result<Store> {
         let conn = crate::db::connect(&db.unwrap_or_else(crate::db::path))?;
@@ -54,6 +86,7 @@ impl Store {
             saved: Mutex::new(saved),
             data: Mutex::new(StateData { prs }),
             pr_locks: Mutex::new(HashMap::new()),
+            linked_delivery: Mutex::new(()),
         })
     }
 
@@ -108,7 +141,17 @@ impl Store {
     }
 
     pub(crate) fn run_key(&self, key: &str, sha: &str) -> String {
-        format!("{}:{}:{key}:{sha}", self.account.len(), self.account)
+        let data = self.lock();
+        let run_id = data.prs.get(key).map_or("", |e| e.run_id.as_str());
+        self.run_key_for(key, sha, run_id)
+    }
+
+    pub(crate) fn run_key_for(&self, key: &str, sha: &str, run_id: &str) -> String {
+        format!(
+            "{}:{}:{key}:{sha}:{run_id}",
+            self.account.len(),
+            self.account
+        )
     }
 
     pub(crate) fn try_save(&self) -> Result<()> {
@@ -134,7 +177,19 @@ impl Store {
             return Ok(());
         }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        crate::db::write_prs(&mut conn, &self.account, &changed, &removed)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for key in changed
+            .iter()
+            .map(|(k, _)| *k)
+            .chain(removed.iter().copied())
+        {
+            anyhow::ensure!(
+                crate::db::review(&tx, &self.account, key)?.as_ref() == saved.get(key),
+                "review record changed in another worker"
+            );
+        }
+        crate::db::write_prs_in(&tx, &self.account, &changed, &removed)?;
+        tx.commit()?;
         *saved = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
         Ok(())
     }
@@ -339,7 +394,7 @@ impl Engine {
             .rounds
             .iter()
             .rev()
-            .find(|r| r.sha == pr.head && r.error.is_none())
+            .find(|r| r.sha == pr.head && r.error.is_none() && r.run_id == e.run_id)
         else {
             return Ok(false);
         };
@@ -388,6 +443,9 @@ impl Engine {
         }
         let mut todo = vec![];
         for (key, (r, n)) in cands {
+            if self.store.get(&key).is_some_and(|e| e.linked.is_some()) {
+                continue;
+            }
             if !self.allowed(&r) {
                 continue;
             }
@@ -446,21 +504,24 @@ impl Engine {
                 }
             }
             if same && e.status == "reviewing" {
-                // A previous process died mid-review; retry once it has clearly timed out (the limit once per engine
-                // switched on: each may run after the one before timed out)
-                let units: usize = self
-                    .cfg
-                    .enabled_engines()
-                    .iter()
-                    .map(|e| crate::reviewer::draw::pool_of(&self.cfg, e).len())
-                    .sum();
-                // an engine picked by hand for this commit runs too, switched on or not, with its whole pool plus the
-                // picked model (which may sit outside the pool); counting it twice only waits a little longer
-                let picked = e.pick.as_ref().filter(|p| p.sha == pr.head).map_or(0, |p| {
-                    crate::reviewer::draw::pool_of(&self.cfg, &p.engine).len() + 1
+                // A crashed review may be reclaimed after its deadline and a cleanup grace period.
+                // Legacy entries without a run used a separate timeout for each model.
+                let deadline = self.store.run_deadline(&e.run_id)?.unwrap_or_else(|| {
+                    let units: usize = self
+                        .cfg
+                        .enabled_engines()
+                        .iter()
+                        .map(|e| crate::reviewer::draw::pool_of(&self.cfg, e).len())
+                        .sum();
+                    // an engine picked by hand for this commit runs too, switched on or not, with its whole pool plus the
+                    // picked model (which may sit outside the pool); counting it twice only waits a little longer
+                    let picked = e.pick.as_ref().filter(|p| p.sha == pr.head).map_or(0, |p| {
+                        crate::reviewer::draw::pool_of(&self.cfg, &p.engine).len() + 1
+                    });
+                    let runs = (units + picked).max(1) as f64;
+                    e.started_at + runs * self.cfg.review.timeout_min * 60.0
                 });
-                let runs = (units + picked).max(1) as f64;
-                if now() - e.started_at < (runs * self.cfg.review.timeout_min + 10.0) * 60.0 {
+                if now() < deadline + 600.0 {
                     continue;
                 }
             } else if same && (DONE_FOR_SHA.contains(&e.status.as_str()) || e.waiting()) {
@@ -488,33 +549,21 @@ impl Engine {
     pub(crate) fn start_review(&self, pr: &Pr, from_queue: bool) -> bool {
         let started_at = std::time::Instant::now();
         let key = pr.key();
-        let mut scoped = pr.clone();
-        scoped.run_key = Some(self.store.run_key(&key, &pr.head));
-        let pr = &scoped;
-        let attempts = self.store.with(&key, |e| {
-            if from_queue && (e.status != "queued" || !e.matches_pr(pr)) {
-                return None;
+        let (run, attempts) = match self.claim_run(pr, from_queue) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return false,
+            Err(err) => {
+                error!("{key}: could not persist review start: {err:#}");
+                return false;
             }
-            if !e.matches_pr(pr) || e.status == "stale" {
-                e.reset_for_rereview();
-            }
-            e.select_revision(pr);
-            e.title = pr.title.clone();
-            e.url = pr.url.clone();
-            e.author = pr.author.clone();
-            e.attempts += 1;
-            e.status = "reviewing".into();
-            e.started_at = now();
-            Some(e.attempts)
-        });
-        let Some(attempts) = attempts else {
-            return false;
         };
-        self.store.save();
+        let mut scoped = pr.clone();
+        scoped.run_key = Some(self.store.run_key_for(&key, &pr.head, &run.id));
+        let pr = &scoped;
         if from_queue {
             self.refresh(&key, None, false);
             if !self.store.with(&key, |e| {
-                e.status == "reviewing" && e.matches_pr(pr) && !e.aborted
+                e.status == "reviewing" && e.run_id == run.id && e.matches_pr(pr) && !e.aborted
             }) {
                 return false;
             }
@@ -529,11 +578,13 @@ impl Engine {
                 "timeout_min": self.cfg.review.timeout_min
             })
         });
-        let comment = self.start_progress(pr).unwrap_or_else(|err| {
-            warn!("{key}: could not announce review: {err}");
-            None
+        let comment = run.time_left().ok().and_then(|_| {
+            self.start_progress(pr).unwrap_or_else(|err| {
+                warn!("{key}: could not announce review: {err}");
+                None
+            })
         });
-        self.run_review(pr, attempts);
+        self.run_review(pr, attempts, &run);
         if let Some(id) = comment {
             if let Err(err) = self.finish_progress(pr, Some(id)) {
                 warn!("{key}: could not update review progress: {err}");
@@ -549,7 +600,11 @@ impl Engine {
     }
 
     fn start_progress(&self, pr: &Pr) -> Result<Option<u64>> {
-        if !self.cfg.review.progress_comment
+        if self
+            .store
+            .get(&pr.key())
+            .is_some_and(|e| e.linked.is_some())
+            || !self.cfg.review.progress_comment
             || self.cfg.dry_run
             || pr.state != "open"
             || pr.draft
@@ -643,63 +698,97 @@ impl Engine {
         self.finish_progress(&pr, None)
     }
 
-    fn run_review(&self, pr: &Pr, attempts: u32) {
+    fn run_review(&self, pr: &Pr, attempts: u32, run: &tasks::Run) {
+        let run_id = run.id.as_str();
         let key = pr.key();
-        let aborted = || self.store.get(&key).is_some_and(|e| e.aborted);
+        let tracking_key = pr.tracking_key();
+        let _scope = util::track_in_process(&tracking_key);
+        let aborted = || {
+            util::stop_requested(&tracking_key)
+                || self
+                    .store
+                    .get(&key)
+                    .is_none_or(|e| e.aborted || e.run_id != run_id)
+        };
         let mut wt = None;
         // Engine runs that gave no verdict (the first engine, when the fallback took over): each leaves a round.
         let mut failed: Vec<crate::reviewer::Failed> = Vec::new();
         // the commit this review built on, when it looked only at what changed since
         let mut since: Option<String> = None;
         let mut merge_base = String::new();
+        let mut linked_facts = Vec::new();
         let result: Result<Verdict> = (|| {
+            if aborted() {
+                anyhow::bail!("aborted");
+            }
+            run.time_left()?;
             // a newer commit of a PR reviewed before: when the change since then is small, the engine looks at that
             // and checks the earlier findings, instead of reading the whole PR again
-            let before = self
-                .store
-                .get(&key)
-                .and_then(|e| e.reviewed_before(&pr.head).cloned());
+            let entry = self.store.get(&key).unwrap_or_default();
+            if let Some(group) = &entry.linked {
+                self.linked_checkout(group)
+                    .map_err(review::CoverageFailure::from)?;
+            }
+            let before = entry.reviewed_before(&pr.head);
             let checkout_started = std::time::Instant::now();
             let (w, ctx) = self.reviewer.checkout(
                 pr,
-                before.as_ref().filter(|r| r.base_ref == pr.base).map(|r| {
-                    crate::reviewer::ReviewPoint {
+                before
+                    .filter(|_| {
+                        entry.linked.is_none()
+                            && !self.cfg.review.required_checks(&pr.repo, &self.me)
+                            && !self
+                                .cfg
+                                .review
+                                .quality_for(&pr.repo)
+                                .is_some_and(|q| q.formal())
+                            && self.cfg.review.orchestration.callers != crate::config::Callers::On
+                            && !self.cfg.review.orchestration.deletion_checks
+                    })
+                    .filter(|r| r.base_ref == pr.base)
+                    .map(|r| crate::reviewer::ReviewPoint {
                         head: &r.sha,
                         merge_base: &r.merge_base,
-                    }
-                }),
+                    }),
             )?;
             wt = Some(w.clone());
+            if let Some(g) = &entry.linked {
+                linked_facts = linked::evidence(g, &ctx);
+            }
             merge_base = std::fs::read_to_string(ctx.join("merge_base.txt"))
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
-            let history = before
-                .as_ref()
-                // Older rounds have findings but no target checkpoint. Carry their
-                // IDs into the full review. Only checkout can grant incremental coverage.
-                .filter(|r| {
-                    (r.base_ref.is_empty() || r.base_ref == pr.base)
-                        && (r.merge_base.is_empty() || r.merge_base == merge_base)
-                })
-                .filter(|r| {
-                    review::Previous {
-                        sha: r.sha.clone(),
-                        summary: r.summary.clone(),
-                        findings: r.findings.clone(),
-                        unseen: r.unseen.clone(),
-                        unseen_minor: r.unseen_minor.clone(),
-                    }
-                    .write(&ctx)
-                });
-            since = history
-                .filter(|_| ctx.join(review::INCREMENTAL_PATCH).exists())
-                .map(|r| r.sha.clone());
+            let open = entry.open_issues(&pr.base, &merge_base);
+            // Only checkout can grant incremental coverage. Full reviews, including
+            // same-head retries, must still account for every compatible open ID.
+            let compatible = before.filter(|r| {
+                (r.base_ref.is_empty() || r.base_ref == pr.base)
+                    && (r.merge_base.is_empty() || r.merge_base == merge_base)
+            });
+            if ctx.join(review::INCREMENTAL_PATCH).exists() {
+                let base = compatible
+                    .filter(|r| !r.merge_base.is_empty() && r.base_ref == pr.base)
+                    .ok_or_else(|| {
+                        review::CoverageFailure("invalid incremental baseline".into())
+                    })?;
+                since = Some(base.sha.clone());
+            }
+            let history = review::Previous {
+                sha: since.clone().unwrap_or_default(),
+                summary: compatible.map(|r| r.summary.clone()).unwrap_or_default(),
+                findings: open.findings,
+                ..Default::default()
+            };
+            if (since.is_some() || !history.findings.is_empty()) && !history.write(&ctx) {
+                return Err(review::CoverageFailure("cannot write review history".into()).into());
+            }
+            drop(entry);
             trace::emit(pr, "review.context", || {
                 json!({
                     "elapsed_ms": checkout_started.elapsed().as_millis(),
                     "merge_base": merge_base, "since": since,
-                    "previous_findings": history.map_or(0, |r| r.findings.len()),
+                    "previous_findings": history.findings.len(),
                     "diff_bytes": fs::metadata(ctx.join("diff.patch")).ok().map(|m| m.len()),
                     "incremental_bytes": fs::metadata(ctx.join(review::INCREMENTAL_PATCH)).ok().map(|m| m.len())
                 })
@@ -730,47 +819,91 @@ impl Engine {
                     || json!({"engine": name, "model": model}),
                 );
                 self.store.with(&key, |e| {
-                    e.running = Some((name.to_string(), model.to_string()))
+                    if e.run_id == run_id {
+                        e.running = Some((name.to_string(), model.to_string()));
+                    }
                 });
                 self.store.save();
             };
-            // One refresh catches replies that arrived while the model was reading the PR.
-            let mut ask = |text: &str| {
-                self.reviewer
-                    .ask(&cfg, pr, &w, &ctx, text, &mut failed, &started)
-            };
-            let mut asked = ask(disc);
-            if !aborted() && asked.as_ref().is_ok_and(|v| !v.findings.is_empty()) {
-                if let Ok(latest) = self.forge.discussion(pr) {
-                    if latest != disc && !latest.is_empty() {
-                        trace::emit(pr, "review.discussion_changed", || {
-                            json!({
-                                "before_bytes": disc.len(), "after_bytes": latest.len()
-                            })
+            let mut v = {
+                let phase = run
+                    .prepare(pr, &ctx, &merge_base, &history, &cfg, discussion.as_deref())
+                    .map_err(tasks::block)?;
+                let mut ask = |phase: tasks::Phase, text: &str| {
+                    run.execute(phase, text, &cfg, |limited| {
+                        if aborted() {
+                            anyhow::bail!("aborted");
+                        }
+                        let prior_failures = failed.len();
+                        let asked = team::Pass {
+                            engine: self,
+                            run,
+                            phase,
+                            cfg: limited,
+                            pr,
+                            wt: &w,
+                            ctx: &ctx,
+                            discussion: text,
+                            history: &history,
+                        }
+                        .ask(&mut failed, &started);
+                        let running = self.store.with(&key, |e| {
+                            (e.run_id == run_id).then(|| e.running.take()).flatten()
                         });
-                        asked = ask(&latest);
+                        let mut v = asked?;
+                        v.meta.partial_usage |= failed.len() > prior_failures;
+                        if let Err(err) = review::reconcile(
+                            &mut v,
+                            &history.findings,
+                            |id| open.published.contains(id),
+                            self.lang() == "en",
+                        ) {
+                            // The router got a verdict, so only earlier failures are on record.
+                            let coverage_gap = v.meta.has_coverage_gap();
+                            let (engine, model) = running.unzip();
+                            failed.push(crate::reviewer::Failed {
+                                engine: engine.unwrap_or(v.meta.engine),
+                                // An engine using its default may report the model only in the verdict.
+                                model: model.filter(|m| !m.is_empty()).unwrap_or(v.meta.model),
+                                error: format!("{err:#}"),
+                            });
+                            if coverage_gap {
+                                return Err(review::CoverageFailure(format!("{err:#}")).into());
+                            }
+                            return Err(err);
+                        }
+                        if let Some(q) = limited
+                            .review
+                            .quality_for(&pr.repo)
+                            .filter(|q| q.use_lessons && q.formal())
+                        {
+                            let files = crate::reviewer::load_patch(&ctx)
+                                .map_err(review::CoverageFailure::from)?;
+                            crate::feedback::stamp(&q.for_pr(pr.number), &files, &mut v);
+                        }
+                        Ok(v)
+                    })
+                };
+                let mut v = ask(phase, disc)?;
+                if !aborted() && !v.findings.is_empty() {
+                    if let Ok(latest) = self.forge.discussion(pr) {
+                        if latest != disc && !latest.is_empty() {
+                            if phase == tasks::Phase::Discussion {
+                                return Err(
+                                    tasks::Hold(t(self.lang(), "review.snapshot_changed")).into()
+                                );
+                            }
+                            trace::emit(
+                                pr,
+                                "review.discussion_changed",
+                                || json!({"before_bytes":disc.len(),"after_bytes":latest.len()}),
+                            );
+                            v = ask(tasks::Phase::Discussion, &latest)?;
+                        }
                     }
                 }
-            }
-            let running = self.store.with(&key, |e| e.running.take());
-            let mut v = asked?;
-            let published = history.is_some_and(|r| r.comment_url.is_some() || r.event.is_some());
-            if let Err(err) = review::reconcile(
-                &mut v,
-                history.map_or(&[], |r| r.findings.as_slice()),
-                published,
-                self.lang() == "en",
-            ) {
-                // The router got a verdict, so only earlier failures are on record.
-                let (engine, model) = running.unzip();
-                failed.push(crate::reviewer::Failed {
-                    engine: engine.unwrap_or(v.meta.engine),
-                    // An engine using its default may report the model only in the verdict.
-                    model: model.filter(|m| !m.is_empty()).unwrap_or(v.meta.model),
-                    error: format!("{err:#}"),
-                });
-                return Err(err);
-            }
+                v
+            };
             v.meta.since = since.clone().unwrap_or_default();
             trace::emit(pr, "review.verdict", || trace::verdict(&v));
             if aborted() {
@@ -781,6 +914,18 @@ impl Engine {
         if let Some(w) = &wt {
             self.reviewer.cleanup(pr, w);
         }
+        match run.current() {
+            Ok(true) => {}
+            Ok(false) => {
+                info!("{key}: ignoring a result from a retired review run");
+                return;
+            }
+            Err(err) => {
+                error!("{key}: cannot check ownership of the review: {err:#}");
+                return;
+            }
+        }
+        let result = run.time_left().and(result);
         match result {
             Ok(v) => {
                 info!(
@@ -789,7 +934,7 @@ impl Engine {
                     v.approve_recommended,
                     v.meta.duration_s
                 );
-                let incomplete = !v.meta.unseen.is_empty() || !v.meta.unseen_minor.is_empty();
+                let incomplete = v.meta.has_coverage_gap();
                 let manual = incomplete.then(|| {
                     if v.unable_reason.is_empty() {
                         t(self.lang(), "reason.unseen")
@@ -797,14 +942,15 @@ impl Engine {
                         v.unable_reason.clone()
                     }
                 });
-                let kept = self.store.with(&key, |e| {
-                    if !e.matches_pr(pr) {
+                let kept = run.commit(&key, |e| {
+                    if !e.matches_pr(pr) || e.run_id != run_id || e.aborted {
                         return false; // a newer commit was queued while we reviewed this one
                     }
                     for f in &failed {
                         e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
                     }
                     e.push_round(Round {
+                        run_id: run_id.into(),
                         sha: pr.head.clone(),
                         merge_base,
                         base_ref: pr.base.clone(),
@@ -816,7 +962,7 @@ impl Engine {
                         resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
                         unseen_minor: v.meta.unseen_minor.clone(),
-                        unable: incomplete || !v.unable_reason.trim().is_empty(),
+                        unable: v.partial(),
                         since: v.meta.since.clone(),
                         duration_s: Some(v.meta.duration_s),
                         input_tokens: v.meta.input_tokens,
@@ -826,6 +972,10 @@ impl Engine {
                         ..Default::default()
                     });
                     e.coverage_blocked = incomplete;
+                    if let Some(g) = e.linked.as_mut() {
+                        g.facts = linked_facts;
+                        g.edges.clear();
+                    }
                     e.verdict = Some(v);
                     e.verdict_sha = pr.head.clone();
                     e.waits = 0;
@@ -838,7 +988,13 @@ impl Engine {
                     e.reviewed_at = now();
                     true
                 });
-                self.store.save();
+                let kept = match kept {
+                    Ok(kept) => kept,
+                    Err(err) => {
+                        error!("{key}: could not persist the verdict: {err:#}");
+                        return;
+                    }
+                };
                 if !kept {
                     info!(
                         "{key}: superseded by a newer commit during review; verdict for {} dropped",
@@ -854,7 +1010,11 @@ impl Engine {
                 }
             }
             Err(err) => {
-                if self.store.get(&key).is_some_and(|e| !e.matches_pr(pr)) {
+                if self
+                    .store
+                    .get(&key)
+                    .is_some_and(|e| !e.matches_pr(pr) || e.run_id != run_id)
+                {
                     info!(
                         "{key}: review of {} ended ({err:#}) after a newer commit was queued",
                         short(&pr.head)
@@ -890,7 +1050,8 @@ impl Engine {
                 let text = format!("{err:#}");
                 // A coverage error can contain arbitrary changed paths. A file
                 // called quota.rs must not send this PR into unlimited backoff.
-                let coverage_failure = err.is::<review::CoverageFailure>();
+                let hold = err.is::<tasks::Hold>();
+                let coverage_failure = hold || err.is::<review::CoverageFailure>();
                 let trouble = if coverage_failure {
                     crate::reviewer::Trouble::Other
                 } else {
@@ -912,11 +1073,12 @@ impl Engine {
                         error: text.clone(),
                     });
                 }
-                let outcome = self.store.with(&key, |e| {
-                    if !e.matches_pr(pr) || e.aborted {
+                let outcome = run.commit(&key, |e| {
+                    if !e.matches_pr(pr) || e.run_id != run_id || e.aborted {
                         return None;
                     }
-                    e.coverage_blocked |= coverage_failure;
+                    e.coverage_blocked |=
+                        coverage_failure || self.cfg.review.required_checks(&pr.repo, &self.me);
                     for f in &failed {
                         e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
                     }
@@ -938,7 +1100,7 @@ impl Engine {
                             e.retry_at = now() + quota_backoff(e.waits).min(SIGNIN_RETRY_MAX_S);
                             e.status = "retry".into();
                             (false, e.waits == 1)
-                        } else if e.attempts >= self.cfg.review.max_attempts {
+                        } else if hold || e.attempts >= self.cfg.review.max_attempts {
                             e.status = "failed".into();
                             (true, false)
                         } else {
@@ -946,6 +1108,9 @@ impl Engine {
                             e.status = "retry".into();
                             (false, false)
                         };
+                    if e.status == "retry" {
+                        e.retry_at = e.retry_at.min(run.deadline);
+                    }
                     Some((
                         gave_up,
                         first_wait,
@@ -953,10 +1118,14 @@ impl Engine {
                         self.stale_approve_note(e),
                     ))
                 });
-                let Some((gave_up, first_wait, coverage_blocked, note)) = outcome else {
-                    return;
+                let (gave_up, first_wait, coverage_blocked, note) = match outcome {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => return,
+                    Err(err) => {
+                        error!("{key}: could not persist review failure: {err:#}");
+                        return;
+                    }
                 };
-                self.store.save();
                 if first_wait {
                     let id = &failed[0].engine;
                     let sep = if self.lang() == "en" { ", " } else { "、" };
@@ -991,6 +1160,7 @@ impl Engine {
                 if gave_up
                     && !coverage_blocked
                     && !self.cfg.dry_run
+                    && self.store.get(&key).is_some_and(|e| e.linked.is_none())
                     && review::always_approve(&self.cfg, pr, &self.me)
                 {
                     // on the always-approve list: approve even though the review did not finish
@@ -1002,11 +1172,15 @@ impl Engine {
                     }
                 }
                 if gave_up {
-                    let msg = tf(
-                        self.lang(),
-                        "note.review_failed",
-                        &[("n", &attempts.to_string()), ("err", &truncate(&text, 400))],
-                    );
+                    let msg = if self.delivery_uncertain(&key, &pr.head) {
+                        t(self.lang(), "note.delivery_unknown")
+                    } else {
+                        tf(
+                            self.lang(),
+                            "note.review_failed",
+                            &[("n", &attempts.to_string()), ("err", &truncate(&text, 400))],
+                        )
+                    };
                     if coverage_blocked {
                         self.coverage_hold(pr, &msg);
                     } else {
@@ -1016,11 +1190,9 @@ impl Engine {
                 return;
             }
         }
-        if self
-            .store
-            .get(&key)
-            .is_some_and(|e| e.status == "reviewed" && !e.aborted)
-        {
+        if self.store.get(&key).is_some_and(|e| {
+            e.linked.is_none() && e.status == "reviewed" && e.run_id == run_id && !e.aborted
+        }) {
             self.finish_safe(&key);
         }
     }
@@ -1033,16 +1205,44 @@ impl Engine {
             Some(e) => e,
             None => return,
         };
-        if e.aborted || !["reviewed", "awaiting_ci"].contains(&e.status.as_str()) {
+        if e.linked.as_ref().is_some_and(|g| g.state != "ready")
+            || e.aborted
+            || !["reviewed", "awaiting_ci"].contains(&e.status.as_str())
+        {
             return; // approved directly, already posted by another thread, superseded, ...
         }
+        // Legacy saved verdicts have no run identity. Bind the exact round before
+        // taking the snapshot used for post-error and supersession checks.
+        let e = if e.run_id.is_empty() && self.forge.review_endpoint().is_some() {
+            self.store.with(key, |entry| {
+                entry.ensure_run_id();
+                entry.clone()
+            })
+        } else {
+            e
+        };
         match self.finish(key) {
-            Ok(()) => self.store.with(key, |e| e.error = None),
+            Ok(()) => self.store.with(key, |current| {
+                if current.run_id == e.run_id && current.status != "failed" {
+                    current.error = None;
+                }
+            }),
             Err(err) => {
+                if self.store.get(key).is_none_or(|current| {
+                    current.run_id != e.run_id
+                        || !matches!(current.status.as_str(), "reviewed" | "awaiting_ci")
+                }) {
+                    self.store.save();
+                    return;
+                }
                 let (n, give_up, note) = self.store.with(key, |e| {
                     e.post_attempts += 1;
                     e.error = Some(truncate(&format!("{err:#}"), 800));
-                    let give_up = e.post_attempts >= self.cfg.review.max_attempts;
+                    let give_up = e.post_attempts >= self.cfg.review.max_attempts
+                        || err
+                            .downcast_ref::<crate::forge::Rejection>()
+                            .is_some_and(|r| *r != crate::forge::Rejection::RetryLater)
+                        || err.is::<delivery::AlreadySubmitted>();
                     if give_up {
                         e.status = "failed".into();
                     }
@@ -1050,14 +1250,20 @@ impl Engine {
                 });
                 warn!("{key}: posting failed (attempt {n}): {err:#}");
                 if give_up {
-                    let msg = tf(
-                        self.lang(),
-                        "note.post_failed",
-                        &[
-                            ("n", &n.to_string()),
-                            ("err", &truncate(&format!("{err:#}"), 400)),
-                        ],
-                    );
+                    let msg = if err.is::<delivery::AlreadySubmitted>() {
+                        t(self.lang(), "note.delivery_previous")
+                    } else if self.delivery_uncertain(key, &e.sha) {
+                        t(self.lang(), "note.delivery_unknown")
+                    } else {
+                        tf(
+                            self.lang(),
+                            "note.post_failed",
+                            &[
+                                ("n", &n.to_string()),
+                                ("err", &truncate(&format!("{err:#}"), 400)),
+                            ],
+                        )
+                    };
                     self.note(key, "manual", &(msg + &note), None);
                 }
             }
@@ -1068,6 +1274,7 @@ impl Engine {
     fn discard_stale(&self, key: &str, e: &Entry) {
         self.store.with(key, |current| {
             if current.sha == e.sha
+                && current.run_id == e.run_id
                 && current.base_ref == e.base_ref
                 && matches!(current.status.as_str(), "reviewed" | "awaiting_ci")
             {
@@ -1086,6 +1293,11 @@ impl Engine {
     fn ready_to_post(&self, e: &Entry, pr: &Pr) -> Result<bool> {
         let latest = self.forge.fetch_pr(&pr.repo, pr.number)?;
         let key = pr.key();
+        if self.store.get(&key).is_none_or(|current| {
+            current.run_id != e.run_id || current.aborted || current.coverage_blocked
+        }) {
+            return Ok(false);
+        }
         if latest.state != "open" {
             self.store.with(&key, |current| current.mark_closed());
             return Ok(false);
@@ -1102,10 +1314,110 @@ impl Engine {
         Ok(true)
     }
 
+    // Recovery renders from the saved verdict and checks its digest before posting.
+    fn review_body(
+        &self,
+        pr: &Pr,
+        verdict: &Verdict,
+        event: &str,
+        reasons: &[String],
+        commented: bool,
+    ) -> Result<Value> {
+        let projected = self
+            .store
+            .get(&pr.key())
+            .and_then(|e| e.linked)
+            .filter(|g| event == "COMMENT" && g.state == "ready")
+            .map(|g| {
+                let mut v = verdict.clone();
+                linked::explain(&mut v, &g, &pr.key(), self.lang() == "en");
+                v
+            });
+        let verdict = projected.as_ref().unwrap_or(verdict);
+        let footer = review::footer_text(
+            self.lang(),
+            &self.cfg.review,
+            &crate::reviewer::registry::display_name(&verdict.meta.engine),
+        );
+        let body = if commented {
+            // the comments are already there: only the outcome
+            let text = if event == "APPROVE" {
+                t(self.lang(), "review.approve_after_ci")
+            } else {
+                let rs: Vec<String> = reasons
+                    .iter()
+                    .map(|r| crate::i18n::reason_text(self.lang(), r))
+                    .collect();
+                tf(
+                    self.lang(),
+                    "review.no_approve_after_ci",
+                    &[("reasons", &rs.join("; "))],
+                )
+            };
+            serde_json::json!({"commit_id": pr.head, "event": event, "body": text})
+        } else {
+            let mut b = review::build_review(
+                self.lang(),
+                pr,
+                verdict,
+                event,
+                reasons,
+                &self.forge.diff_lines(pr)?,
+                footer.as_deref(),
+            );
+            if event == "APPROVE" {
+                // say why it was approved, right under the verdict
+                let why = if review::always_approve(&self.cfg, pr, &self.me) {
+                    t(self.lang(), "review.always")
+                } else {
+                    t(self.lang(), "review.rules_passed")
+                };
+                let text = b["body"].as_str().unwrap_or_default().to_string();
+                let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+                b["body"] = Value::String(format!("{first}\n{why}\n{rest}").trim_end().to_string());
+            }
+            b
+        };
+        Ok(body)
+    }
+
+    fn review_ci(&self, pr: &Pr, e: &Entry) -> Result<(String, f64)> {
+        let mut ci = self.forge.ci_state(pr)?;
+        // No checks yet may only mean they have not registered since the push: wait a little, counted from when Nod
+        // first saw the commit, unless this repository's earlier PRs never had CI either.
+        let seen = if e.queued_at > 0.0 {
+            e.queued_at
+        } else {
+            now()
+        };
+        let grace_end = seen + self.cfg.review.ci_none_grace_min * 60.0;
+        if ci == "none" && now() < grace_end && !self.repo_without_ci(&pr.repo, &pr.key()) {
+            ci = "none_wait".into();
+        }
+        Ok((ci, grace_end))
+    }
+
+    fn fallback_body(&self, pr: &Pr, err: &str) -> Value {
+        serde_json::json!({
+            "commit_id": pr.head, "event": "APPROVE",
+            "body": tf(self.lang(), "review.always_failed", &[("err", &truncate(err, 300))]),
+        })
+    }
+
     fn finish(&self, key: &str) -> Result<()> {
         let (r, n) = parse_key(key)?;
         let pr = self.forge.fetch_pr(&r, n)?;
+        let head = self.store.get(key).unwrap_or_default().sha;
+        if let Some(stage) = self.reconcile_delivery(&pr, &head)? {
+            if stage != Stage::Early {
+                self.notify_receipt(&pr);
+                return Ok(());
+            }
+        }
         let e = self.store.get(key).unwrap_or_default();
+        if e.aborted || !matches!(e.status.as_str(), "reviewed" | "awaiting_ci") {
+            return Ok(());
+        }
         if pr.state != "open" {
             self.store.with(key, |e| e.mark_closed());
             info!("{key} is {}, not posting", pr.state);
@@ -1137,7 +1449,28 @@ impl Engine {
         let Some(verdict) = e.verdict.clone() else {
             return Ok(());
         };
-        let mut ci = self.forge.ci_state(&pr)?;
+        if !verdict.satisfies_policy(&self.cfg, &pr.repo, &self.me) {
+            self.store.with(key, |current| {
+                if current.run_id == e.run_id {
+                    current.coverage_blocked = true;
+                    current.status = "failed".into();
+                    current.error = Some(t(self.lang(), "review.snapshot_changed"));
+                }
+            });
+            return Ok(());
+        }
+        // Linked comments never become votes. One unavailable CI endpoint
+        // cannot prevent the other members from receiving their comments.
+        let (ci, grace_end) = if e.linked.is_some() {
+            (
+                self.forge
+                    .ci_state(&pr)
+                    .unwrap_or_else(|_| "unknown".into()),
+                0.,
+            )
+        } else {
+            self.review_ci(&pr, &e)?
+        };
         let waited = (now()
             - if e.reviewed_at > 0.0 {
                 e.reviewed_at
@@ -1145,18 +1478,11 @@ impl Engine {
                 now()
             })
             / 60.0;
-        // No checks yet may only mean they have not registered since the push: wait a little, counted from when Nod
-        // first saw the commit, unless this repository's earlier PRs never had CI either.
-        let seen = if e.queued_at > 0.0 {
-            e.queued_at
+        let (event, reasons) = if e.linked.is_some() {
+            ("COMMENT", vec!["linked".to_string()])
         } else {
-            now()
+            review::decide(&self.cfg, &pr, &verdict, &ci, &self.me)
         };
-        let grace_end = seen + self.cfg.review.ci_none_grace_min * 60.0;
-        if ci == "none" && now() < grace_end && !self.repo_without_ci(&pr.repo, key) {
-            ci = "none_wait".into();
-        }
-        let (event, reasons) = review::decide(&self.cfg, &pr, &verdict, &ci, &self.me);
         trace::emit(&pr, "review.decision", || {
             json!({
                 "ci": ci, "event": event, "reasons": trace::reason_codes(&reasons),
@@ -1167,11 +1493,6 @@ impl Engine {
         self.store.with(key, |e| e.reasons = reasons.clone());
         let only_ci = reasons == ["ci_pending"] || reasons == ["ci_none_wait"];
         let commented = e.comment_sha == pr.head;
-        let footer = review::footer_text(
-            self.lang(),
-            &self.cfg.review,
-            &crate::reviewer::registry::display_name(&verdict.meta.engine),
-        );
         if (ci == "pending" || ci == "none_wait")
             && only_ci
             && waited < self.cfg.review.ci_wait_max_min
@@ -1190,30 +1511,18 @@ impl Engine {
                 .iter()
                 .any(|f| f.introduced_by_pr && review::raised_before(&f.title).is_none());
             if !commented && !self.cfg.dry_run && anything_new {
-                let body = review::build_review(
-                    self.lang(),
-                    &pr,
-                    &verdict,
-                    "COMMENT",
-                    &reasons,
-                    &self.forge.diff_lines(&pr)?,
-                    footer.as_deref(),
-                );
+                let body = self.review_body(&pr, &verdict, "COMMENT", &reasons, false)?;
                 if self.holds_secrets(key, &body) {
                     return Ok(());
                 }
                 if !self.ready_to_post(&e, &pr)? {
                     return Ok(());
                 }
-                let (url, _) = self.forge.post_review(&pr, &body)?;
-                info!("{key}: posted the review comments {url}; approving after CI");
-                self.store.with(key, |e| {
-                    e.comment_sha = pr.head.clone();
-                    e.review_url = Some(url.clone());
-                    if let Some(r) = e.round_mut(&pr.head) {
-                        r.comment_url = Some(url.clone());
-                    }
-                });
+                let receipt = self.deliver(&pr, &e, Stage::Early, body, e.review_base())?;
+                info!(
+                    "{key}: posted the review comments {}; approving after CI",
+                    receipt.url
+                );
             }
             self.store.with(key, |e| {
                 e.status = "awaiting_ci".into();
@@ -1226,45 +1535,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let body = if commented {
-            // the comments are already there: only the outcome
-            let text = if event == "APPROVE" {
-                t(self.lang(), "review.approve_after_ci")
-            } else {
-                let rs: Vec<String> = reasons
-                    .iter()
-                    .map(|r| crate::i18n::reason_text(self.lang(), r))
-                    .collect();
-                tf(
-                    self.lang(),
-                    "review.no_approve_after_ci",
-                    &[("reasons", &rs.join("; "))],
-                )
-            };
-            serde_json::json!({"commit_id": pr.head, "event": event, "body": text})
-        } else {
-            let mut b = review::build_review(
-                self.lang(),
-                &pr,
-                &verdict,
-                event,
-                &reasons,
-                &self.forge.diff_lines(&pr)?,
-                footer.as_deref(),
-            );
-            if event == "APPROVE" {
-                // say why it was approved, right under the verdict
-                let why = if review::always_approve(&self.cfg, &pr, &self.me) {
-                    t(self.lang(), "review.always")
-                } else {
-                    t(self.lang(), "review.rules_passed")
-                };
-                let text = b["body"].as_str().unwrap_or_default().to_string();
-                let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
-                b["body"] = Value::String(format!("{first}\n{why}\n{rest}").trim_end().to_string());
-            }
-            b
-        };
+        let body = self.review_body(&pr, &verdict, event, &reasons, commented)?;
         if self.holds_secrets(key, &body) {
             return Ok(());
         }
@@ -1287,33 +1558,37 @@ impl Engine {
         if !self.ready_to_post(&e, &pr)? {
             return Ok(());
         }
-        let (url, id) = self.forge.post_review(&pr, &body)?;
-        self.store.with(key, |e| {
-            e.status = "posted".into();
-            e.event = Some(event.into());
-            e.review_url = Some(url.clone());
-            e.posted_at = now();
-            e.post_attempts = 0;
-            e.ci_deadline = 0.0;
-            if event == "APPROVE" && self.forge.owns_approval(id) {
-                e.approve_ids.push(id);
-            }
-            e.record_outcome(&pr.head, event, &url, false);
-        });
-        // A restart during withdrawal or notification must see the receipt for this round.
-        self.store.save();
-        info!("{key}: posted {event} {url}");
-        let mut extra = String::new();
-        if event != "APPROVE" {
-            extra = self.withdrawal_note(&pr);
-        }
-        self.note(
-            key,
-            card_kind(event, &reasons),
-            &(verdict.summary + &extra),
-            Some(&url),
-        );
+        self.deliver(&pr, &e, Stage::Final, body, e.review_base())?;
+        self.notify_receipt(&pr);
         Ok(())
+    }
+
+    fn notify_receipt(&self, pr: &Pr) {
+        let key = pr.key();
+        let Some(e) = self.store.get(&key) else {
+            return;
+        };
+        let Some(event) = e.event.as_deref() else {
+            return;
+        };
+        info!("{key}: posted {event} {:?}", e.review_url);
+        let mut extra = String::new();
+        if event == "APPROVE" && self.delivery_uncertain(&key, &pr.head) {
+            extra = format!("\n\n{}", t(self.lang(), "note.delivery_partial"));
+        }
+        if event != "APPROVE" && e.matches_pr(pr) && !self.cfg.dry_run && self.allowed(&pr.repo) {
+            extra = self.withdrawal_note(pr);
+        }
+        let summary = e
+            .verdict
+            .map(|v| v.summary)
+            .unwrap_or_else(|| t(self.lang(), "review.always"));
+        self.note(
+            &key,
+            card_kind(event, &e.reasons),
+            &(summary + &extra),
+            e.review_url.as_deref(),
+        );
     }
 
     /// A PR on the always-approve list whose review failed: approve it with a note that the review did not finish.
@@ -1322,6 +1597,9 @@ impl Engine {
         let lock = self.store.pr_lock(&key);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
         let current = self.forge.fetch_pr(&pr.repo, pr.number)?;
+        if self.reconcile_delivery(&current, &pr.head)?.is_some() {
+            return Ok(());
+        }
         anyhow::ensure!(
             !self.cfg.dry_run
                 && current.head == pr.head
@@ -1332,6 +1610,7 @@ impl Engine {
                     .store
                     .get(&key)
                     .is_some_and(|entry| entry.status == "failed"
+                        && entry.linked.is_none()
                         && entry.matches_pr(&current)
                         && !entry.coverage_blocked
                         && !entry.aborted)
@@ -1339,31 +1618,26 @@ impl Engine {
             "PR no longer eligible for approval"
         );
         let pr = &current;
-        let body = serde_json::json!({
-            "commit_id": pr.head, "event": "APPROVE",
-            "body": tf(self.lang(), "review.always_failed", &[("err", &truncate(err, 300))]),
-        });
+        let body = self.fallback_body(pr, err);
         if self.holds_secrets(&key, &body) {
             anyhow::bail!("the error text looks like it holds credentials");
         }
-        let (url, id) = self.forge.post_review(pr, &body)?;
-        self.store.with(&key, |e| {
-            e.status = "posted".into();
-            e.event = Some("APPROVE".into());
-            e.reasons.clear();
-            e.review_url = Some(url.clone());
-            e.posted_at = now();
-            if self.forge.owns_approval(id) {
-                e.approve_ids.push(id);
-            }
-            e.record_outcome(&pr.head, "APPROVE", &url, false);
-        });
-        self.store.save();
+        let entry = self.store.get(&key).unwrap_or_default();
+        let url = self
+            .deliver(pr, &entry, Stage::Fallback, body, merge_base)?
+            .url;
         info!("{key}: approved from the always-approve list without a review {url}");
         self.note(
             &key,
             "approve",
-            &t(self.lang(), "review.always"),
+            &t(
+                self.lang(),
+                if self.delivery_uncertain(&key, &pr.head) {
+                    "note.delivery_partial"
+                } else {
+                    "review.always"
+                },
+            ),
             Some(&url),
         );
         Ok(())
@@ -1561,6 +1835,41 @@ impl Engine {
         self.refresh(key, None, true);
     }
 
+    fn direct_body(&self, pr: &Pr, e0: &Entry) -> Value {
+        let sha = pr.head.as_str();
+        let lang = self.lang();
+        let published = e0.comment_sha == sha
+            || (e0.sha == sha && e0.status == "posted")
+            || e0.rounds.iter().any(|round| {
+                round.sha == sha
+                    && (round.comment_url.is_some() || round.event.as_deref() == Some("COMMENT"))
+            });
+        let full = e0
+            .verdict
+            .as_ref()
+            .filter(|_| e0.verdict_sha == sha && e0.matches_pr(pr) && !published)
+            .and_then(|v| self.forge.diff_lines(pr).ok().map(|d| (v, d)))
+            .map(|(v, d)| {
+                let footer = review::footer_text(
+                    lang,
+                    &self.cfg.review,
+                    &crate::reviewer::registry::display_name(&v.meta.engine),
+                );
+                let mut b =
+                    review::build_review(lang, pr, v, "APPROVE", &[], &d, footer.as_deref());
+                b["body"] = Value::String(format!(
+                    "{}\n\n{}",
+                    t(lang, "review.direct_note"),
+                    b["body"].as_str().unwrap_or_default()
+                ));
+                b
+            })
+            .filter(|b| review::find_secrets(b).is_empty());
+        full.unwrap_or_else(
+                    || serde_json::json!({"commit_id": sha, "event": "APPROVE", "body": t(lang, if published {"review.direct_note"} else {"review.direct"})}),
+                )
+    }
+
     /// Approve exactly `sha` as the user. Only after GitHub accepted it is the running review stopped.
     pub fn direct_approve(&self, key: &str, sha: &str) {
         {
@@ -1586,6 +1895,7 @@ impl Engine {
                         &[("sha", &pr.head[..7.min(pr.head.len())])],
                     )));
                 }
+                self.reconcile_delivery(&pr, sha)?;
                 let was_running = self
                     .store
                     .get(key)
@@ -1599,68 +1909,27 @@ impl Engine {
                 {
                     return Ok(Some(String::new()));
                 }
-                let published = e0.comment_sha == sha
-                    || (e0.sha == sha && e0.status == "posted")
-                    || e0.rounds.iter().any(|round| {
-                        round.sha == sha
-                            && (round.comment_url.is_some()
-                                || round.event.as_deref() == Some("COMMENT"))
-                    });
-                let full = e0
-                    .verdict
-                    .as_ref()
-                    .filter(|_| e0.verdict_sha == sha && e0.matches_pr(&pr) && !published)
-                    .and_then(|v| self.forge.diff_lines(&pr).ok().map(|d| (v, d)))
-                    .map(|(v, d)| {
-                        let footer = review::footer_text(
-                            &lang,
-                            &self.cfg.review,
-                            &crate::reviewer::registry::display_name(&v.meta.engine),
-                        );
-                        let mut b = review::build_review(
-                            &lang,
-                            &pr,
-                            v,
-                            "APPROVE",
-                            &[],
-                            &d,
-                            footer.as_deref(),
-                        );
-                        b["body"] = Value::String(format!(
-                            "{}\n\n{}",
-                            t(&lang, "review.direct_note"),
-                            b["body"].as_str().unwrap_or_default()
-                        ));
-                        b
-                    })
-                    .filter(|b| review::find_secrets(b).is_empty());
-                let body = full.unwrap_or_else(
-                    || serde_json::json!({"commit_id": sha, "event": "APPROVE", "body": t(&lang, if published {"review.direct_note"} else {"review.direct"})}),
+                let body = self.direct_body(&pr, &e0);
+                let latest = self.forge.fetch_pr(&r, n)?;
+                anyhow::ensure!(
+                    latest.head == sha
+                        && latest.base == pr.base
+                        && latest.author == pr.author
+                        && latest.state == "open"
+                        && !latest.draft
+                        && self.allowed(&latest.repo),
+                    "PR changed or is no longer eligible for direct approval"
                 );
-                let (url, id) = self.forge.post_review(&pr, &body)?;
-                self.store.with(key, |e| {
-                    e.aborted = true;
-                    e.status = "direct_approved".into();
-                    e.sha = sha.into();
-                    e.review_url = Some(url.clone());
-                    e.direct_at = now();
-                    e.posted_at = now();
-                    e.event = Some("APPROVE".into());
-                    if self.forge.owns_approval(id) {
-                        if let Some(previous) = e.direct_approve_id.replace(id) {
-                            if previous != id && !e.prior_direct_ids.contains(&previous) {
-                                e.prior_direct_ids.push(previous);
-                            }
-                        }
-                    }
-                    e.action_msg.clear();
-                    e.record_outcome(sha, "APPROVE", &url, true);
-                });
+                let url = self
+                    .deliver(&latest, &e0, Stage::Direct, body, e0.review_base())?
+                    .url;
                 let killed = util::abort(&self.store.run_key(key, sha));
                 self.store
                     .with(key, |e| e.aborted_review = killed || was_running);
                 info!("{key}: approved directly {url}");
-                Ok(None)
+                Ok(self
+                    .delivery_uncertain(key, sha)
+                    .then(|| t(&lang, "note.delivery_partial")))
             })();
             let msg = match res {
                 Ok(m) => m,

@@ -19,6 +19,17 @@ use crate::plugins::form::{b, f, p, Plugin, L};
 use crate::record::{Channels, Entry};
 use crate::util::{hhmm, now, truncate};
 
+/// Only findings with a feedback button on the card accept callbacks.
+pub(crate) fn feedback_targets(v: &crate::review::Verdict) -> Vec<&crate::review::Finding> {
+    let findings = &v.findings;
+    findings
+        .iter()
+        .filter(|f| f.introduced_by_pr)
+        .chain(findings.iter().filter(|f| !f.introduced_by_pr))
+        .take(3)
+        .collect()
+}
+
 pub struct FeishuClient {
     pub app_id: String,
     pub app_secret: String,
@@ -440,6 +451,43 @@ pub fn render(
                 )),
                 "normal",
             ));
+        }
+        if v.meta.feishu_feedback
+            && e.status == "posted"
+            && e.sha == e.verdict_sha
+            && !e.run_id.is_empty()
+            && (s.head.is_empty() || s.head == e.sha)
+            && (s.state.is_empty() || s.state == "open")
+        {
+            let en = lang == "en";
+            for (i, f) in feedback_targets(v).into_iter().enumerate().rev() {
+                let actions = [
+                    ("false_positive", if en { "False positive" } else { "误报" }),
+                    ("fixed", if en { "Reported fixed" } else { "已处理" }),
+                ];
+                let columns:Vec<_>=actions.into_iter().map(|(label,caption)|json!({
+                    "tag":"column","width":"weighted","weight":1,"elements":[{
+                        "tag":"button","type":"default","width":"fill","text":{"tag":"plain_text","content":caption},
+                        "behaviors":[{"type":"callback","value":{"action":"feedback","key":key,"sha":sha,"run":e.run_id,"issue":f.identity(),"label":label}}]
+                    }]
+                })).collect();
+                rows.insert(i+1,json!({"tag":"column_set","flex_mode":"bisect","horizontal_spacing":"8px","columns":columns}));
+            }
+            if e.linked.is_none() {
+                let caption = if en {
+                    "Review this commit again"
+                } else {
+                    "复审本次提交"
+                };
+                let cost = if en {
+                    "Run a new review under the current policy? Model fees and posting rules apply."
+                } else {
+                    "按当前策略重新评审，可能产生模型费用并按规则发布。确认复审？"
+                };
+                rows.push(json!({"tag":"button","type":"default","text":{"tag":"plain_text","content":caption},
+                "behaviors":[{"type":"callback","value":{"action":"review_again","key":key,"sha":sha,"run":e.run_id}}],
+                "confirm":{"title":{"tag":"plain_text","content":caption},"text":{"tag":"plain_text","content":cost}}}));
+            }
         }
         let serious = new
             .iter()

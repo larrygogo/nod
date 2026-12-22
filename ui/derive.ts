@@ -287,7 +287,7 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
     if (lastAi) {
       const eid = lastAi.engine || r.engine;
       const settled = r.direct || !isOpen(r);
-      if (eid && settled && !r.always) {
+      if (eid && settled && !r.always && !r.linked) {
         // r.ai_blocked describes the current verdict, which is only this round's when no later commit was reviewed.
         const current = lastAi === aiRounds[aiRounds.length - 1] && lastAi.sha === r.sha;
         // An "Approve now" round keeps the AI's own review, so it still says whether the AI held back.

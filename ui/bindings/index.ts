@@ -13,6 +13,12 @@ state: "setup" | "paused" | "starting" | "idle" | "reviewing" | "error",
  */
 title: string | null, error: string | null, action: string | null, last_poll: number, active: number, };
 
+export type DeliveryCheck = { id: string, head: string, event: string, };
+
+export type ExecutionTask = { task: string, attempt: number, state: string, engine: string, model: string, requests: number, };
+
+export type ExecutionView = { tasks: Array<ExecutionTask>, requests: number, limit: number, attempts: number, interrupted: number, deadline: number, active: boolean, };
+
 export type Row = { 
 /**
  * Code-host account id and its kind (github, gitee, …).
@@ -76,9 +82,27 @@ ai_blocked: boolean,
 /**
  * On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
  */
-always: boolean, at: number, queued_at: number, has_summary: boolean, };
+always: boolean, at: number, queued_at: number, has_summary: boolean, delivery_checks: Array<DeliveryCheck>, execution: ExecutionView | null, checks: Array<string>, linked: LinkedReview | null, linked_members: Array<[string, string, Array<ContractFact>]>, };
 
-export type FindingView = { severity: string, title: string, path: string, line: number, introduced_by_pr: boolean, };
+export type LinkedMember = { key: string, head: string, base: string, base_sha: string, author: string, };
+
+export type LinkedPlan = { account: string, policy: string, fields: Array<string>, criteria: Array<string>, members: Array<LinkedMember>, };
+
+export type LinkedReview = { id: string, plan: LinkedPlan, state: string, facts: Array<ContractFact>, edges: Array<ContractEdge>, };
+
+export type ContractFact = { field: string, path: string, line: number, types: Array<string>, previous: Array<string>, changed: boolean, };
+
+export type ContractEdge = { field: string, consumer: string, result: string, order: string, };
+
+export type LinkedPreview = { plan: LinkedPlan, issues: Array<string>, version: string, ticket: string, };
+
+export type FeedbackView = { account: string, key: string, run: string, head: string, issue: string, event: string, label: string, evidence: string, guidance: string, expires: number, eligible: boolean, similar_prs: number, regression: boolean, };
+
+export type FeedbackRequest = { account: string, key: string, run: string, head: string, issue: string, prev: string, event: string, action: string, note: string, };
+
+export type Lesson = { event: string, key: string, guidance: string, expires: number, };
+
+export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, path: string, line: number, introduced_by_pr: boolean, };
 
 export type RoundView = { 
 /**
@@ -89,7 +113,7 @@ sha: string, at: number, engine: string, summary: string, event: string | null, 
  * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
  * = not known.
  */
-input_tokens: number | null, duration_s: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, has_summary: boolean, };
+input_tokens: number | null, duration_s: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, has_summary: boolean, comments_pending: boolean, };
 
 export type Check = { id: string, name: string, ok: boolean, 
 /**

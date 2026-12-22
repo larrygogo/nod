@@ -7,7 +7,7 @@ import { accounts, activeChannels, api, apiNamePath, enabledEngines, engineOn, g
 import { healthOf, recordHealth, usePluginHealth } from "../health";
 import { useStore } from "../store";
 import { MODEL_FIELDS, ModelPicker } from "../components/engine-choice";
-import { ModelPool, WeightInput, chanceOf, savePool } from "../components/model-pool";
+import { ModelPool, ModelTest, WeightInput, chanceOf, savePool } from "../components/model-pool";
 import { AvatarEditor } from "../components/avatar-editor";
 import { GithubSignIn } from "../components/github-signin";
 import { Icon, Tile } from "../icons";
@@ -822,7 +822,9 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
               <TextInput value={r.name ?? ""} placeholder={r.id} onInput={(v) => put({ name: v })} />
               <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
               <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
-              <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
+              <ModelTest engine={engine} model={r.id} endpoint={getPath(draft, prefix)}>
+                <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
+              </ModelTest>
             </Fragment>;
           })}
         </div>}

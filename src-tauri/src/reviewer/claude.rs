@@ -69,7 +69,7 @@ impl Engine for Claude {
         discussion: &str,
         platform: &str,
     ) -> Result<Verdict> {
-        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
+        let input = super::coverage::FileReview::prepare_for(ctx, cfg)?;
         let prompt = build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language));
         let exe = which(&cfg.review.claude)
             .ok_or_else(|| anyhow!("Claude Code ({:?}) not found on PATH", cfg.review.claude))?;
@@ -78,7 +78,8 @@ impl Engine for Claude {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let env = claude_env(cfg);
         let start = Instant::now();
-        let timeout = Duration::from_secs_f64(cfg.review.timeout_min * 60.0);
+        let timeout =
+            cfg.reserve_request(Duration::from_secs_f64(cfg.review.timeout_min * 60.0))?;
         let key = pr.tracking_key();
         let o = run_raw(
             &argv,
@@ -123,6 +124,11 @@ impl Engine for Claude {
             );
         }
         let mut v = validate_verdict(so)?;
+        if let (Some(inputs), Some(models)) = (&cfg.inputs, res["modelUsage"].as_object()) {
+            for model in models.keys() {
+                inputs.reported(model);
+            }
+        }
         v.meta = Meta {
             duration_s: start.elapsed().as_secs(),
             cost_usd: res["total_cost_usd"].as_f64(),
@@ -142,7 +148,7 @@ impl Engine for Claude {
             v.meta.cached_tokens = Some(read);
             v.meta.output_tokens = u["output_tokens"].as_u64();
         }
-        input.verify(&mut v)?;
+        input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
 }
@@ -150,7 +156,7 @@ impl Engine for Claude {
 /// Why Claude Code gave up, from its `--output-format json` result. A failure with a message has it in `result` (kept
 /// quoted, as the quota and sign-in checks read it); one that stopped on the way — too many turns, an error while
 /// running — has no `result`, only `subtype` and `errors` (seen 2026-12: every such failure was recorded as `null`).
-fn error_text(res: &Value) -> String {
+pub(super) fn error_text(res: &Value) -> String {
     if res["result"].as_str().is_some_and(|s| !s.trim().is_empty()) {
         return crate::util::truncate(&res["result"].to_string(), 500);
     }

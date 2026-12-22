@@ -8,6 +8,7 @@ pub mod github;
 pub mod github_auth;
 pub mod gitlab;
 pub mod http;
+pub(crate) mod parts;
 pub mod registry;
 
 use std::collections::{HashMap, HashSet};
@@ -77,6 +78,72 @@ pub type DiffLines = HashMap<String, HashSet<u64>>;
 /// How much of a PR's discussion is given to the reviewer (the newest part).
 pub const DISCUSSION_CHARS: usize = 12000;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReviewReceipt {
+    pub url: String,
+    pub id: u64,
+    pub event: String,
+}
+
+impl ReviewReceipt {
+    /// GitHub and Gitea both expose atomic reviews with these fields. Never
+    /// infer success from an ordinary comment, a similar message or a timestamp.
+    pub fn match_page(
+        found: &mut Option<Self>,
+        rows: &[Value],
+        pr: &Pr,
+        me: &str,
+        marker: &str,
+    ) -> Result<()> {
+        for row in rows {
+            if !row["user"]["login"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(me))
+                || row["commit_id"] != pr.head
+                || row["body"].as_str().and_then(|s| s.lines().last()) != Some(marker)
+            {
+                continue;
+            }
+            let event = match row["state"].as_str() {
+                Some("APPROVED") => "APPROVE",
+                Some("COMMENTED" | "COMMENT") => "COMMENT",
+                _ => anyhow::bail!("cannot confirm the review state"),
+            };
+            anyhow::ensure!(found.is_none(), "multiple matching reviews");
+            *found = Some(Self {
+                id: row["id"]
+                    .as_u64()
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| anyhow!("missing review ID"))?,
+                url: row["html_url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("missing review URL"))?
+                    .into(),
+                event: event.into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Only an explicit rejection can permit a second POST after an attempted write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rejection {
+    InlineLocation,
+    Approval,
+    RetryLater,
+    Other,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "review rejected ({self:?})")
+    }
+}
+
+impl std::error::Error for Rejection {}
+
 pub trait Forge: Send + Sync {
     fn current_user(&self) -> Result<String>;
     fn fetch_pr(&self, repo: &str, number: u64) -> Result<Pr>;
@@ -96,7 +163,42 @@ pub trait Forge: Send + Sync {
     }
     fn diff_lines(&self, pr: &Pr) -> Result<DiffLines>;
     /// Returns (html_url, review id).
-    fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)>;
+    fn post_review(&self, pr: &Pr, review: &Value) -> Result<(String, u64)> {
+        // Standalone adapter calls retain their original commit markers.
+        // The engine uses post_parts with durable checkpoints for these hosts.
+        self.post_parts(
+            pr,
+            review,
+            &mut parts::Writer {
+                id: "",
+                progress: parts::Progress::default(),
+                save: &mut |_| Ok(()),
+                check: &|_| Ok(()),
+            },
+        )
+    }
+    /// Durable delivery is supported for atomic reviews with lookup or for
+    /// hosts implementing the per-request protocol below.
+    fn review_endpoint(&self) -> Option<&str> {
+        None
+    }
+    fn supports_review_marker(&self) -> bool {
+        true
+    }
+    fn multipart(&self) -> bool {
+        false
+    }
+    fn post_parts(
+        &self,
+        _pr: &Pr,
+        _review: &Value,
+        _writer: &mut parts::Writer<'_>,
+    ) -> Result<(String, u64)> {
+        anyhow::bail!("multi-request reviews are unavailable for this host")
+    }
+    fn lookup_review(&self, _pr: &Pr, _me: &str, _marker: &str) -> Result<Option<ReviewReceipt>> {
+        Ok(None)
+    }
     /// Whether this review created an approval that Nod can track for withdrawal.
     /// Some hosts keep a single vote per user, which may already exist.
     fn owns_approval(&self, _id: u64) -> bool {

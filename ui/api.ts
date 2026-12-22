@@ -10,7 +10,7 @@ export type { FindingView as Finding } from "./bindings";
 import { engineAvatars } from "./icons";
 import type {
   ApiEndpoint, Avatar, PoolModel, Check, DeviceCode, FeishuConnect, FeishuDeviceCode, FeishuPoll, FeishuWho, GithubPoll, GithubSession,
-  ModelList, Overview, Plugin, Row, UpdateState,
+  ModelList, Overview, Plugin, Row, UpdateState, FeedbackView, FeedbackRequest, Lesson, LinkedPreview,
 } from "./bindings";
 
 export interface Account { id: string; kind: string; url: string; enabled: boolean; token: string; settings?: Record<string, unknown> }
@@ -31,6 +31,15 @@ export interface LoadedConfig { config: Config; secrets: Record<string, boolean>
 export const api = {
   overview: (knownRevision?: string) => invoke<Overview>("overview", { knownRevision }),
   reviewDetail: (account: string, key: string) => invoke<Row>("review_detail", { account, key }),
+  linkedReview: (account: string, links: string[], fields: string[], version: string) =>
+    invoke<LinkedPreview>("linked_review", {account, links, fields, version}),
+  linkedReceipt: (ticket: string) => invoke<string | null>("linked_receipt", {ticket}),
+  releaseLinked: (account:string, key:string, id:string) => invoke<string>("release_linked", {account,key,id}),
+  previewReviewRules: (profile: { packs: Record<string, string>; rules: unknown[] }, path: string, sample: string) =>
+    invoke<[string, string, string][] | null>("preview_review_rules", { profile, path, sample }),
+  feedback: (request: FeedbackRequest) => invoke<FeedbackView>("review_feedback", { request }),
+  lessons: (account: string, repo: string) => invoke<Lesson[]>("review_lessons", { account, repo }),
+  revokeLesson: (account: string, repo: string, event: string) => invoke<void>("revoke_lesson", { account, repo, event }),
   config: () => invoke<LoadedConfig>("get_config"),
   save: (cfg: Config, clear: string[] = []) => invoke<string[]>("save_config", { cfg, clear }),
   catalog: (lang?: string) => invoke<Plugin[]>("catalog", { lang }),
@@ -38,6 +47,7 @@ export const api = {
   /** An engine's model list: the last one kept (instant), or fetched now with the window's settings. */
   engineModelsCached: (engine: string) => invoke<ModelList | null>("engine_models_cached", { engine }),
   engineModels: (cfg: Config, engine: string, clear: string[] = []) => invoke<ModelList>("engine_models", { cfg, engine, clear }),
+  testModel: (cfg: Config, engine: string, model: string, clear: string[]) => invoke<void>("test_model", { cfg, engine, model, clear }),
   checkPlugin: (cfg: Config, kind: string, id: string, clear: string[] = [], live = true) => invoke<Check[]>("check_plugin", { cfg, kind, id, clear, live }),
   testChannel: (cfg: Config, channel: string, clear: string[] = []) => invoke<string>("test_notification", { cfg, channel, clear }),
   fix: (action: string) => invoke<void>("fix", { action }),
@@ -62,6 +72,8 @@ export const api = {
   githubLogout: (account: Account) => invoke<void>("github_logout", { account }),
   approve: (account: string, key: string, sha: string) => invoke<void>("approve_pr", { account, key, sha }),
   withdraw: (account: string, key: string) => invoke<void>("withdraw_approval", { account, key }),
+  resolveDelivery: (account: string, key: string, id: string, resume: boolean) =>
+    invoke<void>("resolve_delivery", { account, key, id, resume }),
   updateStatus: () => invoke<UpdateState>("update_status"),
   checkUpdate: () => invoke<UpdateState>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
