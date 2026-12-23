@@ -456,6 +456,9 @@ pub(crate) struct ExecutionTask {
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct ExecutionView {
     pub tasks: Vec<ExecutionTask>,
+    // Top-level passes, including any requests made directly by a single reviewer.
+    pub phases: Vec<ExecutionTask>,
+    pub started: f64,
     pub requests: u32,
     pub limit: u32,
     pub attempts: u32,
@@ -533,20 +536,20 @@ impl Reviews {
         let mut view = self
             .conn
             .query_row(
-                "SELECT r.requests,r.request_limit,count(t.attempt),
-                    count(*) FILTER (WHERE t.state='interrupted'),r.deadline,r.state='active'
-             FROM review_runs r LEFT JOIN review_tasks t ON t.run_id=r.id
-             WHERE r.account=?1 AND r.key=?2 AND r.id=?3 GROUP BY r.id",
+                "SELECT requests,request_limit,started,deadline,state='active'
+                 FROM review_runs WHERE account=?1 AND key=?2 AND id=?3",
                 [account, key, id],
                 |row| {
                     Ok(ExecutionView {
                         tasks: vec![],
+                        phases: vec![],
                         requests: row.get(0)?,
                         limit: row.get(1)?,
-                        attempts: row.get(2)?,
-                        interrupted: row.get(3)?,
-                        deadline: row.get(4)?,
-                        active: row.get(5)?,
+                        attempts: 0,
+                        interrupted: 0,
+                        started: row.get(2)?,
+                        deadline: row.get(3)?,
+                        active: row.get(4)?,
                     })
                 },
             )
@@ -556,20 +559,28 @@ impl Reviews {
             // expose checkpoint contents, prompts or model-generated task names.
             let mut query = self.conn.prepare(
                 "SELECT task_id,attempt,state,coalesce(engine,''),coalesce(model,''),requests
-                 FROM review_tasks WHERE run_id=?1 AND instr(task_id,'/')>0 ORDER BY rowid",
+                 FROM review_tasks WHERE run_id=?1 ORDER BY rowid",
             )?;
-            row.tasks = query
-                .query_map([id], |r| {
-                    Ok(ExecutionTask {
-                        task: r.get(0)?,
-                        attempt: r.get(1)?,
-                        state: r.get(2)?,
-                        engine: r.get(3)?,
-                        model: r.get(4)?,
-                        requests: r.get(5)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+            let tasks = query.query_map([id], |r| {
+                Ok(ExecutionTask {
+                    task: r.get(0)?,
+                    attempt: r.get(1)?,
+                    state: r.get(2)?,
+                    engine: r.get(3)?,
+                    model: r.get(4)?,
+                    requests: r.get(5)?,
+                })
+            })?;
+            for task in tasks {
+                let task = task?;
+                row.attempts += 1;
+                row.interrupted += u32::from(task.state == "interrupted");
+                if task.task.contains('/') {
+                    row.tasks.push(task);
+                } else {
+                    row.phases.push(task);
+                }
+            }
         }
         Ok(view)
     }
@@ -631,6 +642,10 @@ mod tests {
             (2, 3, 3, 1)
         );
         assert_eq!(x.tasks.len(), 1);
+        assert_eq!(x.phases.len(), 2);
+        assert_eq!(x.phases[1].task, "base");
+        assert_eq!(x.phases[1].attempt, 2);
+        assert_eq!(x.started, 1.);
         assert_eq!(x.tasks[0].task, "base/plan");
         assert_eq!(x.tasks[0].state, "succeeded");
         assert!(x.active);

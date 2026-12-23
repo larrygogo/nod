@@ -104,6 +104,7 @@ impl Verifier<'_> {
         let mut failed = false;
         for pick in self.order {
             if pick == self.pick
+                || !limited.compatible_route(pick)
                 || !eligible(self.primary, pick)
                 || identity(self.primary, &pick.model).is_some_and(|name| first.contains(&name))
             {

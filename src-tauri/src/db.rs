@@ -74,6 +74,11 @@ CREATE TRIGGER IF NOT EXISTS review_run_retired AFTER UPDATE OF state ON review_
             state=CASE WHEN state='running' THEN 'cancelled' ELSE state END
             WHERE run_id=NEW.id;
     END;
+CREATE TRIGGER IF NOT EXISTS review_queue_retired AFTER UPDATE OF state ON review_runs
+    WHEN OLD.state='active' AND NEW.state!='active'
+    BEGIN
+        UPDATE review_tasks SET state='cancelled' WHERE run_id=NEW.id AND state='queued';
+    END;
 CREATE TRIGGER IF NOT EXISTS review_pr_updated AFTER UPDATE OF entry ON prs
     WHEN json_valid(NEW.entry)
     BEGIN

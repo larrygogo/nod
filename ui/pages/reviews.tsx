@@ -10,6 +10,8 @@ import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { FindingFeedback } from "../components/finding-feedback";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
+import { displaySummary, failedStage, isDiscussion, reviewHistory, taskKey } from "../review-execution";
+import { ExecutionDetails, ReviewProgress, taskName } from "../components/review-execution";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
 
@@ -20,44 +22,15 @@ export function clock(ts: number): string {
   return d.toDateString() === now.toDateString() ? hm : `${d.getMonth() + 1}-${d.getDate()} ${hm}`;
 }
 
-// "needs" is the overview's "N more": open PRs that wait on you; not a tab, a removable bar above the list
-
 type Filter = "all" | "approved" | "commented" | "active" | "failed" | "needs";
-const taskRoles: Record<string, Key> = {
-  quality: "qa.task",
-  plan: "rv.plan", lead: "rv.lead", module: "rv.module", bugs: "rv.bugs",
-  verify: "rv.verify", contract: "rv.contract", second: "rv.second",
-};
-const taskStates: Record<string, Key> = {
-  running: "rv.running_task", succeeded: "rv.finished_task", waiting: "rv.waiting_task",
-  failed: "rv.failed_task", cancelled: "rv.cancelled_task", partial: "rv.partial_task", interrupted: "rv.interrupted_task",
-};
-
-function TaskList({ execution }: { execution: Row["execution"] }) {
-  if (!execution?.tasks?.length) return null;
-  return <details class="review-tasks" open={execution.active}>
-    <summary>{t("rv.task_details", { n: execution.tasks.length })}</summary>
-    {execution.tasks.map((task) => {
-      const [pass, id] = task.task.split("/");
-      const [role, index] = id.split("_");
-      const name = taskRoles[role] ? t(taskRoles[role]) : role;
-      const state = taskStates[task.state] ? t(taskStates[task.state]) : task.state;
-      return <div class="review-task small" key={task.task + "/" + task.attempt}>
-        <span>{pass === "discussion" && t("rv.discussion_task")}{name}{index !== undefined && ` #${Number(index) + 1}`}</span>
-        <span class="muted ellipsis" title={task.model}>{[task.engine, task.model].filter(Boolean).join(" · ")}</span>
-        <span>{t("rv.requests", { n: task.requests })}</span>
-        <span>{state}</span>
-      </div>;
-    })}
-  </details>;
-}
+const quickFilters = ["all", "needs", "active"] as const;
 const match: Record<Filter, (r: Row) => boolean> = {
   all: () => true,
   approved: isApproved,
   // Once a PR is merged or closed it no longer needs attention, so "Not approved" focuses on open PRs only.
   commented: (r) => isOpen(r) && isNotApproved(r),
   active: (r) => ["queued", "reviewing", "awaiting_ci", "retry"].includes(r.status),
-  failed: (r) => isOpen(r) && r.status === "failed",
+  failed: (r) => isOpen(r) && r.status === "failed" && !r.disputed && !r.manual_review,
   needs: needsYou,
 };
 
@@ -105,12 +78,12 @@ export function ReviewsPage() {
     }
   }, [review]);
 
-  const rows = useMemo(() => {
+  const candidates = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return ov.rows.filter((r) => match[filter](r)
-      && (!engineFilter || r.engine === engineFilter || r.rounds.some((x) => x.engine === engineFilter))
+    return ov.rows.filter((r) => (!engineFilter || r.engine === engineFilter || r.rounds.some((x) => x.engine === engineFilter))
       && (!needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle))));
-  }, [ov.rows, q, filter, engineFilter]);
+  }, [ov.rows, q, engineFilter]);
+  const rows = useMemo(() => candidates.filter(match[filter]), [candidates, filter]);
   const id = (r: Row) => `${r.account}/${r.key}`;
   // nothing picked: the right side is home (what waits on you, the week, the engines), not the first review
   const picked = ov.rows.find((r) => id(r) === review) ?? null;
@@ -163,6 +136,12 @@ export function ReviewsPage() {
             <button class="icon-btn new-review home-btn" aria-label={t("rv.home")} title={t("rv.home")} onClick={() => go("reviews", "__home")}><Icon name="home" size={17} /></button>
             <Button icon="pr-add" onClick={() => setHand(true)}>{t("btn.by_hand")}</Button>
           </div>
+          <div class="segmented review-filters" role="group" aria-label={t("run.toggle_filters")}>
+            {quickFilters.map((f) => <button key={f} aria-pressed={filter === f} class={filter === f ? "on" : ""}
+              onClick={() => setFilter(f)}>
+              {f === "needs" ? t("run.quick") : filterName(f)} <span>{candidates.filter(match[f]).length}</span>
+            </button>)}
+          </div>
           {/* paused is something to know before trusting the list: said in words, with the way back (I14) */}
           {ov.status.state === "paused" && (
             <div class="filter-bar paused-bar"><Icon name="pause" size={14} /><span class="grow">{t("state.paused")}</span>
@@ -172,8 +151,8 @@ export function ReviewsPage() {
             <div class="filter-bar"><Icon name="refresh" size={14} /><span class="grow">{t(ov.status.state === "paused" ? "rv.want_paused" : "rv.want", { k: want })}</span>
               <button class="icon-btn" aria-label={t("btn.cancel")} title={t("btn.cancel")} onClick={() => setWant(null)}><Icon name="x" size={14} /></button></div>
           )}
-          {filter !== "all" && (
-            <div class="filter-bar"><Icon name="filter" size={14} /><span class="grow">{filter === "needs" ? t("rv.f.needs_n", { n: ov.rows.filter(needsYou).length }) : filterName(filter)}</span>
+          {!quickFilters.some((f) => f === filter) && (
+            <div class="filter-bar"><Icon name="filter" size={14} /><span class="grow">{filterName(filter)}</span>
               <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setFilter("all")}><Icon name="x" size={14} /></button></div>
           )}
           {engineFilter && (
@@ -229,20 +208,47 @@ function FindingList({ findings }: { findings: Row["findings"] }) {
 function FindingItems({ findings }: { findings: Row["findings"] }) {
   return (
     <ul class="findings">
-      {[...findings].sort((a, b) => SEV.indexOf(a.severity as never) - SEV.indexOf(b.severity as never)).map((f) => (
-        <li class={f.introduced_by_pr ? "" : "old"}>
+      {[...findings].sort((a, b) => SEV.indexOf(a.severity as never) - SEV.indexOf(b.severity as never)).map((f, i) => {
+        const [title, raised] = splitRaised(f.title);
+        const path = f.path && (f.line ? `${f.path}:${f.line}` : f.path);
+        const label = <span class="finding-heading">
           <span class={`sev ${f.severity}`}>{t(`sev.${f.severity}` as Key)}</span>
-          <div class="grow">
-            <div>{splitRaised(f.title)[0]}{splitRaised(f.title)[1] && <span class="raised">{t("rv.raised")}</span>}</div>
-            {/* a long path is cut from the left, so the file name and line stay in view */}
-            {f.path && <div class="find-path mono small muted" title={`${f.path}${f.line ? `:${f.line}` : ""}`}>
-              <bdi>{f.path}{f.line ? `:${f.line}` : ""}</bdi></div>}
-            {f.feedback && <FindingFeedback key={f.feedback.run + f.feedback.issue} value={f.feedback} title={f.title} />}
-          </div>
-        </li>
-      ))}
+          <span class="grow">{title}{raised && <span class="raised">{t("rv.raised")}</span>}
+            {path && <span class="find-path mono small muted" title={path}><bdi>{path}</bdi></span>}
+          </span>
+        </span>;
+        return <li key={`${path}|${title}|${i}`} class={f.introduced_by_pr ? "" : "old"}>
+          {f.body || f.verification ? <details open={i === 0 && f.introduced_by_pr}>
+            <summary>{label}<Icon name="chevron" size={14} /></summary>
+            <div class="finding-body">
+              {f.body && <p>{f.body}</p>}
+              {f.verification && f.verification !== f.body && <>
+                <h4>{t("run.verification")}</h4><p>{f.verification}</p>
+              </>}
+            </div>
+          </details> : label}
+          {f.feedback && <FindingFeedback key={f.feedback.run + f.feedback.issue} value={f.feedback} title={f.title} />}
+        </li>;
+      })}
     </ul>
   );
+}
+
+function CurrentFindings({ findings }: { findings: Row["findings"] }) {
+  const [filter, setFilter] = useState("");
+  const levels = SEV.filter(s => findings.some(f => f.severity === s));
+  const active = levels.some(s => s === filter) ? filter : "";
+  if (findings.length === 0) return <p class="muted">{t("rv.no_findings")}</p>;
+  return <section>
+    <div class="review-section-title">
+      <h3>{t("run.findings")} <span class="muted small">{findings.length}</span></h3>
+      {levels.length > 1 && <div class="segmented severity-filter">
+        {["", ...levels].map(s => <button key={s} class={active === s ? "on" : ""} aria-pressed={active === s}
+          onClick={() => setFilter(s)}>{s ? t(`sev.${s}` as Key) : t("rv.all")}</button>)}
+      </div>}
+    </div>
+    <FindingList findings={active ? findings.filter(f => f.severity === active) : findings} />
+  </section>;
 }
 
 type Round = Row["rounds"][number];
@@ -251,7 +257,7 @@ type Round = Row["rounds"][number];
  *  round" (or not) is seen at a glance. The sentence says the same in words, counting high and medium. */
 function RoundTrend({ rounds }: { rounds: Round[] }) {
   // a round with no summary was not reviewed (e.g. approved directly before Nod got to it): it says nothing about issues
-  const xs = [...rounds].reverse().filter((x) => x.summary || x.findings.length > 0);
+  const xs = [...rounds].reverse().filter((x) => !x.error && (x.summary || x.findings.length > 0));
   if (xs.length < 2) return null;
   const max = Math.max(1, ...xs.map((x) => x.findings.length));
   // the sentence follows the PR's own issues; old ones do not change with its commits
@@ -260,8 +266,8 @@ function RoundTrend({ rounds }: { rounds: Round[] }) {
   const line = last < first ? t("rd.trend_down", { n: xs.length, a: first, b: last })
     : last > first ? t("rd.trend_up", { n: xs.length, a: first, b: last }) : t("rd.trend_same", { n: xs.length, a: last });
   return (
-    <figure class="trend">
-      <figcaption>{line}</figcaption>
+    <details class="trend">
+      <summary>{line}</summary>
       <div class="trend-bars" style={{ gridTemplateColumns: `repeat(${xs.length}, minmax(0, 28px))` }}>
         {xs.map((x, i) => {
           const c = sevCounts(x.findings);
@@ -279,7 +285,7 @@ function RoundTrend({ rounds }: { rounds: Round[] }) {
       </div>
       <div class="trend-legend">{(["high", "medium", "low", "nit"] as const).map((s) => <span><i class={s} />{t(`sev.${s}` as Key)}</span>)}
         <span><Icon name="check" size={11} />{t("rd.approved")}</span></div>
-    </figure>
+    </details>
   );
 }
 
@@ -296,7 +302,7 @@ function roundOutcome(x: Round): { text: string; tone: string } {
   return { text: t("rd.not_posted"), tone: "muted" };
 }
 
-const LIST_W = { def: 376, min: 340, store: "reviews.listW" };
+const LIST_W = { def: 324, min: 300, store: "reviews.listW" };
 // the right side keeps at least 420 px: the overview (week chart, engine cards) is drawn for that
 const HOME_MIN = 420;
 const maxListW = () => Math.max(LIST_W.min, Math.min(760, Math.round(window.innerWidth * 0.6), window.innerWidth - HOME_MIN));
@@ -453,7 +459,8 @@ function RepoMenu({ r }: { r: Row }) {
       onClick: () => rule((x) => { x.approve.exclude_repos = toggled(x.approve.exclude_repos, repo, !noApprove); },
         t(noApprove ? "who.repo_approve_done" : "who.repo_no_approve_done", { x: repo })) },
   ];
-  return <PopMenu items={items} label={repo} left triggerClass="who-chip" trigger={<>{r.key}<Icon name="chevron" size={12} /></>} />;
+  return <PopMenu items={items} label={r.key} left triggerClass="who-chip"
+    trigger={<><span class="ellipsis">{repo}</span><span>{r.key.slice(repo.length)}</span><Icon name="chevron" size={12} /></>} />;
 }
 
 /** The PR's author in a review's header: show only their PRs, open their profile, and the rules for them. */
@@ -488,7 +495,7 @@ function AuthorMenu({ r }: { r: Row }) {
       : { label: t("who.always", { x: who }), icon: "shield", onClick: () => setTrusting(true) },
   ];
   return <>
-    <PopMenu items={items} label={who} left triggerClass="who-chip" trigger={<>{who}<Icon name="chevron" size={12} /></>} />
+    <PopMenu items={items} label={who} left triggerClass="who-chip" trigger={<><span class="ellipsis">{who}</span><Icon name="chevron" size={12} /></>} />
     {trusting && (
       <Dialog title={t("who.always_title", { x: who })} onClose={() => setTrusting(false)}
         footer={<>
@@ -516,15 +523,16 @@ function SelectedReview({ selected, revision }: { selected: Row; revision: strin
   }, [selected.account, selected.key, revision, retry]);
   if (error) return <Empty icon="info" action={<Button onClick={() => setRetry((n) => n + 1)}>{t("btn.retry")}</Button>}>{error}</Empty>;
   if (!detail || detail.head !== selected.head) return <span class="spinner" />;
-  return <Detail r={detail} />;
+  return <Detail key={detail.head} r={detail} />;
 }
 
 export function Detail({ r }: { r: Row }) {
   const { catalog, toast, refresh, go } = useStore();
   const waiting = r.status === "retry" && r.wait_until > 0;
-  // not reviewed this time: reviewing again is the way forward, approving without a review is the exception
-  const unreviewed = r.status === "failed" || waiting;
-  const checkEngine = <Button small onClick={() => go("plugins", `__plugin:engine:${r.engine}`)}>{t("rv.check_engine")}</Button>;
+  const issue = r.status === "failed" && !r.event && r.error ? failedStage(r.execution) : undefined;
+  const checkId = issue?.failed.engine || r.engine;
+  const checkEngine = <Button small onClick={() => go("plugins", `__plugin:engine:${checkId}`)}>{t("rv.check_engine")}</Button>;
+  const summaryText = (s: string) => displaySummary(s, t("rv.full_bugs"), t("rv.full_second"));
   const [confirm, setConfirm] = useState<"" | "approve" | "withdraw">("");
   const [delivery, setDelivery] = useState<{ id: string; resume: boolean } | null>(null);
   const selectedDelivery = r.delivery_checks.find((x) => x.id === delivery?.id);
@@ -560,61 +568,78 @@ export function Detail({ r }: { r: Row }) {
     } catch (e) { toast(errText(e), "bad"); }
   };
   const pname = (id: string) => catalog.find((p) => p.id === id)?.name ?? id;
-  const engineIcon = catalog.find((p) => p.id === r.engine)?.icon ?? "plugin";
   // which engine and model ran a round (an approval given without a review has neither)
   const who = (x: Round) => [x.engine ? pname(x.engine) : x.summary ? pname(r.engine) : "", x.model].filter(Boolean).join(" · ");
   // how much of the round's input came from the prompt cache, when the engine said; the token counts on hover
   const cache = (x: Round) => { const c = cacheLabel(x.input_tokens, x.cached_tokens); return c && <> · <span title={c.tip}>{c.text}</span></>; };
-  // the latest review that gave a verdict is shown in full; every other one, failed ones included, one line each
-  const latest = r.rounds.find((x) => !x.error);
-  const earlier = r.rounds.filter((x) => x !== latest);
-  // the main button: approve when that is possible, else review again; the rest go in "⋯"
-  const againFirst = unreviewed && canAgain;
-  const more = [
-    ...(againFirst && canApprove ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
-    ...(!againFirst && canAgain && canApprove ? [{ label: t("rv.again"), icon: "refresh", onClick: again }] : []),
+  const { pending, current: latest, earlier, previous, groups } = reviewHistory(r);
+  const [tab, setTab] = useState<"summary" | "tasks" | "history">("summary");
+  const [focus, setFocus] = useState("");
+  const [prior, setPrior] = useState<Round | undefined>();
+  const root = useRef<HTMLElement>(null);
+  const roundId = (x: Round) => `${x.sha}|${x.at}`;
+  const show = (value: typeof tab, task = "", round?: Round) => {
+    setFocus(task);
+    setPrior(round);
+    setTab(value);
+  };
+  useEffect(() => {
+    const pane = root.current?.closest(".split-detail");
+    if (pane && !focus && !prior) pane.scrollTop = 0;
+    if (prior) root.current?.querySelector("details.round[open]")?.scrollIntoView({ block: "nearest" });
+  }, [tab, focus, prior]);
+  const execution = r.execution;
+  const activeTab = tab === "tasks" && !execution ? "summary" : tab;
+  const risks = (findings: Row["findings"]) => {
+    const counts = sevCounts(findings.filter(f => f.introduced_by_pr));
+    return [counts.high && t("rv.n_high", { n: counts.high }), counts.medium && t("rv.n_medium", { n: counts.medium })]
+      .filter(Boolean).join(" · ");
+  };
+  const risk = risks(r.findings);
+  const canConfirm = canApprove && !r.direct_busy && (!sent || !!r.action_msg);
+  const more: MenuItem[] = [
+    ...(canConfirm ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
     ...(canAgain ? [{ label: t("rv.again_with"), icon: "refresh", onClick: () => setPicking(true) }] : []),
     ...(canWithdraw ? [{ label: t("rv.withdraw"), icon: "x", danger: true, onClick: () => setConfirm("withdraw") }] : []),
   ];
   return (
-    <article class="detail">
+    <article class="detail" ref={root}>
       <header>
-        <div class="detail-top">
-          <h2>{r.title || r.key}</h2>
+        <div class="review-source">
+          <div class="detail-src" title={`${pname(r.platform)} · ${r.account}`}>
+            <Tile icon={catalog.find((p) => p.id === r.platform)?.icon ?? "plugin"} size={16} />
+            <RepoMenu r={r} />
+          </div>
           <div class="detail-actions">
             {r.url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.url)}>{t("btn.open_pr")}</Button>}
             {r.review_url && <Button small kind="quiet" icon="external" onClick={() => api.url(r.review_url!)}>
-              {t(r.status === "closed" && !r.event ? "btn.open_last_review" : "btn.open_review")}</Button>}
-            {canApprove && !againFirst && (
-              <Button small kind="primary" icon="check" busy={r.direct_busy || (sent && !r.action_msg)} onClick={() => setConfirm("approve")}>{t("rv.approve")}</Button>
-            )}
-            {(againFirst || !canApprove) && canAgain && <Button small icon="refresh" onClick={again}>{t("rv.again")}</Button>}
+              {t(pending || !r.event ? "btn.open_last_review" : "btn.open_review")}</Button>}
+            {canAgain && <Button small icon="refresh" onClick={again}>{t("rv.again")}</Button>}
             <MoreMenu items={more} />
           </div>
         </div>
+        <h2>{r.title || r.key}</h2>
         <div class="muted small detail-sub">
-          {/* where it comes from first (I13): the code host's mark, then the PR, its author, when, and the engine */}
-          <span class="detail-src" title={`${pname(r.platform)}${r.account.toLowerCase() !== r.platform.toLowerCase() && pname(r.platform).toLowerCase() !== r.account.toLowerCase() ? ` · ${r.account}` : ""}`}>
-            <Tile icon={catalog.find((p) => p.id === r.platform)?.icon ?? "plugin"} size={16} /></span>
-          <RepoMenu r={r} />
-          {/* each later item carries its own "·", so a wrapped line never ends on a lone dot */}
-          <span class="meta-item"><span class="sep">·</span><AuthorMenu r={r} /></span>
-          {r.queued_at > 0 && (
-            <span class="meta-item" title={new Date(r.queued_at * 1000).toLocaleString()}>
-              <span class="sep">·</span>{t("rd.requested", { time: ago(r.queued_at) })}
-            </span>
-          )}
-          {r.engine && <span class="meta-item detail-src" title={pname(r.engine)}><span class="sep">·</span><Tile icon={engineIcon} size={16} /><span>{pname(r.engine)}</span></span>}
-          {r.execution && (
-            <span class="meta-item" title={t("rv.request_help", { attempts: r.execution.attempts, interrupted: r.execution.interrupted })}>
-              <span class="sep">·</span>
-              {t("rv.requests", { n: r.execution.limit ? `${r.execution.requests}/${r.execution.limit}` : r.execution.requests })}
-              {r.execution.attempts > 1 && <> · {t("rv.attempts", { n: r.execution.attempts })}</>}
-              {r.execution.active && <> · {t("rv.deadline", { time: clock(r.execution.deadline) })}</>}
-            </span>
-          )}
-          <span class="meta-item"><span class="sep">·</span><span class={`state-label ${tone(r)}`}>{statusLabel(r)}</span></span>
+          <AuthorMenu r={r} />
+          {r.sha && <span class="meta-item mono" title={r.head}><span class="sep">·</span>{r.sha}</span>}
+          {r.queued_at > 0 && <span class="meta-item" title={new Date(r.queued_at * 1000).toLocaleString()}>
+            <span class="sep">·</span>{t("rd.requested", { time: ago(r.queued_at) })}
+          </span>}
+          {execution?.tasks.some(j => j.task.endsWith("/plan")) &&
+            <span class="meta-item"><span class="sep">·</span>{t("run.mode")}</span>}
           {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
+          {(r.direct_busy || (sent && !r.action_msg)) && <span class="meta-item"><span class="spinner" />{t("run.approving")}</span>}
+        </div>
+        <div class="review-tabs" role="group" aria-label={t("rv.title")}>
+          <button aria-pressed={activeTab === "summary"} onClick={() => show("summary")}>
+            {t(pending ? "run.progress" : "run.result")}
+          </button>
+          {execution && <button aria-pressed={activeTab === "tasks"} onClick={() => show("tasks")}>
+            {t("run.usage")}{execution.tasks.length > 0 && <small>{execution.tasks.length}</small>}
+          </button>}
+          <button aria-pressed={activeTab === "history"} onClick={() => show("history")}>
+            {t("run.history")}{earlier.length > 0 && <small>{earlier.length}</small>}
+          </button>
         </div>
       </header>
       {picking && <AgainWithDialog r={r} onClose={(sent) => { setPicking(false); if (sent) later(); }} />}
@@ -625,6 +650,7 @@ export function Detail({ r }: { r: Row }) {
             <Button kind={confirm === "approve" ? "primary" : "danger"} onClick={() => act(confirm as "approve" | "withdraw")}>
               {t(confirm === "approve" ? "rv.approve" : "rv.withdraw")}</Button>
           </>}>
+          {confirm === "approve" && pending && <Note tone="warn">{t("run.ongoing")}</Note>}
           <p>{t(confirm === "approve" ? "rv.approve_body" : "rv.withdraw_body", { sha: r.sha, key: r.key })}</p>
         </Dialog>
       )}
@@ -650,56 +676,88 @@ export function Detail({ r }: { r: Row }) {
         <Note>{t(r.commented ? "rv.closed_commented" : r.earlier_approved ? "rv.not_posted_earlier" : "rv.not_posted", { sha: r.sha })}</Note>
       )}
       {r.action_msg && !r.direct_busy && <Note tone="warn">{r.action_msg}</Note>}
-      <TaskList execution={r.execution} />
-      {r.checks?.map((check, i) => <Note key={i}>{check}</Note>)}
-      {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
-      {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
-      {r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
-        <Note tone="bad">
-          <p>{t("rv.failed_note")}</p>
-          <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
-          {checkEngine}
-        </Note>
-      ))}
-
-      {r.rounds.length >= 2 && <RoundTrend rounds={r.rounds} />}
-
-      {(r.summary || r.findings.length > 0 || tone(r) === "busy") && (
-        <section class="round current">
-          <h3 class="round-meta">
-            {latest && latest.sha === r.sha && <span class="muted small round-head">
-              <span class="mono">{latest.sha}</span> · {ago(latest.at)}{who(latest) && <> · {who(latest)}</>} · <span class={`state-label ${roundOutcome(latest).tone}`}>{roundOutcome(latest).text}</span>
-              {cache(latest)}{latest.duration_s != null && <> · {t("rd.duration", { time: duration(latest.duration_s) })}</>}
-            </span>}
-          </h3>
-          {/* reviewing now: which engine and model are at it (the one before failed, when the next took over) */}
-          {r.status === "reviewing" && r.running_engine ? (
-            <p class="reviewing-with"><span class="spinner" />
-              <span>{t("rv.reviewing_with", { e: pname(r.running_engine), m: r.running_model || t("rv.engine_default_model") })}</span></p>
-          ) : !r.summary && !r.error && tone(r) === "busy" && <p class="muted">{t("rv.waiting")}</p>}
-          {r.summary && r.status !== "reviewing" && <p class="summary">{r.summary}</p>}
-          {r.reasons.length > 0 && !(r.status === "closed" && !r.event && r.summary) && (
-            <div class={`reasons-box${r.direct ? " muted" : ""}`}><Icon name="alert" size={15} /><span><b>{t(r.direct ? "rv.direct_why" : r.status === "closed" ? "rv.closed_note" : "rv.blocked")}</b>{r.reasons.join(" · ")}</span></div>
-          )}
-          {(r.summary || r.findings.length > 0) && (
-            <div class="sub"><FindingList findings={r.findings} /></div>
-          )}
-        </section>
-      )}
-
-      {earlier.length > 0 && (
-        <section class="rounds">
-          <h3>{t("rd.earlier")} <span class="muted">{earlier.length}</span></h3>
-          {earlier.map((x) => {
+      {activeTab === "tasks" && execution && <ExecutionDetails run={execution} focus={focus} agentName={pname} />}
+      {activeTab === "summary" && <>
+        {pending ? <ReviewProgress r={r} engine={r.running_engine ? pname(r.running_engine) : ""}
+          deadline={execution ? clock(execution.deadline) : ""} inspect={(task) => show("tasks", task)} />
+          : <div class="review-box run-status">
+            <div class="run-title">
+              <span class={`run-symbol ${tone(r)}`}>
+                <Icon name={tone(r) === "good" ? "check-circle" : ["bad", "warn"].includes(tone(r)) ? "alert" : "info"} size={20} />
+              </span>
+              <div class="grow">
+                <h3>{issue && latest?.has_summary ? t("rv.partial_result") : statusLabel(r)}{risk && <> · {risk}</>}</h3>
+                {latest && <div class="muted small">
+                  {ago(latest.at)}{who(latest) && <> · {who(latest)}</>}
+                  {roundOutcome(latest).text !== statusLabel(r) && <> · {roundOutcome(latest).text}</>}
+                  {cache(latest)}{latest.duration_s != null && <> · {t("rd.duration", { time: duration(latest.duration_s) })}</>}
+                </div>}
+              </div>
+            </div>
+            {r.summary && <p class="summary">{summaryText(r.summary)}</p>}
+            {r.reasons.length > 0 && !(r.status === "closed" && !r.event && r.summary) &&
+              <div class={`reasons-box${r.direct ? " muted" : ""}`}><Icon name="alert" size={15} />
+                <span>{(r.direct || r.status === "closed") && <b>{t(r.direct ? "rv.direct_why" : "rv.closed_note")}</b>}{r.reasons.join(" · ")}</span>
+              </div>}
+          </div>}
+        {waiting && <Note tone="warn">{r.wait_signin ? <><p>{t("rv.signin_wait")}</p>{checkEngine}</> : t("rv.quota_wait", { at: clock(r.wait_until) })}</Note>}
+        {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
+        {r.disputed && <Note tone="warn"><b>{t("ov.disputed_hint")}</b><p>{r.error}</p></Note>}
+        {!r.disputed && r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
+          <Note tone={r.manual_review ? "warn" : "bad"}>
+            {r.manual_review && <b>{t("ov.disputed_hint")}</b>}
+            {issue ? <>
+              <b>{t("rv.failed_at", { phase: t(isDiscussion(issue.failed) ? "run.discussion" : "run.base"), task: taskName(issue.failed) })}</b>
+              {latest?.has_summary && <p>{t("rv.kept", { done: issue.completed, total: issue.total })}</p>}
+              <p class="run-failure">{r.error}</p>
+              <div class="row-buttons">
+                <Button small onClick={() => show("tasks", taskKey(issue.failed))}>{t("rv.inspect_task")}</Button>
+                {issue.failed.engine && issue.failed.state === "failed" && !r.native_gemini_required?.length && checkEngine}
+              </div>
+            </> : r.manual_review ? <p class="run-failure">{r.error}</p> : <>
+              <p>{t("rv.failed_note")}</p>
+              <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
+              {checkEngine}
+            </>}
+          </Note>
+        ))}
+        {!pending && r.native_gemini_required?.map(id => <Note key={id} tone="warn">
+          <p>{t("rv.protocol", { engine: pname(id) })}</p>
+          <Button small onClick={() => go("plugins", `__plugin:engine:${id}`)}>{t("rv.native_settings")}</Button>
+        </Note>)}
+        {!pending && (r.summary || r.findings.length > 0) && <CurrentFindings findings={r.findings} />}
+        {r.checks?.length > 0 && <details class="review-checks" open={r.disputed}>
+          <summary>{t("run.checks")} · {r.checks.length}</summary>
+          {r.checks.map((check, i) => <Note key={i}>{check}</Note>)}
+        </details>}
+        {!latest && previous && <section>
+          <div class="review-section-title">
+            <h3>{t("run.previous")}</h3>
+            <button class="link small" onClick={() => show("history")}>{t("run.history")} <Icon name="chevron" size={13} /></button>
+          </div>
+          <button class="run-row review-box last-review" onClick={() => show("history", "", previous)}>
+            <Icon name="pr" size={16} />
+            <span class="grow"><span class="mono">{previous.sha}</span> · {ago(previous.at)} · {roundOutcome(previous).text}
+              <span class="muted small">{t("run.past_only")}</span></span>
+            <span class="muted small">{risks(previous.findings) || t("rd.n_findings", { n: previous.findings.length })}</span><Icon name="chevron" size={14} />
+          </button>
+        </section>}
+      </>}
+      {activeTab === "history" && <>
+        {earlier.length === 0 && <p class="muted">{t("run.no_history")}</p>}
+        {earlier.length > 0 && <RoundTrend rounds={earlier} />}
+        {[...groups].map(([sha, rounds]) => <section key={sha} class="rounds">
+          <h3 class="review-section-title"><span class="mono">{sha}</span>
+            <span class="muted small">{t("run.rows", { n: rounds.length })}</span></h3>
+          {rounds.map((x) => {
             const o = roundOutcome(x);
             const n = x.findings.length;
             // the review marks issues already raised in the discussion: list the new ones, fold the rest
             const fresh = x.findings.filter((f) => !splitRaised(f.title)[1]);
             const again = x.findings.filter((f) => splitRaised(f.title)[1]);
             return (
-              <details key={`${x.sha}|${x.at}`} class="round">
+              <details key={roundId(x)} class="round" open={!!prior && roundId(prior) === roundId(x)}>
                 <summary>
-                  <span class="mono">{x.sha}</span>
                   <span class="muted">{ago(x.at)}</span>
                   {who(x) && <span class="muted round-who">{who(x)}</span>}
                   <span class={`state-label ${o.tone}`}>{o.text}</span>
@@ -708,7 +766,11 @@ export function Detail({ r }: { r: Row }) {
                 </summary>
                 <div class="round-body">
                   {x.error && <p class="mono small round-error">{x.error}</p>}
-                  {x.summary && <p class="summary">{x.summary}</p>}
+                  {x.summary && <p class="summary">{summaryText(x.summary)}</p>}
+                  {x.execution && <details class="round-execution">
+                    <summary>{t("run.round_assignments")} · {t("run.rows", { n: x.execution.attempts })}<Icon name="chevron" size={13} /></summary>
+                    <div class="round-execution-body"><ExecutionDetails run={x.execution} agentName={pname} /></div>
+                  </details>}
                   {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} /> : <>
                     {fresh.length > 0 && <FindingList findings={fresh} />}
                     <details class="raised-fold"><summary><Icon name="chevron" size={13} />{t(fresh.length ? "rd.more_raised" : "rd.all_raised", { n: again.length })}</summary>
@@ -722,8 +784,8 @@ export function Detail({ r }: { r: Row }) {
               </details>
             );
           })}
-        </section>
-      )}
+        </section>)}
+      </>}
     </article>
   );
 }

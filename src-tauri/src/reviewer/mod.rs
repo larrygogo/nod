@@ -737,8 +737,19 @@ impl Reviewer for Router {
         let dual = followup == crate::config::Followup::DualFull;
         let plan = (!dual && followup != crate::config::Followup::Off)
             .then(|| recheck::Plan::build(files, ctx, wt, cfg));
-        let order = draw::review_order(cfg, &pr.repo, &self.me);
+        let mut order = draw::review_order(cfg, &pr.repo, &self.me);
+        if !order.is_empty() {
+            order.retain(|p| cfg.compatible_route(p));
+            if order.is_empty() {
+                bail!(crate::i18n::t(&cfg.language, "api.native_gemini"));
+            }
+        }
         with_failover(&pr.tracking_key(), &order, failed, started, |p| {
+            // A previous attempt (possibly a sibling) may have rejected
+            // this protocol since the draw. Do not charge another request.
+            if !cfg.compatible_route(p) {
+                bail!(crate::i18n::t(&cfg.language, "api.native_gemini"));
+            }
             let mut c = registry::with_exact_model(cfg, &p.engine, &p.model);
             if independent || dual || !audit.windows.is_empty() {
                 c.inputs = Some(audit.inputs());

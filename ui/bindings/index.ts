@@ -17,7 +17,7 @@ export type DeliveryCheck = { id: string, head: string, event: string, };
 
 export type ExecutionTask = { task: string, attempt: number, state: string, engine: string, model: string, requests: number, };
 
-export type ExecutionView = { tasks: Array<ExecutionTask>, requests: number, limit: number, attempts: number, interrupted: number, deadline: number, active: boolean, };
+export type ExecutionView = { tasks: Array<ExecutionTask>, phases: Array<ExecutionTask>, started: number, requests: number, limit: number, attempts: number, interrupted: number, deadline: number, active: boolean, };
 
 export type Row = { 
 /**
@@ -82,7 +82,7 @@ ai_blocked: boolean,
 /**
  * On an "always approve" rule as the config stands now: approving it is the rule, not overruling the AI.
  */
-always: boolean, at: number, queued_at: number, has_summary: boolean, delivery_checks: Array<DeliveryCheck>, execution: ExecutionView | null, checks: Array<string>, linked: LinkedReview | null, linked_members: Array<[string, string, Array<ContractFact>]>, };
+always: boolean, at: number, queued_at: number, has_summary: boolean, delivery_checks: Array<DeliveryCheck>, execution: ExecutionView | null, checks: Array<string>, disputed: boolean, manual_review: boolean, native_gemini_required: Array<string>, linked: LinkedReview | null, linked_members: Array<[string, string, Array<ContractFact>]>, };
 
 export type LinkedMember = { key: string, head: string, base: string, base_sha: string, author: string, };
 
@@ -102,9 +102,13 @@ export type FeedbackRequest = { account: string, key: string, run: string, head:
 
 export type Lesson = { event: string, key: string, guidance: string, expires: number, };
 
-export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, path: string, line: number, introduced_by_pr: boolean, };
+export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, body?: string, verification?: string, path: string, line: number, introduced_by_pr: boolean, };
 
 export type RoundView = { 
+/**
+ * The local run id used to attach the task journal to this round detail.
+ */
+run_id: string,
 /**
  * The commit, short.
  */
@@ -113,7 +117,11 @@ sha: string, at: number, engine: string, summary: string, event: string | null, 
  * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
  * = not known.
  */
-input_tokens: number | null, duration_s: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, has_summary: boolean, comments_pending: boolean, };
+input_tokens: number | null, duration_s: number | null, cached_tokens: number | null, output_tokens: number | null, partial_usage: boolean, has_summary: boolean, comments_pending: boolean, current: boolean,
+/**
+ * Task and Agent records for this round. Loaded by the detailed review command.
+ */
+execution: ExecutionView | null, };
 
 export type Check = { id: string, name: string, ok: boolean, 
 /**

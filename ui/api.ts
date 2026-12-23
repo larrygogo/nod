@@ -16,6 +16,7 @@ import type {
 export interface Account { id: string; kind: string; url: string; enabled: boolean; token: string; settings?: Record<string, unknown> }
 // The configuration is edited as JSON; the Rust side validates it. Only the parts the window touches are typed.
 export interface Config {
+  _geminiNative?: string[];
   language: string;
   forges?: Account[];
   plugins?: Record<string, Record<string, unknown>>;

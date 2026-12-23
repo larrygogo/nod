@@ -280,6 +280,9 @@ impl Engine {
             e.last_pr_status = st.clone();
         }
         let shown = st.or_else(|| e.last_pr_status.clone());
+        // Channels render the verdict as well as the notification text.
+        // Only the local copy retains the disputed reports.
+        self.prepare_notification(&mut e);
         let mut channels = e.channels.clone();
         let ok = match self.notifier.update(key, &e, shown.as_ref(), &mut channels) {
             Ok(ok) => ok,
@@ -295,6 +298,22 @@ impl Engine {
         });
         self.store.save();
         ok
+    }
+
+    pub(crate) fn prepare_notification(&self, e: &mut Entry) {
+        if let Some(v) = e.verdict.as_mut().filter(|v| v.meta.disputed) {
+            v.summary = if e.event.as_deref() == Some("APPROVE")
+                && !e.coverage_blocked
+                && e.verdict_sha == e.sha
+                && v.dispute_only()
+            {
+                t(self.lang(), "review.always_disputed")
+            } else {
+                v.unable_reason.clone()
+            };
+            v.findings.clear();
+            v.meta.checks.clear();
+        }
     }
 
     pub fn note(&self, key: &str, kind: &str, text: &str, link: Option<&str>) {
@@ -431,8 +450,8 @@ impl Engine {
                     || e.reviewed_at > horizon
                     || (matches!(e.status.as_str(), "failed" | "retry") && e.queued_at > horizon)
                     || !e.approve_ids.is_empty();
-                if RECALL.contains(&e.status.as_str())
-                    && recent
+                if ((RECALL.contains(&e.status.as_str()) && recent)
+                    || (e.status == "queued" && e.debounce_until > 0.))
                     && !cands.iter().any(|(k, _)| k == key)
                 {
                     if let Ok(rn) = parse_key(key) {
@@ -522,6 +541,10 @@ impl Engine {
                     e.started_at + runs * self.cfg.review.timeout_min * 60.0
                 });
                 if now() < deadline + 600.0 {
+                    continue;
+                }
+            } else if same && e.status == "queued" && e.debounce_until > 0. {
+                if now() < e.debounce_until {
                     continue;
                 }
             } else if same && (DONE_FOR_SHA.contains(&e.status.as_str()) || e.waiting()) {
@@ -885,7 +908,9 @@ impl Engine {
                     })
                 };
                 let mut v = ask(phase, disc)?;
-                if !aborted() && !v.findings.is_empty() {
+                // A mandatory evidence gap already prevents publication.
+                // Replaying the whole team on new comments cannot repair it.
+                if !aborted() && !v.meta.has_coverage_gap() && !v.findings.is_empty() {
                     if let Ok(latest) = self.forge.discussion(pr) {
                         if latest != disc && !latest.is_empty() {
                             if phase == tasks::Phase::Discussion {
@@ -898,13 +923,53 @@ impl Engine {
                                 "review.discussion_changed",
                                 || json!({"before_bytes":disc.len(),"after_bytes":latest.len()}),
                             );
-                            v = ask(tasks::Phase::Discussion, &latest)?;
+                            // A budget hold can occur before the recheck starts.
+                            // Keep the first pass for inspection only. Never
+                            // publish it or treat its resolutions as current.
+                            let retained = run.initial_findings_notice();
+                            // A discussion pass replays all assignments. Allow for
+                            // reuse of planning and a faster second pass, but don't
+                            // launch the team with only a fraction of its budget.
+                            let minimum =
+                                std::time::Duration::from_secs((v.meta.duration_s / 2).max(15));
+                            let recheck = run.time_left().and_then(|left| {
+                                if left < minimum {
+                                    let reason = if self.lang() == "en" {
+                                        "Not enough time left to recheck the discussion."
+                                    } else {
+                                        "剩余时间不足，已跳过讨论复查。"
+                                    };
+                                    return Err(tasks::Hold(reason.into()).into());
+                                }
+                                ask(tasks::Phase::Discussion, &latest)
+                            });
+                            match recheck {
+                                Ok(mut updated) => {
+                                    if updated.partial() && updated.findings.is_empty() {
+                                        updated.findings = v.findings;
+                                        updated.summary = format!("{retained}\n{}", v.summary);
+                                        updated.resolved.clear();
+                                        updated.require_manual(retained.into());
+                                    }
+                                    updated.meta.duration_s =
+                                        updated.meta.duration_s.saturating_add(v.meta.duration_s);
+                                    v = updated;
+                                }
+                                Err(err) if err.is::<tasks::Hold>() => {
+                                    v.require_manual(format!("{retained}\n{err}"));
+                                    v.summary = format!("{retained}\n{}", v.summary);
+                                    v.resolved.clear();
+                                    v.meta.partial_usage = true;
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                     }
                 }
                 v
             };
             v.meta.since = since.clone().unwrap_or_default();
+            v.meta.native_gemini_required = run.protocols.rejected();
             trace::emit(pr, "review.verdict", || trace::verdict(&v));
             if aborted() {
                 anyhow::bail!("aborted");
@@ -925,7 +990,7 @@ impl Engine {
                 return;
             }
         }
-        let result = run.time_left().and(result);
+        let result = run.enforce_deadline(result);
         match result {
             Ok(v) => {
                 info!(
@@ -934,7 +999,11 @@ impl Engine {
                     v.approve_recommended,
                     v.meta.duration_s
                 );
-                let incomplete = v.meta.has_coverage_gap();
+                // A list vote can accompany a disputed review. Keep the
+                // round partial so it cannot close issues or confer coverage.
+                let incomplete = v.meta.has_coverage_gap()
+                    && !(v.allows_dispute_vote(&self.cfg, pr, &self.me)
+                        && self.store.get(&key).is_some_and(|e| e.linked.is_none()));
                 let manual = incomplete.then(|| {
                     if v.unable_reason.is_empty() {
                         t(self.lang(), "reason.unseen")
@@ -1323,6 +1392,16 @@ impl Engine {
         reasons: &[String],
         commented: bool,
     ) -> Result<Value> {
+        if verdict.dispute_only() {
+            // Never turn unconfirmed evidence into public findings, even
+            // when reconstructing an interrupted delivery.
+            anyhow::ensure!(
+                event == "APPROVE" && verdict.allows_dispute_vote(&self.cfg, pr, &self.me),
+                "disputed review is local only"
+            );
+            return Ok(json!({"commit_id":pr.head,"event":event,
+                "body":t(self.lang(), "review.always_disputed")}));
+        }
         let projected = self
             .store
             .get(&pr.key())
@@ -1382,6 +1461,12 @@ impl Engine {
     }
 
     fn review_ci(&self, pr: &Pr, e: &Entry) -> Result<(String, f64)> {
+        if e.verdict
+            .as_ref()
+            .is_some_and(|v| v.allows_dispute_vote(&self.cfg, pr, &self.me))
+        {
+            return Ok(("unknown".into(), 0.));
+        }
         let mut ci = self.forge.ci_state(pr)?;
         // No checks yet may only mean they have not registered since the push: wait a little, counted from when Nod
         // first saw the commit, unless this repository's earlier PRs never had CI either.
@@ -1449,7 +1534,12 @@ impl Engine {
         let Some(verdict) = e.verdict.clone() else {
             return Ok(());
         };
-        if !verdict.satisfies_policy(&self.cfg, &pr.repo, &self.me) {
+        let eligible = if verdict.meta.has_coverage_gap() {
+            e.linked.is_none() && verdict.allows_dispute_vote(&self.cfg, &pr, &self.me)
+        } else {
+            verdict.satisfies_policy(&self.cfg, &pr.repo, &self.me)
+        };
+        if !eligible {
             self.store.with(key, |current| {
                 if current.run_id == e.run_id {
                     current.coverage_blocked = true;
@@ -1581,7 +1671,13 @@ impl Engine {
         }
         let summary = e
             .verdict
-            .map(|v| v.summary)
+            .map(|v| {
+                if event == "APPROVE" && v.dispute_only() {
+                    t(self.lang(), "review.always_disputed")
+                } else {
+                    v.summary
+                }
+            })
             .unwrap_or_else(|| t(self.lang(), "review.always"));
         self.note(
             &key,

@@ -597,6 +597,19 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
             }
             let req = crate::reviewer::api::models_request(a, Duration::from_secs(20));
             match req.call() {
+                Ok(res) if (300..400).contains(&res.status()) && a.protocol == "google" => {
+                    c.push(
+                        "engine",
+                        (&name, &name),
+                        false,
+                        l(
+                            lang,
+                            "请填写重定向后的 Gemini 接口地址",
+                            "Enter the final Gemini endpoint without redirects",
+                        ),
+                        Some((("检查接口地址", "Check the base URL"), FIX_PLUGINS)),
+                    );
+                }
                 Ok(_) => {
                     c.push(
                         "engine",
@@ -621,7 +634,21 @@ pub fn engine_check(c: &mut Ctx, cfg: &Config, engine: &str, live: bool) {
                     }
                 }
                 // some compatible servers have no /models: reachable is good enough
-                Err(ureq::Error::Status(_, _)) => {
+                Err(ureq::Error::Status(code, response)) => {
+                    if matches!(code, 400 | 405) {
+                        let text = response.into_string().unwrap_or_default();
+                        if let Some(hint) = crate::reviewer::api::native_gemini_hint(a, code, &text)
+                        {
+                            c.push(
+                                "engine",
+                                (&name, &name),
+                                false,
+                                format!("HTTP {code} · {}", crate::i18n::t(lang, hint)),
+                                Some((("检查 Gemini 接口", "Check Gemini endpoint"), FIX_PLUGINS)),
+                            );
+                            return;
+                        }
+                    }
                     c.push(
                         "engine",
                         (&name, &name),
@@ -731,6 +758,25 @@ mod tests {
             config_dir_problem("en", &prof.to_string_lossy(), home),
             None
         );
+    }
+
+    #[test]
+    fn gemini_native_only_relay_is_not_reported_as_healthy_on_v1() {
+        let f = crate::forge::http::fake::serve(vec![(
+            "GET /v1/models",
+            400,
+            "restricted to native AGY harness protocols; use GET /v1beta/models".into(),
+        )]);
+        let mut cfg = Config::default();
+        cfg.review.api.model = "gemini-4-neon-high".into();
+        cfg.review.api.protocol = "google".into();
+        cfg.review.api.base_url = format!("{}/v1", f.url);
+        let mut ctx = Ctx::new("en");
+        engine_check(&mut ctx, &cfg, "api", true);
+        let checks = ctx.done();
+        assert!(checks
+            .iter()
+            .any(|ch| !ch.ok && ch.detail.contains("/v1beta")));
     }
 
     #[test]

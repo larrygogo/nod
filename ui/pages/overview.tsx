@@ -144,7 +144,7 @@ function Digest() {
             const { text, hint } = needWhy(r);
             return (
               <button key={id(r)} class="chip warn" title={`${r.key}\n${hint}`} onClick={() => go("reviews", id(r))}>
-                <span class={`state-dot ${r.status === "failed" ? "bad" : "warn"}`} />
+                <span class={`state-dot ${r.status === "failed" && !r.disputed && !r.manual_review ? "bad" : "warn"}`} />
                 <b class="mono"><span class="ellipsis">{repo}</span>{number}</b>
                 <span class="ellipsis">{text}</span>
               </button>

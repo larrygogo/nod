@@ -128,6 +128,52 @@ fn lead_cannot_delete_downgrade_or_override_a_reviewer() {
 }
 
 #[test]
+fn disagreements_keep_their_evidence_local_and_never_override_coverage() {
+    let plan = Plan::fixed(1, true);
+    let mut a = clean();
+    let mut b = clean();
+    a.meta.actual_models.push("alpha".into());
+    b.meta.actual_models.push("beta".into());
+    let mut issue = finding("medium", true, 1);
+    issue.issue_id = "issue-1".into();
+    a.findings.push(issue.clone());
+    for different_file in [true, false] {
+        let mut other = issue.clone();
+        if different_file {
+            other.path = "b.py".into();
+        } else {
+            other.introduced_by_pr = false;
+        }
+        b.findings = vec![other];
+        let v = merge::combine(&plan, &[a.clone(), b.clone()], true, true);
+        assert!(v.meta.disputed && v.partial() && !v.approve_recommended);
+    }
+    a.findings.clear();
+    b.findings.clear();
+    let resolution = |status: &str, evidence: String| crate::review::Resolution {
+        issue_id: "issue-1".into(),
+        status: status.into(),
+        evidence,
+    };
+    a.resolved.push(resolution("fixed", "Guard added".into()));
+    b.resolved
+        .push(resolution("invalid", format!("ghp_{}", "x".repeat(40))));
+    for pair in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        let v = merge::combine(&plan, &pair, true, false);
+        assert!(!v.meta.disputed && !v.partial() && v.approve_recommended);
+        assert_eq!(v.resolved.len(), 1);
+        assert_eq!(v.resolved[0].status, "fixed");
+        assert_eq!(v.resolved[0].evidence, "Guard added");
+        let checks = v.meta.checks.join("\n");
+        assert!(checks.contains("Guard added") && checks.contains("已隐藏敏感证据"));
+        assert!(!checks.contains("ghp_") && !v.unable_reason.contains("Guard added"));
+    }
+    b.meta.unseen.push("missed.rs".into());
+    let v = merge::combine(&plan, &[a, b], true, false);
+    assert!(v.partial() && !v.meta.disputed && v.resolved.is_empty());
+}
+
+#[test]
 fn dual_reviews_cannot_share_coverage_or_change_models_between_batches() {
     let p = Plan::fixed(2, true);
     let mut a = clean();
@@ -139,8 +185,48 @@ fn dual_reviews_cannot_share_coverage_or_change_models_between_batches() {
     let split = merge::combine(&p, &[a.clone(), b.clone()], true, true);
     assert!(split.partial() && !split.approve_recommended);
     assert_eq!(split.meta.unseen, ["a.py", "b.py"]);
+    assert_eq!(split.meta.actual_models, ["alpha", "beta"]);
+    assert_eq!(split.meta.required_gaps.len(), 2);
+    assert!(!split.unable_reason.contains("model"));
     a.meta.unseen.clear();
     b.meta.unseen.clear();
     a.meta.actual_models.push("gamma".into());
-    assert!(merge::combine(&p, &[a, b], true, true).partial());
+    let mixed = merge::combine(&p, &[a, b], true, true);
+    assert!(mixed.partial() && mixed.unable_reason.contains("multiple model IDs"));
+}
+
+#[test]
+fn slot_waiters_cannot_be_overtaken_by_new_jobs_or_a_stream_of_leads() {
+    let mut q = Queue::default();
+    let first = q.join("same", false);
+    let abandoned = q.join("same", false);
+    let second = q.join("same", false);
+    let lead = q.join("lead", true);
+    let another = q.join("lead", true);
+    assert!(!q.grant(second, 2));
+    assert!(q.grant(lead, 2));
+    assert!(!q.grant(another, 2));
+    assert!(q.grant(first, 2));
+    assert!(!q.grant(another, 2));
+    q.cancel(abandoned);
+    q.used -= 1;
+    assert!(q.grant(another, 2));
+    let newcomer = q.join("same", false);
+    q.used -= 1;
+    assert!(!q.grant(newcomer, 2));
+    assert!(q.grant(second, 2));
+}
+
+#[test]
+fn partitions_of_one_review_rotate_behind_other_waiting_prs() {
+    let mut q = Queue::default();
+    let a = q.join("a", false);
+    let b = q.join("a", false);
+    let c = q.join("b", false);
+    let d = q.join("c", false);
+    assert!(q.grant(a, 4));
+    assert!(!q.grant(b, 4));
+    assert!(q.grant(c, 4));
+    assert!(q.grant(d, 4));
+    assert!(q.grant(b, 4));
 }

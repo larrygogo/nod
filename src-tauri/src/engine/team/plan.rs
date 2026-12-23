@@ -114,6 +114,33 @@ pub(super) struct Proposal {
     depends_on: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Countercheck {
+    pub id: String,
+    pub supported: bool,
+    pub quote: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Open,
+    Closed,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Ruling {
+    pub id: String,
+    pub outcome: Outcome,
+    pub line: u64,
+    pub quote: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
@@ -129,6 +156,10 @@ enum Reply {
         version: u8,
         summary: String,
         refs: Vec<String>,
+        #[serde(default)]
+        counterchecks: Vec<Countercheck>,
+        #[serde(default)]
+        rulings: Vec<Ruling>,
     },
 }
 
@@ -142,6 +173,16 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub(super) fn display(&self, en: bool) -> &str {
+        match (self.label.as_str(), en) {
+            ("host_bugs", true) => "Full defect review",
+            ("host_bugs", false) => "全量缺陷审查",
+            ("host_second", true) => "Second full review",
+            ("host_second", false) => "第二路全量审查",
+            _ => &self.label,
+        }
+    }
+
     fn full(role: Role, n: usize) -> Self {
         Self {
             label: format!("host_{}", role.name()),
@@ -156,7 +197,10 @@ impl Job {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
     pub jobs: Vec<Job>,
+    pub reused: bool,
     pub summary: Option<String>,
+    pub counterchecks: Vec<Countercheck>,
+    pub rulings: Vec<Ruling>,
     pub repaired: usize,
 }
 
@@ -191,6 +235,8 @@ impl Plan {
                 version: 1,
                 summary,
                 refs,
+                counterchecks,
+                rulings,
             } if !initial => {
                 ensure!(
                     !summary.trim().is_empty() && summary.len() <= 4096,
@@ -204,6 +250,26 @@ impl Plan {
                     "invalid evidence references"
                 );
                 next.summary = Some(summary);
+                let mut checked = HashSet::new();
+                ensure!(
+                    counterchecks.iter().all(|c| unique.contains(&c.id)
+                        && checked.insert(&c.id)
+                        && c.reason.len() <= 1024
+                        && !c.reason.trim().is_empty()
+                        && c.quote.len() <= 2048),
+                    "invalid countercheck"
+                );
+                next.counterchecks = counterchecks;
+                let mut ruled = HashSet::new();
+                ensure!(
+                    rulings.iter().all(|r| unique.contains(&r.id)
+                        && ruled.insert(&r.id)
+                        && !r.reason.trim().is_empty()
+                        && r.reason.len() <= 1024
+                        && r.quote.len() <= 2048),
+                    "invalid dispute references"
+                );
+                next.rulings = rulings;
                 return Ok(next);
             }
             _ => anyhow::bail!("invalid lead action"),

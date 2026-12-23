@@ -33,10 +33,71 @@ pub(crate) fn digest(data: impl AsRef<[u8]>) -> String {
 }
 
 pub(crate) trait TaskBudget: std::fmt::Debug + Send + Sync {
+    fn protocols(&self) -> Option<&ProtocolFailures> {
+        None
+    }
     fn remaining(&self) -> Result<Duration>;
     fn select_engine(&self, engine: &str, model: &str) -> Result<()>;
     fn reserve(&self, timeout: Duration) -> Result<Duration>;
     fn record_reads(&self, recheck: bool, reads: &[Read<'_>]) -> Result<()>;
+}
+
+/// A protocol rejection applies to this configured engine, never the relay
+/// host (which may serve several independent providers) or a future review.
+#[derive(Debug, Default)]
+pub(crate) struct ProtocolFailures(
+    Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+);
+
+impl ProtocolFailures {
+    // Some engines mix vendors behind a single API. Apply the native-only
+    // restriction to Gemini siblings, or just the rejected deployment when
+    // its family cannot be established.
+    fn family(model: &str) -> &str {
+        let name = model.rsplit('/').next().unwrap_or(model);
+        if name.to_ascii_lowercase().starts_with("gemini-") {
+            "gemini"
+        } else {
+            model
+        }
+    }
+
+    pub fn reject(&self, engine: &str, model: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(engine.to_owned())
+            .or_default()
+            .insert(Self::family(model).to_owned());
+    }
+
+    pub fn rejected(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn allows(&self, engine: &str, model: &str) -> bool {
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(engine)
+            .is_some_and(|blocked| blocked.contains(Self::family(model)))
+    }
+}
+
+#[test]
+fn a_mixed_model_pool_keeps_unaffected_routes() {
+    let blocked = ProtocolFailures::default();
+    blocked.reject("api:a", "google/gemini-pro");
+    assert!(!blocked.allows("api:a", "gemini-fast"));
+    assert!(blocked.allows("api:a", "kimi"));
+    assert!(blocked.allows("api:b", "gemini-pro"));
+    assert!(ProtocolFailures::default().allows("api:a", "gemini-pro"));
 }
 
 /// Only in memory for the duration of the review. Never include the source

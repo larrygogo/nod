@@ -57,6 +57,7 @@ struct World {
     attempts: Vec<Value>,
     preapproved: bool,
     checkout_delay_ms: u64,
+    cleanup_delay_ms: u64,
     /// Opt in to real checkout and ref validation against a local repository.
     git_root: Option<PathBuf>,
     context: Option<PathBuf>,
@@ -394,6 +395,8 @@ impl Reviewer for Fake {
         Ok(verdict)
     }
     fn cleanup(&self, pr: &Pr, wt: &Path) {
+        let delay = self.w().cleanup_delay_ms;
+        thread::sleep(Duration::from_millis(delay));
         if let Some(router) = self.router() {
             router.cleanup(pr, wt);
         }
@@ -3527,4 +3530,39 @@ fn audit_coverage_paths_are_not_quota_messages() {
     assert_eq!(entry.attempts, 1);
     assert_eq!(entry.waits, 0);
     assert!(entry.coverage_blocked);
+}
+
+#[test]
+fn repeated_automatic_pushes_wait_for_one_stable_head_without_spending_requests() {
+    let (f, engine, dir) = setup();
+    let d = Daemon::with_db(
+        "github",
+        with_cfg(&engine, |_| {}),
+        dir.path().join("nod.db"),
+    );
+    let first = f.pr();
+    d.enqueue(first.clone());
+    f.w().pr_head = "bbbbbbbb".into();
+    let second = f.pr();
+    assert!(d.enqueue_new(second.clone()));
+    let until = e(&engine).debounce_until;
+    assert!(until > util::now());
+    assert!(!d.enqueue_new(second.clone()));
+    assert_eq!(e(&engine).debounce_until, until);
+    f.w().pr_head = "cccccccc".into();
+    assert!(d.enqueue_new(f.pr()));
+    for pr in [first, second, f.pr()] {
+        d.work_one(&pr);
+    }
+    assert!(f.w().asked.is_empty());
+    d.requeue_unfinished();
+    assert!(engine.collect_todo().unwrap().is_empty());
+    engine
+        .store
+        .with("o/r#1", |e| e.debounce_until = util::now() - 1.);
+    d.poll_once().unwrap();
+    assert_eq!(e(&engine).debounce_until, 0.);
+    d.work_one(&f.pr());
+    assert_eq!(f.w().asked.len(), 1);
+    assert_eq!(e(&engine).sha, "cccccccc");
 }

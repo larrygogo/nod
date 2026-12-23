@@ -607,8 +607,11 @@ impl Engine {
                 body["comments"] = json!([]);
             }
             Rejection::Approval if intent.event == "APPROVE" => {
-                intent.event = "COMMENT".into();
                 let v = entry.verdict.as_ref().context("missing review verdict")?;
+                if v.dispute_only() {
+                    return Ok(false);
+                }
+                intent.event = "COMMENT".into();
                 let footer = review::footer_text(
                     self.lang(),
                     &self.cfg.review,

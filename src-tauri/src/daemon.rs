@@ -182,15 +182,22 @@ impl Daemon {
     }
 
     pub fn enqueue(&self, pr: Pr) {
-        self.enqueue_if(pr, |_| true);
+        self.enqueue_if(pr, false, |_| true);
     }
 
     /// A PR found by the poll. What it saw may be seconds old (it reads every PR from the code host first): a review
     /// of this very commit that finished meanwhile is not started again.
     pub(crate) fn enqueue_new(&self, pr: Pr) -> bool {
+        self.enqueue_polled(pr, true)
+    }
+
+    fn enqueue_polled(&self, pr: Pr, automatic: bool) -> bool {
         let key = pr.key();
-        self.enqueue_if(pr.clone(), |e| {
+        self.enqueue_if(pr.clone(), automatic, |e| {
             let same = e.matches_pr(&pr);
+            if same && e.status == "queued" && e.debounce_until > 0. {
+                return !automatic || now() >= e.debounce_until;
+            }
             !(same
                 && (crate::engine::DONE_FOR_SHA.contains(&e.status.as_str())
                     || e.waiting()
@@ -199,16 +206,27 @@ impl Daemon {
     }
 
     /// Queue `pr` unless `ok` says no, checked under the store's lock so that nothing changes in between.
-    fn enqueue_if(&self, pr: Pr, ok: impl Fn(&mut crate::record::Entry) -> bool) -> bool {
+    fn enqueue_if(
+        &self,
+        pr: Pr,
+        automatic: bool,
+        ok: impl Fn(&mut crate::record::Entry) -> bool,
+    ) -> bool {
         let key = pr.key();
         // A receipt for the old head must be recorded before the new head is
         // queued. Otherwise it can overwrite the new entry's status and verdict.
         let lock = self.store().pr_lock(&key);
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (queued, superseded) = self.store().with(&key, |e| {
+        let (queued, superseded, defer) = self.store().with(&key, |e| {
             if e.linked.is_some() || !ok(e) {
-                return (false, None);
+                return (false, None, false);
             }
+            // Coalesce pushes to an active PR without occupying a worker.
+            // An explicit review and the first head start immediately.
+            let defer = automatic
+                && !e.sha.is_empty()
+                && e.sha != pr.head
+                && matches!(e.status.as_str(), "queued" | "reviewing");
             // A review of an older commit still running would be thrown away when it ends: stop it now.
             let superseded = (e.status == "reviewing" && !e.matches_pr(&pr))
                 .then(|| self.store().run_key_for(&key, &e.sha, &e.run_id));
@@ -221,10 +239,11 @@ impl Daemon {
             e.status = "queued".into();
             e.retry_at = 0.0;
             e.queued_at = now();
+            e.debounce_until = if defer { e.queued_at + 60. } else { 0. };
             e.title = pr.title.clone();
             e.url = pr.url.clone();
             e.author = pr.author.clone();
-            (true, superseded)
+            (true, superseded, defer)
         });
         drop(guard);
         if !queued {
@@ -233,6 +252,10 @@ impl Daemon {
         self.store().save();
         if superseded.is_some_and(|old| crate::util::abort(&old)) {
             info!("{key}: stopped the review of the previous commit");
+        }
+        if defer {
+            info!("{key}: waiting for a stable head after a new push");
+            return true;
         }
         self.engine.refresh(&key, None, true); // notify first, then review
         let _ = self.tx.send(pr);
@@ -408,6 +431,7 @@ impl Daemon {
             }
         }
         let mut todo = self.engine.collect_todo()?;
+        let mut immediate = HashSet::new();
         let mut conn = crate::db::connect(&self.db)?;
         let tracked = crate::db::pending(&conn, &self.account, crate::db::kind::TRACK)?;
         let text = tracked
@@ -457,7 +481,8 @@ impl Daemon {
                     keep.push(line.to_owned());
                     continue;
                 }
-                let busy = ["queued", "reviewing"].contains(&e.status.as_str());
+                let delayed = e.status == "queued" && e.debounce_until > 0.;
+                let busy = !delayed && ["queued", "reviewing"].contains(&e.status.as_str());
                 if (force || pick.is_some()) && (pr.draft || (busy && e.sha == pr.head)) {
                     keep.push(original.to_string());
                     continue;
@@ -486,10 +511,14 @@ impl Daemon {
                     self.store().with(&pr.key(), |e| e.reset_for_retry());
                     e.reset_for_retry();
                 }
+                if again || force {
+                    immediate.insert(pr.key());
+                }
                 if !pr.draft
-                    && !(e.matches_pr(&pr)
+                    && (!(e.matches_pr(&pr)
                         && e.status != "stale"
                         && (e.status != "retry" || e.waiting()))
+                        || (delayed && (again || force)))
                 {
                     todo.push(pr);
                 }
@@ -511,7 +540,12 @@ impl Daemon {
         for pr in todo {
             if seen.insert(pr.key()) {
                 let (key, short) = (pr.key(), pr.head[..8.min(pr.head.len())].to_string());
-                if self.enqueue_new(pr) {
+                let queued = if immediate.contains(&key) {
+                    self.enqueue_polled(pr, false)
+                } else {
+                    self.enqueue_new(pr)
+                };
+                if queued {
                     info!("{key}: new review task @{short}");
                 } else {
                     info!("{key}: @{short} was reviewed meanwhile; not again");
@@ -565,6 +599,9 @@ impl Daemon {
             let Some(e) = self.store().get(&key) else {
                 continue;
             };
+            if e.status == "queued" && e.debounce_until > 0. {
+                continue; // collect_todo fetches the current head after restart.
+            }
             if !["queued", "reviewing", "retry"].contains(&e.status.as_str()) || e.waiting() {
                 continue; // a waiting retry keeps its time; the poll picks it up then
             }
@@ -680,7 +717,7 @@ impl Daemon {
                 {
                     return Err(stale());
                 }
-                if !self.enqueue_if(pr, |entry| {
+                if !self.enqueue_if(pr, false, |entry| {
                     if !current(entry) {
                         return false;
                     }
@@ -752,7 +789,8 @@ impl Daemon {
             let k = key.clone();
             thread::spawn(move || me.engine.direct_approve(&k, &sha));
         }
-        let e = self.store().get(&key).unwrap_or_default();
+        let mut e = self.store().get(&key).unwrap_or_default();
+        self.engine.prepare_notification(&mut e);
         Ok(self
             .engine
             .notifier

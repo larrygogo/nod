@@ -4,7 +4,8 @@ import { api } from "../api";
 import { ReviewQuality } from "../components/review-quality";
 import { Icon } from "../icons";
 import { useStore, useUpdate } from "../store";
-import { applyPreset, currentPreset, reviewChoices, setFollowup, type ReviewPreset } from "../review-presets";
+import { reviewChoices, setFollowup } from "../review-presets";
+import { ReviewGroup, ReviewModels, StrategyPicker } from "../components/review-strategy";
 import { getTheme, setTheme, type Theme } from "../theme";
 import { ago, setLang, t } from "../i18n";
 import { Badge, Card, TagInput, cleanLogin, cleanRepo, Note, Row, Section, Segmented, Select, Switch, Tabs, TextInput, Button, InfoTip } from "../ui";
@@ -144,7 +145,6 @@ export function SettingsPage() {
   const seenRepos = [...new Set(ov.rows.map((r) => r.key.split("#")[0]))];
   const policy = draft.review.orchestration;
   const { mode, followup, callers } = reviewChoices(draft.review);
-  const preset = currentPreset(draft.review);
   const saved = reviewChoices(loaded.config.review);
   const modes: [string, string][] = [["single", t("set.single")], ["smart", t("set.smart")], ["multi", t("set.multi")]];
   const followups: [string, string][] = [["off", t("set.check_off")], ["same_targeted", t("set.same_model")], ["other_targeted", t("set.other_model")], ["dual_full", t("set.dual_full")]];
@@ -155,7 +155,7 @@ export function SettingsPage() {
   };
   const changes = [change(t("set.default_mode"), modes, saved.mode, mode),
     change(t("set.targeted_recheck"), followups, saved.followup, followup),
-    change(t("set.callers"), callerOptions, saved.callers, callers)].filter(Boolean);
+    change(t("set.callers"), callerOptions, saved.callers, callers)].filter((x): x is string => x !== null);
   const rules: { repo: string; mode: string }[] = policy?.per_repo ?? [];
   const smart = mode === "smart" || rules.some((r) => r.mode === "smart");
   const team = smart || mode === "multi" || rules.some((r) => r.mode === "multi");
@@ -202,144 +202,140 @@ export function SettingsPage() {
           </Card>
         </Section>}
 
-        {/* What happens to a PR, in order: whether it is reviewed (AI review and comments), then whether an approval
-            is added on top. Two rule sets, one page. */}
-        {tab === "review" && <Section title={t("set.scope")} tip={t("set.scope_help")}>
-          <Card>
-            <Lists verb="review" repoHints={repoHints} loginHints={loginHints} value={{
-              repos: draft.scope.repos, authors: draft.scope.authors ?? [],
-              exclude_repos: draft.scope.exclude_repos, exclude_authors: draft.scope.exclude_authors ?? [],
-            }} onChange={(k, v) => edit((c) => { c.scope[k] = v; })} />
-            <Row label={t("set.scope.team")} tip={t("set.scope.team_help")}>
-              <Switch on={draft.scope.team_requests} label={t("set.scope.team")} onChange={(v) => edit((c) => { c.scope.team_requests = v; })} /></Row>
-          </Card>
-        </Section>}
-
-        {tab === "review" && <Section title={t("set.approve")}>
+        {tab === "review" && <>
+          <StrategyPicker team={team} changes={changes} summary={[
+            modes.find(([v]) => v === mode)?.[1] ?? mode,
+            followup === "off" ? `${t("set.targeted_recheck")} ${t("set.check_off")}` : followups.find(([v]) => v === followup)?.[1] ?? followup,
+            `${t("set.callers")} ${callerOptions.find(([v]) => v === callers)?.[1] ?? callers}`,
+          ]} />
           <Card>
             <Row label={t("set.approve.on")} tip={t("set.approve.on_help")}>
               <Switch on={draft.approve.mode !== "never"} label={t("set.approve.on")}
                 onChange={(v) => edit((c) => { c.approve.mode = v ? "auto" : "never"; })} />
             </Row>
-            {draft.approve.mode !== "never" && <>
-              <ApproveRules />
-              <Lists verb="approve" repoHints={repoHints} loginHints={loginHints} value={draft.approve}
-                onChange={(k, v) => edit((c) => { c.approve[k] = v; })} />
-              <Row label={t("set.ci_wait")}>{num((c) => c.review.ci_wait_max_min, (c, v) => { c.review.ci_wait_max_min = v; })}</Row>
-              <Row label={t("set.ci_grace")} tip={t("set.ci_grace_help")}>{num((c) => c.review.ci_none_grace_min, (c, v) => { c.review.ci_none_grace_min = v; })}</Row>
-            </>}
-          </Card>
-        </Section>}
-
-        {tab === "review" && <Section title={t("set.always")} tip={t("set.always_help")}>
-          <Card>
-            {/* what "always" gives up, one per line, in the same shape as the approval rules above */}
-            <div class="approve-rules always-note">
-              <div class="approve-rules-title">{t("set.always.title")}</div>
-              <ul>{(["set.always.findings", "set.always.ci", "set.always.failed", "set.always.switch"] as const).map((k) =>
-                <li><Icon name="alert" size={13} />{t(k)}</li>)}
-                {/* what it still never does (review::always_approve): own PRs, drafts, closed PRs */}
-                <li class="still"><Icon name="info" size={13} />{t("set.always.still")}</li></ul>
-            </div>
-            <AlwaysRules repoHints={repoHints} loginHints={loginHints} />
-          </Card>
-        </Section>}
-
-
-        {tab === "review" && <Section title={t("set.comments")}>
-          <Card>
+            {draft.approve.mode === "never" && !!draft.approve.always?.length &&
+              <Note tone="warn">{t("strategy.attention", { n: draft.approve.always.length })}</Note>}
             <Row label={t("set.progress_comment")} tip={t("set.progress_comment_help")}>
               <Switch on={!!draft.review.progress_comment} label={t("set.progress_comment")}
                 onChange={(v) => edit((c) => { c.review.progress_comment = v; })} />
             </Row>
-            <Row label={t("set.footer")}>
-              <Switch on={draft.review.footer_enabled !== false} label={t("set.footer")}
-                onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />
-            </Row>
-            {draft.review.footer_enabled !== false && (
-              <Row label={t("set.footer_text")} tip={t("set.footer_text_help")} wide>
-                <TextInput value={draft.review.footer ?? ""} placeholder={t("set.footer_default")}
-                  onInput={(v) => edit((c) => { c.review.footer = v; })} />
-              </Row>
-            )}
           </Card>
-        </Section>}
-
-        {tab === "review" && <Section title={t("set.review_mode")}>
-          <Card>
-            <Row label={t("set.review_preset")} tip={t("set.preset_help")}>
-              <Select value={preset} options={([["daily", t("set.daily")], ["deep", t("set.deep")], ["strict", t("set.strict")],
-                ["custom", t("set.custom")]] as [string, string][]).filter(([key]) => key !== "custom" || preset === "custom")}
-                onChange={(v) => { if (v !== "custom") edit((c) => applyPreset(c.review, v as ReviewPreset)); }} />
-            </Row>
-            {changes.length > 0 && <Note>{changes.map((text) => <p>{text}</p>)}</Note>}
-            <Row label={t("set.default_mode")} tip={t("set.review_mode_help")}>
-              <Select value={mode} options={modes} onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).mode = v; })} />
-            </Row>
-            <Row label={t("set.mode_rules")} tip={t("set.mode_rules_help")} wide>
-              <div class="always">
-                {rules.map((r, i) => <div class="always-row">
-                  <RuleField kind="repo" value={r.repo} placeholder="owner/repo" suggest={repoHints}
-                    onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].repo = v; })} />
-                  <span>→</span>
-                  <Select value={r.mode} options={modes} onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].mode = v; })} />
-                  <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => edit((c) => { c.review.orchestration.per_repo.splice(i, 1); })}><Icon name="trash" /></button>
-                </div>)}
-                <Button small icon="plus" onClick={() => edit((c) => { ((c.review.orchestration ??= {}).per_repo ??= []).push({ repo: "", mode }); })}>{t("set.mode_add")}</Button>
-              </div>
-            </Row>
-            {smart && <>
-              <Note>{t("set.smart_help")}</Note>
-              {([["files", 20, t("set.smart_files")], ["changed_lines", 800, t("set.smart_lines")], ["modules", 3, t("set.smart_modules")]] as const).map(([key, initial, label]) =>
-                <Row label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
-                  (c, v) => { ((c.review.orchestration ??= {}).smart ??= {})[key] = v; })}</Row>)}
-            </>}
-            {team && <>
-              <Note>{t("set.team_help")}</Note>
-              {([["max_children", 6, t("set.children")], ["parallel_per_pr", 3, t("set.parallel_pr")],
-                ["parallel_total", 4, t("set.parallel_total")], ["max_replans", 2, t("set.replans")]] as const).map(([key, initial, label]) =>
-                <Row label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
-                  (c, v) => { (c.review.orchestration ??= {})[key] = v; })}</Row>)}
-            </>}
-          </Card>
-        </Section>}
-        {tab === "review" && <ReviewQuality />}
-        {tab === "review" && <Section title={t("set.review_run")}>
-          <Card>
-            <Row label={t("set.timeout")} tip={t("set.timeout_help")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
-            <Row label={t("set.max_requests")} tip={t("set.max_requests_help")}>{num((c) => c.review.max_requests ?? 0, (c, v) => { c.review.max_requests = v; })}</Row>
-            <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
-              <Select value={followup} options={followups} onChange={(v) => edit((c) => setFollowup(c.review, v))} />
-            </Row>
-            {followup === "dual_full" && <Note>{t("set.dual_help")}</Note>}
-            {followup !== "off" && followup !== "dual_full" && (
-              <Row label={t("set.deletions")} tip={t("set.deletions_help")}>
-                <Switch on={!!policy?.deletion_checks} label={t("set.deletions")}
-                  onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).deletion_checks = v; })} />
+          <div class="review-groups">
+            <ReviewGroup id="review-strategy" icon="rules" title={t("strategy.policy")}
+                hint={t("strategy.rules", { n: rules.length })}>
+              <Row label={t("set.default_mode")} tip={t("set.review_mode_help")}>
+                <Select value={mode} options={modes} onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).mode = v; })} />
               </Row>
-            )}
-            {followup !== "off" && followup !== "dual_full" && (
-              <Row label={t("set.recheck_timeout")} help={t("set.recheck_timeout_help")}>
-                {num((c) => c.review.recheck_timeout_seconds, (c, v) => { c.review.recheck_timeout_seconds = v; })}
+              <Row label={t("set.mode_rules")} tip={t("set.mode_rules_help")} wide>
+                <div class="always">
+                  {rules.map((r, i) => <div class="always-row">
+                    <RuleField kind="repo" value={r.repo} placeholder="owner/repo" suggest={repoHints}
+                      onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].repo = v; })} />
+                    <span>→</span>
+                    <Select value={r.mode} options={modes} onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].mode = v; })} />
+                    <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => edit((c) => { c.review.orchestration.per_repo.splice(i, 1); })}><Icon name="trash" /></button>
+                  </div>)}
+                  <Button small icon="plus" onClick={() => edit((c) => { ((c.review.orchestration ??= {}).per_repo ??= []).push({ repo: "", mode }); })}>{t("set.mode_add")}</Button>
+                </div>
               </Row>
-            )}
-            <Row label={t("set.callers")} tip={t("set.callers_help")}>
-              <Select value={callers} options={callerOptions}
-                onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).callers = v; })} />
-            </Row>
-            {callers !== "off" && <Row label={t("set.context_lines")} tip={t("set.context_lines_help")}>
-              {num((c) => c.review.orchestration?.context_lines ?? 20, (c, v) => { (c.review.orchestration ??= {}).context_lines = v; })}
-            </Row>}
-            {(team || callers === "required" || followup === "other_targeted" || followup === "dual_full") && <Note tone="warn">
-              {t("set.required_notice", { n: draft.approve.always?.length ?? 0 })}
-            </Note>}
-            <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
-            <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
-            <Row label={t("set.rereview")}>{num((c) => c.review.rereview_days, (c, v) => { c.review.rereview_days = v; })}</Row>
-            <Row label={t("set.poll")}>{num((c) => c.daemon.poll_seconds, (c, v) => { c.daemon.poll_seconds = v; })}</Row>
-            <Row label={t("set.refresh")}>{num((c) => c.daemon.refresh_seconds, (c, v) => { c.daemon.refresh_seconds = v; })}</Row>
-          </Card>
-        </Section>}
+              {smart && <>
+                <Note>{t("set.smart_help")}</Note>
+                {([["files", 20, t("set.smart_files")], ["changed_lines", 800, t("set.smart_lines")], ["modules", 3, t("set.smart_modules")]] as const).map(([key, initial, label]) =>
+                  <Row label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
+                    (c, v) => { ((c.review.orchestration ??= {}).smart ??= {})[key] = v; })}</Row>)}
+              </>}
+              <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
+                <Select value={followup} options={followups} onChange={(v) => edit((c) => setFollowup(c.review, v))} />
+              </Row>
+              {followup === "dual_full" && <Note>{t("set.dual_help")}</Note>}
+              {followup !== "off" && followup !== "dual_full" && (
+                <Row label={t("set.deletions")} tip={t("set.deletions_help")}>
+                  <Switch on={!!policy?.deletion_checks} label={t("set.deletions")}
+                    onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).deletion_checks = v; })} />
+                </Row>
+              )}
+              {followup !== "off" && followup !== "dual_full" && (
+                <Row label={t("set.recheck_timeout")} help={t("set.recheck_timeout_help")}>
+                  {num((c) => c.review.recheck_timeout_seconds, (c, v) => { c.review.recheck_timeout_seconds = v; })}
+                </Row>
+              )}
+              <Row label={t("set.callers")} tip={t("set.callers_help")}>
+                <Select value={callers} options={callerOptions}
+                  onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).callers = v; })} />
+              </Row>
+              {callers !== "off" && <Row label={t("set.context_lines")} tip={t("set.context_lines_help")}>
+                {num((c) => c.review.orchestration?.context_lines ?? 20, (c, v) => { (c.review.orchestration ??= {}).context_lines = v; })}
+              </Row>}
+              {(team || callers === "required" || followup === "other_targeted" || followup === "dual_full") && <Note tone="warn">
+                {t("set.required_notice", { n: draft.approve.always?.length ?? 0 })}
+              </Note>}
+            </ReviewGroup>
+            <ReviewModels team={team} />
+            <ReviewGroup icon="settings" title={t("strategy.runtime")}
+                hint={t("strategy.budget", { m: draft.review.timeout_min, n: draft.review.max_requests || t("strategy.unlimited") })}>
+              <Row label={t("set.timeout")} tip={t("set.timeout_help")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
+              <Row label={t("set.max_requests")} tip={t("set.max_requests_help")}>{num((c) => c.review.max_requests ?? 0, (c, v) => { c.review.max_requests = v; })}</Row>
+              {(team || followup === "dual_full" || draft.review.quality?.length > 0) && <>
+                {([["max_children", 6, t("set.children")], ["parallel_per_pr", 3, t("set.parallel_pr")],
+                  ["parallel_total", 4, t("set.parallel_total")], ["max_replans", 2, t("set.replans")]] as const).map(([key, initial, label]) =>
+                  <Row label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
+                    (c, v) => { (c.review.orchestration ??= {})[key] = v; })}</Row>)}
+              </>}
+              <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
+              <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
+              <Row label={t("set.rereview")}>{num((c) => c.review.rereview_days, (c, v) => { c.review.rereview_days = v; })}</Row>
+              <Row label={t("set.poll")}>{num((c) => c.daemon.poll_seconds, (c, v) => { c.daemon.poll_seconds = v; })}</Row>
+              <Row label={t("set.refresh")}>{num((c) => c.daemon.refresh_seconds, (c, v) => { c.daemon.refresh_seconds = v; })}</Row>
+            </ReviewGroup>
+            <ReviewGroup icon="filter" title={t("set.scope")} hint={t("strategy.filters", { n: [
+                draft.scope.repos, draft.scope.authors, draft.scope.exclude_repos, draft.scope.exclude_authors,
+              ].reduce((n, list) => n + (list?.length ?? 0), 0) })}>
+              <p class="muted small">{t("set.scope_help")}</p>
+              <Lists verb="review" repoHints={repoHints} loginHints={loginHints} value={{
+                repos: draft.scope.repos, authors: draft.scope.authors ?? [],
+                exclude_repos: draft.scope.exclude_repos, exclude_authors: draft.scope.exclude_authors ?? [],
+              }} onChange={(k, v) => edit((c) => { c.scope[k] = v; })} />
+              <Row label={t("set.scope.team")} tip={t("set.scope.team_help")}>
+                <Switch on={draft.scope.team_requests} label={t("set.scope.team")} onChange={(v) => edit((c) => { c.scope.team_requests = v; })} /></Row>
+            </ReviewGroup>
+            <ReviewGroup icon="list" title={t("strategy.quality")} hint={t("strategy.profiles", { n: draft.review.quality?.length ?? 0 })}>
+              <ReviewQuality />
+            </ReviewGroup>
+            <ReviewGroup icon="shield" title={t("set.approve")} hint={t("strategy.exceptions", { n: draft.approve.always?.length ?? 0 })}>
+              {draft.approve.mode !== "never" && <>
+                <ApproveRules />
+                <Lists verb="approve" repoHints={repoHints} loginHints={loginHints} value={draft.approve}
+                  onChange={(k, v) => edit((c) => { c.approve[k] = v; })} />
+                <Row label={t("set.ci_wait")}>{num((c) => c.review.ci_wait_max_min, (c, v) => { c.review.ci_wait_max_min = v; })}</Row>
+                <Row label={t("set.ci_grace")} tip={t("set.ci_grace_help")}>{num((c) => c.review.ci_none_grace_min, (c, v) => { c.review.ci_none_grace_min = v; })}</Row>
+              </>}
+              <Section title={t("set.always")} tip={t("set.always_help")}>
+                <Card>
+                  {/* what "always" gives up, one per line, in the same shape as the approval rules above */}
+                  <div class="approve-rules always-note">
+                    <div class="approve-rules-title">{t("set.always.title")}</div>
+                    <ul>{(["set.always.findings", "set.always.ci", "set.always.failed", "set.always.switch"] as const).map((k) =>
+                      <li><Icon name="alert" size={13} />{t(k)}</li>)}
+                      <li class="still"><Icon name="info" size={13} />{t("set.always.still")}</li></ul>
+                  </div>
+                  <AlwaysRules repoHints={repoHints} loginHints={loginHints} />
+                </Card>
+              </Section>
+            </ReviewGroup>
+            <ReviewGroup icon="file" title={t("set.comments")} hint={t("set.footer")}>
+              <Row label={t("set.footer")}>
+                <Switch on={draft.review.footer_enabled !== false} label={t("set.footer")}
+                  onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />
+              </Row>
+              {draft.review.footer_enabled !== false && (
+                <Row label={t("set.footer_text")} tip={t("set.footer_text_help")} wide>
+                  <TextInput value={draft.review.footer ?? ""} placeholder={t("set.footer_default")}
+                    onInput={(v) => edit((c) => { c.review.footer = v; })} />
+                </Row>
+              )}
+            </ReviewGroup>
+          </div>
+        </>}
 
         {tab === "about" && <>
         <Section title={t("set.about")}>

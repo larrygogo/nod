@@ -72,6 +72,16 @@ pub struct Meta {
     /// Host-produced audit summaries for the detail view. Never accept these from model output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
+    /// The host found conflicting conclusions after validating the task outputs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disputed: bool,
+    /// A required worker failed to produce a verdict, distinct from a
+    /// completed review that calls for external verification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_failed: bool,
+    /// Engine IDs rejected by a relay for using a non-native protocol.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_gemini_required: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub feishu_feedback: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -158,6 +168,24 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    /// A host-recorded disagreement is the only incomplete result eligible
+    /// for a list vote. Independent failures must never hitch a ride on it.
+    pub(crate) fn dispute_only(&self) -> bool {
+        self.meta.disputed
+            && !self.meta.task_failed
+            && !self.meta.no_approve
+            && self.meta.unseen.is_empty()
+            && self.meta.unseen_minor.is_empty()
+            && !self.unable_reason.is_empty()
+            && self.meta.required_gaps.as_slice() == [self.unable_reason.as_str()]
+    }
+
+    pub(crate) fn allows_dispute_vote(&self, cfg: &Config, pr: &Pr, me: &str) -> bool {
+        self.dispute_only()
+            && always_approve(cfg, pr, me)
+            && self.meta.required_policy == cfg.review.required_policy(&pr.repo, me)
+    }
+
     pub fn satisfies_policy(&self, cfg: &Config, repo: &str, me: &str) -> bool {
         !cfg.review.required_checks(repo, me)
             || (self.meta.required_policy == cfg.review.required_policy(repo, me)
@@ -555,8 +583,7 @@ fn fill(tpl: &str, values: &[(&str, &str)]) -> String {
 
 // ---------------------------------------------------------------- the gate
 
-/// On the "always approve" list (`[approve] always_authors` / `always_repos`): approved whenever asked, whatever the
-/// review says. Only what GitHub itself forbids still stops it (your own PR, a closed PR or a draft).
+/// Match the list and PR eligibility. Required coverage is checked separately.
 pub fn always_approve(cfg: &Config, pr: &Pr, me: &str) -> bool {
     let listed = cfg
         .approve
@@ -574,6 +601,9 @@ pub fn decide(
     ci: &str,
     me: &str,
 ) -> (&'static str, Vec<String>) {
+    if v.allows_dispute_vote(cfg, pr, me) {
+        return ("APPROVE", vec![]);
+    }
     if !v.satisfies_policy(cfg, &pr.repo, me) {
         return ("COMMENT", vec!["unseen".into()]);
     }
@@ -1027,6 +1057,46 @@ pub mod tests {
         )
         .unwrap();
         assert!(old.meta.unseen.is_empty() && old.meta.unseen_minor.is_empty());
+    }
+
+    #[test]
+    fn list_dispute_exception_requires_an_eligible_pr_and_unchanged_complete_checks() {
+        let mut cfg = Config::default();
+        cfg.review.orchestration.mode = config::ReviewMode::Multi;
+        cfg.approve.always.push(config::AlwaysRule {
+            author: "alice".into(),
+            ..Default::default()
+        });
+        let p = pr("alice");
+        let mut v = clean();
+        v.meta.required_policy = cfg.review.required_policy(&p.repo, "me");
+        v.meta.disputed = true;
+        v.require_manual("Compare both accounts".into());
+        let allows =
+            |v: &Verdict, pr: &Pr, cfg: &Config| decide(cfg, pr, v, "failure", "me").0 == "APPROVE";
+        assert!(allows(&v, &p, &cfg));
+        assert!(!allows(&v, &pr("other"), &cfg));
+        assert!(!v.allows_dispute_vote(&cfg, &p, "alice"));
+        let mut draft = pr("alice");
+        draft.draft = true;
+        assert!(!allows(&v, &draft, &cfg));
+        let mut closed = pr("alice");
+        closed.state = "closed".into();
+        assert!(!allows(&v, &closed, &cfg));
+        for extra in 0..6 {
+            let mut other = v.clone();
+            match extra {
+                0 => other.meta.unseen.push("src/a.rs".into()),
+                1 => other.meta.unseen_minor.push("Cargo.lock".into()),
+                2 => other.meta.task_failed = true,
+                3 => other.meta.no_approve = true,
+                4 => other.require_manual("Both reviews used one model".into()),
+                _ => other.meta.required_policy = "stale".into(),
+            }
+            assert!(!allows(&other, &p, &cfg));
+        }
+        cfg.approve.always.clear();
+        assert!(!allows(&v, &p, &cfg));
     }
 
     #[test]

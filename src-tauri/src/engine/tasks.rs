@@ -81,10 +81,12 @@ impl Phase {
 #[derive(Clone)]
 pub(super) struct Run {
     store: Arc<Store>,
+    pub(super) protocols: Arc<crate::review_task::ProtocolFailures>,
     pub id: String,
     generation: i64,
     pub(super) deadline: f64,
     actor: String,
+    reviewer: String,
     until: Instant,
     lang: String,
 }
@@ -125,7 +127,7 @@ impl Engine {
             }) {
                 return Ok(None);
             }
-            if from_queue && (e.status != "queued" || !e.matches_pr(pr)) {
+            if from_queue && (e.status != "queued" || e.debounce_until > 0. || !e.matches_pr(pr)) {
                 return Ok(None);
             }
             if !e.matches_pr(pr) || e.status == "stale" {
@@ -171,8 +173,8 @@ impl Engine {
                 Some((generation, deadline, true)) => {
                     // A killed worker may have sent a request. Never refund its reservation.
                     tx.execute(
-                        "UPDATE review_tasks SET state='interrupted',finished=?2
-                         WHERE run_id=?1 AND state='running'",
+                        "UPDATE review_tasks SET state=CASE WHEN state='queued' THEN 'waiting' ELSE 'interrupted' END,finished=?2
+                         WHERE run_id=?1 AND state IN ('running','queued')",
                         params![e.run_id, started],
                     )?;
                     tx.execute(
@@ -228,10 +230,12 @@ impl Engine {
                 .context("invalid run budget")?;
             let run = Run {
                 store: self.store.clone(),
+                protocols: Arc::default(),
                 id: e.run_id.clone(),
                 generation,
                 deadline,
                 actor,
+                reviewer: self.me.clone(),
                 until: Instant::now()
                     .checked_add(left)
                     .context("invalid run deadline")?,
@@ -274,6 +278,47 @@ impl Run {
         Ok(remaining)
     }
 
+    // A late reply cannot authorize any action. Keep already reconciled
+    // findings in the local round, even when cleanup used the last second.
+    pub(super) fn enforce_deadline(&self, result: Result<Verdict>) -> Result<Verdict> {
+        let Err(err) = self.time_left() else {
+            return result;
+        };
+        let mut v = match result {
+            Ok(v) if !v.findings.is_empty() => v,
+            _ => {
+                // A restart can expire while resuming the discussion pass.
+                // Restore the checked base only for local inspection.
+                let Some(mut saved) = self
+                    .saved_verdict("base", None)
+                    .map_err(block)?
+                    .filter(|v| !v.findings.is_empty())
+                else {
+                    return Err(err);
+                };
+                let notice = self.initial_findings_notice();
+                saved.summary = format!("{notice}\n{}", saved.summary);
+                saved.require_manual(notice.into());
+                saved
+            }
+        };
+        let reason = err.to_string();
+        if !v.meta.required_gaps.contains(&reason) {
+            v.require_manual(reason);
+        }
+        v.resolved.clear();
+        v.meta.partial_usage = true;
+        Ok(v)
+    }
+
+    pub(super) fn initial_findings_notice(&self) -> &'static str {
+        if self.lang == "en" {
+            "Discussion recheck incomplete. These are initial findings, not verified against the latest comments."
+        } else {
+            "讨论复查未完成。以下为首轮发现，尚未按最新讨论核实。"
+        }
+    }
+
     pub fn current(&self) -> Result<bool> {
         let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn.query_row(
@@ -314,7 +359,40 @@ impl Run {
             .and_then(|q| q.effective())
             .into_iter()
             .collect();
+        // Only this repository's effective rules and routes can affect a verdict.
+        // Keep hand-picked routes even when they are outside the ordinary pool.
+        policy.orchestration = cfg.review.effective_orchestration(&pr.repo, &self.reviewer);
+        policy.per_repo.retain(|rule| {
+            cfg.engine_on(&rule.engine)
+                && crate::config::repo_matches(&rule.repo, &pr.repo, &self.reviewer)
+        });
+        policy.per_repo.truncate(1);
+        let enabled = |engine: &str| cfg.engine_first == engine || cfg.engine_on(engine);
+        policy.pool.retain(|engine, _| enabled(engine));
+        policy
+            .apis
+            .retain(|api| enabled(&format!("api:{}", api.id)));
+        if !enabled("api") {
+            policy.api = Default::default();
+        }
+        for api in std::iter::once(&mut policy.api).chain(&mut policy.apis) {
+            api.avatar = None;
+            api.name.clear();
+            for model in &mut api.models {
+                model.name.clear();
+            }
+        }
+        // Logging, scheduling, CI waits and comment presentation are applied live.
         // Limits can only shrink at reclaim. They do not change the reviewed content.
+        let defaults = crate::config::Review::default();
+        policy.concurrency = defaults.concurrency;
+        policy.ci_wait_max_min = defaults.ci_wait_max_min;
+        policy.ci_none_grace_min = defaults.ci_none_grace_min;
+        policy.rereview_days = defaults.rereview_days;
+        policy.progress_comment = defaults.progress_comment;
+        policy.debug = defaults.debug;
+        policy.footer_enabled = defaults.footer_enabled;
+        policy.footer.clear();
         policy.timeout_min = 0.;
         policy.max_requests = 0;
         policy.max_attempts = 0;
@@ -375,6 +453,67 @@ impl Run {
         Ok(Phase::Base)
     }
 
+    // The initial planner sees only the immutable PR and file manifest.
+    // Reuse its checked proposal, never the children's discussion-dependent
+    // verdicts or the previous summary. The base phase already owns its usage.
+    pub(super) fn base_plan(&self, input: &str) -> Result<Option<String>> {
+        Ok(self
+            .saved_verdict("base/plan", Some(&digest(input)))?
+            .map(|v| v.summary))
+    }
+
+    fn saved_verdict(&self, task: &str, input_hash: Option<&str>) -> Result<Option<Verdict>> {
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT t.generation,t.attempt,t.result,r.snapshot,t.input_hash FROM review_tasks t
+             JOIN review_runs r ON r.id=t.run_id WHERE r.id=?1 AND r.generation=?2
+             AND r.state='active' AND t.task_id=?3 AND t.state='succeeded'
+             AND (?4 IS NULL OR t.input_hash=?4) ORDER BY t.attempt DESC LIMIT 1",
+                params![self.id, self.generation, task, input_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((generation, attempt, Some(text), snapshot, hash)) = row else {
+            return Ok(None);
+        };
+        let key = checkpoint_key(&self.id, generation, task, attempt, &hash, &snapshot)?;
+        Ok(Some(Checkpoint::decode(&key, &text)?))
+    }
+
+    pub(super) fn lead_latency(
+        &self,
+        pick: &crate::config::Pick,
+        initial: bool,
+    ) -> Option<Duration> {
+        // Only successful, single-route calls are evidence for this model.
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let secs = conn
+            .query_row(
+                "SELECT max(elapsed) FROM (SELECT t.finished-t.started AS elapsed
+             FROM review_tasks t JOIN review_runs r ON t.run_id=r.id
+             WHERE r.account=?1 AND t.engine=?2 AND t.model=?3 AND t.route=1
+             AND t.state='succeeded' AND t.task_id GLOB ?4 ORDER BY t.rowid DESC LIMIT 5)",
+                params![
+                    self.store.account,
+                    pick.engine,
+                    pick.model,
+                    if initial { "*/plan" } else { "*/lead_*" }
+                ],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .ok()??;
+        Duration::try_from_secs_f64(secs).ok()
+    }
+
     fn claim(&self, task: &str, discussion: &str) -> Result<Claim> {
         self.time_left()?;
         let hash = digest(discussion);
@@ -411,14 +550,14 @@ impl Run {
         ensure!(available || replay, self.hold("review.request_limit"));
         let (attempt, used, busy): (u32, u32, bool) = tx.query_row(
             "SELECT coalesce(max(attempt),0)+1,count(*) FILTER (WHERE state!='waiting'),
-             count(*) FILTER (WHERE state='running')>0 FROM review_tasks WHERE run_id=?1 AND task_id=?2",
+             count(*) FILTER (WHERE state IN ('running','queued'))>0 FROM review_tasks WHERE run_id=?1 AND task_id=?2",
             params![self.id, task],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         ensure!(!busy && used < limit, self.hold("review.attempt_limit"));
         tx.execute(
             "INSERT INTO review_tasks(run_id,task_id,attempt,generation,input_hash,state,started)
-            VALUES(?1,?2,?3,?4,?5,'running',?6)",
+            VALUES(?1,?2,?3,?4,?5,CASE WHEN instr(?2,'/')>0 THEN 'queued' ELSE 'running' END,?6)",
             params![self.id, task, attempt, self.generation, hash, now()],
         )?;
         tx.commit()?;
@@ -469,12 +608,13 @@ impl Run {
 
     /// Children have distinct checkpoints and evidence. Only the parent
     /// aggregates their usage and commits a PR verdict.
-    pub(super) fn child(
+    pub(super) fn child<P>(
         &self,
         phase: Phase,
         name: &str,
         input: &str,
         cfg: &Config,
+        acquire: impl FnOnce() -> Result<P>,
         ask: impl FnOnce(&Config) -> Result<Verdict>,
     ) -> Result<Verdict> {
         let task = format!("{}/{name}", phase.id());
@@ -482,13 +622,22 @@ impl Run {
             Claim::Cached(v) => return Ok(*v),
             Claim::Start(ticket) => Arc::new(ticket),
         };
-        let mut limited = cfg.clone();
-        limited.task = Some(ticket.clone());
-        limited.review.timeout_min = limited
-            .review
-            .timeout_min
-            .min(self.time_left()?.as_secs_f64() / 60.);
-        let mut result = ask(&limited);
+        let mut result = acquire().and_then(|_permit| {
+            let mut limited = cfg.clone();
+            limited.task = Some(ticket.clone());
+            limited.review.timeout_min = limited.review.timeout_min.min(self.time_left()?.as_secs_f64() / 60.);
+            {
+                let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let written = conn.execute(
+                    "UPDATE review_tasks SET state='running',started=?5
+                     WHERE run_id=?1 AND task_id=?2 AND attempt=?3 AND generation=?4 AND state='queued'
+                     AND EXISTS (SELECT 1 FROM review_runs WHERE id=?1 AND generation=?4 AND state='active')",
+                    params![self.id, task, ticket.attempt, self.generation, now()],
+                ).map_err(|err| block(err.into()))?;
+                ensure!(written == 1, self.hold("review.snapshot_changed"));
+            }
+            ask(&limited)
+        });
         if let Err(err) = self.time_left() {
             result = Err(err);
         } else if ticket.denied.load(Ordering::Acquire) {
@@ -523,7 +672,12 @@ impl Run {
         limited.review.timeout_min = self.time_left()?.as_secs_f64() / 60.;
         let mut result = ask(&limited);
         if let Err(err) = self.time_left() {
-            result = Err(err);
+            // An incomplete recheck must fall back to the original findings.
+            result = if phase == Phase::Base {
+                self.enforce_deadline(result)
+            } else {
+                Err(err)
+            };
         } else if ticket.denied.load(Ordering::Acquire)
             || (result.is_err() && self.exhausted().map_err(block)?)
         {
@@ -574,6 +728,10 @@ impl std::fmt::Debug for Ticket {
 }
 
 impl TaskBudget for Ticket {
+    fn protocols(&self) -> Option<&crate::review_task::ProtocolFailures> {
+        Some(&self.run.protocols)
+    }
+
     fn select_engine(&self, engine: &str, model: &str) -> Result<()> {
         let conn = self
             .run
@@ -718,11 +876,11 @@ impl Ticket {
             "UPDATE review_tasks SET state=?5,finished=?6,engine=coalesce(?7,engine),
              model=coalesce(?8,model),input_tokens=?9,output_tokens=?10,partial_usage=?11,result=?12,
              cached_tokens=?13,turns=?14,cost_usd=?15
-             WHERE run_id=?1 AND task_id=?2 AND attempt=?3 AND generation=?4 AND state='running'
+             WHERE run_id=?1 AND task_id=?2 AND attempt=?3 AND generation=?4 AND state IN ('running','queued')
              AND EXISTS (SELECT 1 FROM review_runs WHERE id=?1 AND generation=?4 AND state='active')",
             params![
                 self.run.id, self.task, self.attempt, self.run.generation, state, now(),
-                meta.map(|m| &m.engine), meta.map(|m| &m.model),
+                meta.map(|m| &m.engine).filter(|s| !s.is_empty()), meta.map(|m| &m.model).filter(|s| !s.is_empty()),
                 meta.and_then(|m| m.input_tokens).map(i64::try_from).transpose()?,
                 meta.and_then(|m| m.output_tokens).map(i64::try_from).transpose()?,
                 meta.is_none_or(|m| m.partial_usage || m.input_tokens.is_none() || m.output_tokens.is_none()),

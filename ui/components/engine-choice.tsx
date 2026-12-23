@@ -90,7 +90,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   };
   useEffect(() => {
     let live = true;
-    api.engineModelsCached(engine).then((l) => { if (live && l) setList(l); }).catch(() => {});
+    api.engineModelsCached(engine).then((l) => { if (live && l) setList(current => current ?? l); }).catch(() => {});
     sync();
     return () => { live = false; };
   }, [engine]);

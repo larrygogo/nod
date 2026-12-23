@@ -45,9 +45,34 @@ fn rejected_defaults() -> &'static Mutex<std::collections::HashSet<ParameterScop
 
 // A protocol restriction needs a settings change. Never redirect a saved
 // credential or the review payload to an address supplied in an error.
-fn requires_native_gemini(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("restricted to native agy harness protocols") && text.contains("/v1beta")
+pub(crate) fn native_gemini_hint(
+    a: &crate::config::ApiEngine,
+    code: u16,
+    text: &str,
+) -> Option<&'static str> {
+    if code == 405 && a.protocol == "google" && a.base_url.trim_end_matches('/').ends_with("/v1") {
+        return Some("api.gemini_route");
+    }
+    if code == 400 {
+        let text = text.to_ascii_lowercase();
+        if text.contains("restricted to native agy harness protocols") && text.contains("/v1beta") {
+            return Some("api.native_gemini");
+        }
+    }
+    None
+}
+
+fn native_protocol_error(cfg: &Config, code: u16, hint: &str) -> anyhow::Error {
+    let api = &cfg.review.api;
+    let engine = if api.id.is_empty() {
+        "api".to_owned()
+    } else {
+        format!("api:{}", api.id)
+    };
+    if let Some(failures) = cfg.task.as_ref().and_then(|t| t.protocols()) {
+        failures.reject(&engine, &api.model);
+    }
+    anyhow!("HTTP {code} · {}", crate::i18n::t(&cfg.language, hint))
 }
 
 fn rejects_tools(text: &str) -> bool {
@@ -118,6 +143,9 @@ const BATCH_ROOM_DEN: usize = 10;
 /// Once the model has had several tool exchanges, ask it to batch remaining
 /// questions. The tools stay available for follow-up evidence.
 const BATCH_REMINDER_TURN: usize = 5;
+/// After delivery of the entire assigned diff, allow a second round of
+/// focused lookups after the batching reminder, then request a verdict.
+const CHILD_CONTEXT_TURNS: usize = 2 * BATCH_REMINDER_TURN;
 /// What a short answer to a call that was not run takes (the message around the text).
 const SHORT_ANSWER: usize = 320;
 /// Room kept beside a tool result for the messages around it (the "not run" answers of the same turn).
@@ -571,6 +599,14 @@ fn list_files(user: &mut String, files: &[(String, usize)], en: bool) {
 
 type DecodeReply = fn(&Value) -> Value;
 
+fn model_client(a: &crate::config::ApiEngine) -> &'static ureq::Agent {
+    if a.protocol == "google" {
+        crate::http_client::direct_agent()
+    } else {
+        agent()
+    }
+}
+
 /// Both reviews and manual tests use the same endpoint, authentication and protocol adapters.
 fn completion_request(
     a: &crate::config::ApiEngine,
@@ -591,7 +627,10 @@ fn completion_request(
             super::api_responses::response,
         ),
         "google" => (
-            format!("models/{}:generateContent", a.model),
+            format!(
+                "models/{}:generateContent",
+                a.model.strip_prefix("models/").unwrap_or(&a.model)
+            ),
             super::api_google::request(body),
             super::api_google::response,
         ),
@@ -600,7 +639,7 @@ fn completion_request(
         }),
     };
     let url = format!("{base}/{path}");
-    let req = signed(a, agent().post(&url))
+    let req = signed(a, model_client(a).post(&url))
         .timeout(timeout)
         .set("Content-Type", "application/json");
     (req, out, back)
@@ -690,7 +729,14 @@ pub(crate) fn lead(
     let mut body = json!({"model":pick.model, "messages":[
         {"role":"system","content":instruction},{"role":"user","content":data}
     ]});
-    for (key, value) in c.review.api.extra()? {
+    let en = cfg.language == "en";
+    for (key, value) in c.review.api.extra().map_err(|_| {
+        anyhow!(if en {
+            "Invalid API parameters"
+        } else {
+            "API 参数格式无效"
+        })
+    })? {
         if !value.is_null()
             && !matches!(
                 key.as_str(),
@@ -708,14 +754,49 @@ pub(crate) fn lead(
         }
     }
     let start = Instant::now();
-    let response = post(&c, &body, timeout, false).map_err(|_| anyhow!("lead request failed"))?;
+    // Never retain the transport's URLs, raw response body or model output.
+    let response = post(&c, &body, timeout, false).map_err(|err| match err {
+        ureq::Error::Status(code @ (400 | 405), response) => {
+            if let Some(hint) = native_gemini_hint(
+                &c.review.api,
+                code,
+                &response.into_string().unwrap_or_default(),
+            ) {
+                native_protocol_error(&c, code, hint)
+            } else {
+                anyhow!("HTTP {code}")
+            }
+        }
+        ureq::Error::Status(code, _) => anyhow!("HTTP {code}"),
+        _ if start.elapsed() >= timeout => {
+            let seconds = timeout.as_secs_f64();
+            if en {
+                anyhow!("Timed out after {seconds:.1}s")
+            } else {
+                anyhow!("请求超时（{seconds:.1} 秒）")
+            }
+        }
+        _ => anyhow!(if en {
+            "Request failed or unreadable response"
+        } else {
+            "请求失败或响应无法解析"
+        }),
+    })?;
     let choice = &response["choices"][0];
     if choice["finish_reason"] == "length" || choice["message"]["tool_calls"].is_array() {
-        bail!("incomplete lead response");
+        bail!(if en {
+            "Incomplete lead response"
+        } else {
+            "主 Agent 响应不完整"
+        });
     }
     let summary = message_text(&choice["message"]);
     if summary.is_empty() || summary.len() > 32 * 1024 {
-        bail!("invalid lead response size");
+        bail!(if en {
+            "Empty or oversized response"
+        } else {
+            "响应为空或超出长度限制"
+        });
     }
     let u = &response["usage"];
     let input_tokens = u["prompt_tokens"].as_u64();
@@ -769,10 +850,15 @@ pub(super) fn probe(a: &crate::config::ApiEngine, lang: &str) -> Result<()> {
                 403 => "probe.access",
                 404 => "probe.not_found",
                 429 => "probe.limit",
-                400 if requires_native_gemini(&response.into_string().unwrap_or_default()) => {
-                    "api.native_gemini"
+                400 | 405 => {
+                    native_gemini_hint(a, code, &response.into_string().unwrap_or_default())
+                        .unwrap_or(if code == 400 {
+                            "probe.params"
+                        } else {
+                            "probe.rejected"
+                        })
                 }
-                400 | 422 => "probe.params",
+                422 => "probe.params",
                 _ => "probe.rejected",
             };
             bail!("HTTP {code} · {}", t(lang, key));
@@ -812,6 +898,45 @@ const CONNECT_RETRIES: [Duration; 3] = [
 const GATEWAY_RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 #[cfg(test)]
 const GATEWAY_RETRIES: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(40)];
+
+// Let a relay recover once without restarting sibling tasks.
+#[cfg(not(test))]
+const CHILD_GATEWAY_DELAY: Duration = Duration::from_secs(12);
+#[cfg(test)]
+const CHILD_GATEWAY_DELAY: Duration = Duration::from_millis(60);
+
+fn interrupted_response(e: &ureq::Transport) -> bool {
+    use std::io::ErrorKind;
+    std::error::Error::source(e)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            )
+        })
+}
+
+fn wait_for_relay(cfg: &Config, key: &str) -> Result<()> {
+    let wait = Instant::now();
+    while wait.elapsed() < CHILD_GATEWAY_DELAY {
+        if crate::util::stop_requested(key) {
+            bail!("the review was stopped");
+        }
+        if let Some(task) = &cfg.task {
+            task.remaining()?;
+        }
+        std::thread::sleep(
+            CHILD_GATEWAY_DELAY
+                .saturating_sub(wait.elapsed())
+                .min(Duration::from_millis(250)),
+        );
+    }
+    Ok(())
+}
 
 /// The connection failed: never made (refused, no local port free, name not resolved) or reset by the other end before
 /// a reply came. A request cut off by its timeout is not asked again here: that time is the review's.
@@ -912,16 +1037,22 @@ pub fn models_request(a: &crate::config::ApiEngine, timeout: Duration) -> ureq::
         "google" => format!("{base}/models?pageSize=1000"),
         _ => format!("{base}/models"),
     };
-    signed(a, agent().get(&url)).timeout(timeout)
+    signed(a, model_client(a).get(&url)).timeout(timeout)
 }
 
 /// The endpoint's models: id, the context length when the endpoint says it, and its display name.
-pub fn list_models(a: &crate::config::ApiEngine) -> Result<Vec<crate::config::ApiModel>> {
+pub fn list_models(
+    a: &crate::config::ApiEngine,
+    lang: &str,
+) -> Result<Vec<crate::config::ApiModel>> {
     let v: Value = match models_request(a, Duration::from_secs(20)).call() {
         Ok(r) => r.into_json()?,
         Err(ureq::Error::Status(code, r)) => {
             // the provider's own words when it gives them ({"error": {"message": …}} or {"message": …})
             let body = r.into_string().unwrap_or_default();
+            if let Some(hint) = native_gemini_hint(a, code, &body) {
+                bail!("HTTP {code} · {}", crate::i18n::t(lang, hint));
+            }
             let said = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
                 v["error"]["message"]
                     .as_str()
@@ -943,10 +1074,12 @@ pub fn list_models(a: &crate::config::ApiEngine) -> Result<Vec<crate::config::Ap
         .unwrap_or_default();
     let mut out = vec![];
     for m in list {
+        // Some relays list only a model name. If methods are explicitly
+        // advertised, respect them and exclude embedding-only models.
         if a.protocol == "google"
-            && !m["supportedGenerationMethods"]
+            && m["supportedGenerationMethods"]
                 .as_array()
-                .is_some_and(|x| x.iter().any(|g| g == "generateContent"))
+                .is_some_and(|x| !x.iter().any(|g| g == "generateContent"))
         {
             continue;
         }
@@ -1782,6 +1915,8 @@ fn converse(
     let mut late_sent = false;
     // a request that broke off (timed out at the limit, or the network) after some reading: withdraw and ask once
     let mut broke_off = false;
+    let mut gateway_recovery_available = !recheck && !cfg.assignment.is_empty();
+    let mut recovering_gateway = false;
     let window = start_window(cfg);
     let defs = if with_tools { size(&Tools::defs()) } else { 0 };
     let rmax = result_max(window);
@@ -1845,6 +1980,7 @@ fn converse(
     let (mut closing, mut json_mode, mut fixed) = (false, true, false);
     // how many times we nudged the model to keep reading unseen files instead of giving up early
     let mut continue_nudges = 0usize;
+    let mut covered_turns = 0usize;
     let mut last_nudge_unseen = usize::MAX;
     // after the tools were withdrawn: how often the model still called one
     let mut ignored = 0;
@@ -1958,7 +2094,10 @@ fn converse(
             })
         });
         let request_started = Instant::now();
-        let result = post(cfg, &body, timeout, !recheck);
+        // The delayed replay uses one normal, metered request without
+        // starting another chain of short transport retries.
+        let result = post(cfg, &body, timeout, !recheck && !recovering_gateway);
+        recovering_gateway = false;
         trace::emit(pr, "api.response", || {
             let mut data =
                 json!({"request": requests, "elapsed_ms": request_started.elapsed().as_millis()});
@@ -1981,7 +2120,10 @@ fn converse(
                     data["cached_tokens"] = json!(cached_tokens(usage));
                 }
                 Err(ureq::Error::Status(code, _)) => data["http_error"] = json!(code),
-                Err(_) => data["transport_error"] = json!(true),
+                Err(ureq::Error::Transport(e)) => {
+                    data["transport_error"] = json!(true);
+                    data["interrupted"] = json!(interrupted_response(e));
+                }
             }
             data
         });
@@ -1992,15 +2134,36 @@ fn converse(
                 || json!({"request": requests, "reason": reason}),
             );
         };
+        // A first response cut off before [DONE] contains no usable
+        // evidence. Discard it and repeat the original request, never a
+        // JSON repair. Reject invalid streams and provider errors as usual.
+        let recovery = match &result {
+            Err(ureq::Error::Status(502..=504, _)) => Some("child_gateway_recovery"),
+            Err(ureq::Error::Transport(e)) if !answered && interrupted_response(e) => {
+                Some("child_first_response_interrupted")
+            }
+            _ => None,
+        };
+        if let Some(reason) = recovery.filter(|_| {
+            gateway_recovery_available
+                && !late_sent
+                && timeout.saturating_sub(request_started.elapsed())
+                    > CHILD_GATEWAY_DELAY + Duration::from_secs(15)
+        }) {
+            drop(result);
+            retry(reason);
+            partial_usage = true;
+            gateway_recovery_available = false;
+            recovering_gateway = true;
+            wait_for_relay(cfg, &key)?;
+            continue;
+        }
         let res = match result {
             Ok(v) => v,
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
-                if code == 400 && requires_native_gemini(&text) {
-                    bail!(
-                        "HTTP {code} · {}",
-                        crate::i18n::t(&cfg.language, "api.native_gemini")
-                    );
+                if let Some(hint) = native_gemini_hint(&cfg.review.api, code, &text) {
+                    return Err(native_protocol_error(cfg, code, hint));
                 }
                 if too_long(code, &text) {
                     t.narrow(after_refusal(&text, sent), &key)?;
@@ -2234,7 +2397,23 @@ fn converse(
             t.turns += 1;
             // asking for the same things over and over (what it got does not stay in a small context): no progress
             stale = if fresh { 0 } else { stale + 1 };
-            if stale >= STALE_TURNS && !closing {
+            if !closing && !cfg.assignment.is_empty() && t.remaining_unseen(batch_scope).is_empty()
+            {
+                covered_turns += 1;
+            }
+            if !closing && covered_turns >= CHILD_CONTEXT_TURNS {
+                closing = true;
+                trace::emit(
+                    pr,
+                    "api.child_verdict",
+                    || json!({"request": requests, "covered_turns": covered_turns}),
+                );
+                t.msgs.push(json!({"role":"user", "content": if en {
+                    "All assigned diffs have been delivered. Give the JSON verdict now using the evidence collected. Report essential missing context in unable_reason. Omit unverified claims."
+                } else {
+                    "已送达全部分配的补丁。请根据已有证据给出 JSON 结论，关键证据缺失时填写 unable_reason，排除未经证实的推测。"
+                }}));
+            } else if stale >= STALE_TURNS && !closing {
                 crate::warn!(
                     "{key}: the model keeps asking for what it already got; asking for the verdict"
                 );
@@ -3022,6 +3201,33 @@ mod tests {
     }
 
     #[test]
+    fn child_replays_a_cut_first_stream_without_trusting_partial_content_or_retrying_bad_data() {
+        for (tail, retry) in [("", true), ("data: {invalid}\n\n", false)] {
+            let mut interrupted =
+                stream(&[json!({"choices":[{"delta":{"content":verdict(true)}}]})]);
+            interrupted.2 = interrupted.2.replace("data: [DONE]\r\n\r\n", tail);
+            let f = fake::serve_with(vec![
+                interrupted,
+                (ROUTE, 200, reply(&verdict(false)), vec![]),
+            ]);
+            let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+            let mut cfg = config(&f.url, 200);
+            cfg.assignment = "Host assignment (module)".into();
+            let result = Api.ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub");
+            let sent = bodies(&f);
+            if retry {
+                let v = result.unwrap();
+                assert!(!v.approve_recommended && v.meta.partial_usage);
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[0], sent[1]);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(sent.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_stream_defaults_are_learned_separately_per_model() {
         let f = fake::serve(vec![
             (
@@ -3266,7 +3472,7 @@ mod tests {
             json!({"data": [{"id": "deepseek-chat", "context_length": 65536}]}).to_string(),
         )]);
         let mut a = config(&f.url, 0).review.api;
-        let m = list_models(&a).unwrap();
+        let m = list_models(&a, "en").unwrap();
         assert_eq!((m[0].id.as_str(), m[0].context), ("deepseek-chat", 65536));
         assert_eq!(f.seen.lock().unwrap()[0].auth, "Bearer sk-test");
 
@@ -3276,7 +3482,7 @@ mod tests {
         ]}).to_string())]);
         a.base_url = format!("{}/v1", g.url);
         a.protocol = "google".into();
-        let m = list_models(&a).unwrap();
+        let m = list_models(&a, "en").unwrap();
         assert_eq!(
             m,
             vec![crate::config::ApiModel {
@@ -3285,6 +3491,96 @@ mod tests {
                 name: "Gemini 3 Pro".into()
             }]
         );
+    }
+
+    #[test]
+    fn native_gemini_relay_sync_probe_lead_and_review_agree_on_the_endpoint() {
+        let models = "GET /team/v1beta/models";
+        let route = "POST /team/v1beta/models/gemini-helium-medium:generateContent";
+        let result = |text: &str| {
+            json!({
+                "modelVersion":"reported-gemini",
+                "candidates":[{"content":{"role":"model","parts":[{"text":text}]}}],
+                "usageMetadata":{"promptTokenCount":9, "candidatesTokenCount":4}
+            })
+            .to_string()
+        };
+        let f = fake::serve(vec![
+            (models,200,json!({"models":[
+                {"name":"models/gemini-helium-medium","inputTokenLimit":1048576},
+                {"name":"models/gemini-4-neon-high","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/embed","supportedGenerationMethods":["embedContent"]}
+            ]}).to_string()),
+            (route,200,result("OK")),
+            (route,200,result("plan")),
+            (route,200,result(&verdict(true)))
+        ]);
+        let mut cfg = config(&f.url, 0);
+        let a = &mut cfg.review.api;
+        a.protocol = "google".into();
+        a.model = "models/gemini-helium-medium".into();
+        a.base_url = format!("{}/team/v1beta/", f.url);
+        let req = models_request(a, Duration::from_secs(1));
+        assert_eq!(req.header("x-goog-api-key"), Some("sk-test"));
+        let (post, _, _) = completion_request(a, &json!({}), Duration::from_secs(1));
+        assert_eq!(post.header("x-goog-api-key"), Some("sk-test"));
+        assert_eq!(post.header("Authorization"), None);
+        let list = list_models(a, "zh-CN").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "gemini-helium-medium");
+        assert_eq!(list[0].context, 1048576);
+        probe(a, "zh-CN").unwrap();
+        let pick = crate::config::Pick {
+            engine: "api".into(),
+            model: list[0].id.clone(),
+        };
+        let plan = lead(&cfg, &pick, "plan", "input", Duration::from_secs(5)).unwrap();
+        assert_eq!(plan.summary, "plan");
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        assert_eq!(v.meta.model, "reported-gemini");
+        let seen = f.seen.lock().unwrap();
+        let sent: Vec<Value> = seen
+            .iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 3);
+        assert!(sent
+            .iter()
+            .all(|s| s["contents"].is_array() && s.get("messages").is_none()));
+        assert!(sent[2]["tools"][0]["functionDeclarations"].is_array());
+    }
+
+    #[test]
+    fn gemini_wrong_version_reports_an_actionable_error_without_replaying() {
+        let restriction = "antigravity account pool is restricted to native AGY harness protocols; use GET /v1beta/models or POST /v1internal:fetchAvailableModels private-details";
+        let f = fake::serve(vec![
+            ("GET /v1/models", 400, restriction.into()),
+            (
+                "POST /v1/models/gemini-test:generateContent",
+                405,
+                "private-details".into(),
+            ),
+        ]);
+        let mut cfg = config(&f.url, 0);
+        cfg.review.api.protocol = "google".into();
+        cfg.review.api.model = "gemini-test".into();
+        for msg in [
+            list_models(&cfg.review.api, "zh-CN")
+                .unwrap_err()
+                .to_string(),
+            probe(&cfg.review.api, "zh-CN").unwrap_err().to_string(),
+        ] {
+            assert!(
+                msg.contains("/v1beta") && !msg.contains("private-details"),
+                "{msg}"
+            );
+        }
+        assert_eq!(f.seen.lock().unwrap().len(), 2);
     }
 
     /// An endpoint on the Anthropic protocol: the same review over /v1/messages, signed in with x-api-key.
@@ -4124,6 +4420,56 @@ mod tests {
             assert!(n <= 20 * 1024, "{n}");
         }
         assert!(v.meta.unseen.is_empty(), "{:?}", v.meta.unseen);
+    }
+
+    #[test]
+    fn child_closes_after_context_lookups_only_when_all_diffs_have_arrived() {
+        for big in [false, true] {
+            let mut responses = (0..CHILD_CONTEXT_TURNS)
+                .map(|i| {
+                    (
+                        ROUTE,
+                        200,
+                        call(
+                            &format!("c{i}"),
+                            "search",
+                            json!({"pattern":format!("term{i}")}),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if big {
+                for page in 1..=8 {
+                    responses.push((
+                        ROUTE,
+                        200,
+                        call(
+                            &format!("d{page}"),
+                            "get_diff",
+                            json!({"path":"src/big.rs","page":page}),
+                        ),
+                    ));
+                }
+            }
+            responses.push((ROUTE, 200, reply(&verdict(true))));
+            let f = fake::serve(responses);
+            let mut diff = diff_of("src/main.rs", 3);
+            if big {
+                diff += &diff_of("src/big.rs", 2000);
+            }
+            let (_d, wt, ctx) = setup(&diff);
+            let mut cfg = config(&f.url, 60);
+            cfg.assignment = "Host assignment (module)".into();
+            let v = Api
+                .ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub")
+                .unwrap();
+            let sent = bodies(&f);
+            assert_eq!(
+                sent[CHILD_CONTEXT_TURNS]["tool_choice"],
+                if big { "auto" } else { "none" }
+            );
+            assert!(v.approve_recommended && !v.partial());
+        }
     }
 
     #[test]
@@ -5031,6 +5377,37 @@ approve_recommended: {} unable: {:?}",
         );
         assert!(result.is_err());
         assert!(bodies(&f).len() <= 2);
+    }
+
+    #[test]
+    fn child_replays_only_the_interrupted_turn_once_after_a_gateway_outage() {
+        for recover in [true, false] {
+            let mut script = vec![
+                (ROUTE, 200, call("c1", "search", json!({"pattern":"run"}))),
+                (ROUTE, 502, "bad gateway".into()),
+                (ROUTE, 503, "unavailable".into()),
+                (ROUTE, 502, "bad gateway".into()),
+            ];
+            script.push(if recover {
+                (ROUTE, 200, reply(&verdict(true)))
+            } else {
+                (ROUTE, 502, "still unavailable".into())
+            });
+            let f = fake::serve(script);
+            let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+            let mut cfg = config(&f.url, 200);
+            cfg.assignment = "Host assignment (module)".into();
+            let result = Api.ask(&cfg, &pr("alice"), &wt, &ctx, "", "GitHub");
+            let sent = bodies(&f);
+            assert_eq!(sent.len(), 5);
+            assert!(!tool_results(&sent[1]).is_empty());
+            assert!(sent[2..].iter().all(|body| body == &sent[1]));
+            if recover {
+                assert!(result.unwrap().approve_recommended);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("HTTP 502"));
+            }
+        }
     }
 
     #[test]

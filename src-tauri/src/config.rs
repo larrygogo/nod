@@ -124,6 +124,9 @@ pub struct Orchestration {
     pub deletion_checks: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_aliases: std::collections::BTreeMap<String, String>,
+    /// Preferences only reorder eligible routes. They never enable an engine.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub preferred_models: std::collections::BTreeMap<String, Pick>,
 }
 
 impl Default for Orchestration {
@@ -141,6 +144,7 @@ impl Default for Orchestration {
             context_lines: 20,
             deletion_checks: false,
             model_aliases: Default::default(),
+            preferred_models: Default::default(),
         }
     }
 }
@@ -182,13 +186,23 @@ impl Review {
             || self.mode_for(repo, me) != ReviewMode::Single
     }
 
+    // Scheduling affects when evidence arrives, never which evidence is mandatory.
+    // Keep the checkpoint and the pre-publication check in agreement.
+    pub(crate) fn effective_orchestration(&self, repo: &str, me: &str) -> Orchestration {
+        let defaults = Orchestration::default();
+        let mut effective = self.orchestration.clone();
+        effective.mode = self.mode_for(repo, me);
+        effective.per_repo.clear();
+        effective.parallel_per_pr = defaults.parallel_per_pr;
+        effective.parallel_total = defaults.parallel_total;
+        effective
+    }
+
     pub fn required_policy(&self, repo: &str, me: &str) -> String {
         if !self.required_checks(repo, me) {
             return String::new();
         }
-        let mut effective = self.orchestration.clone();
-        effective.mode = self.mode_for(repo, me);
-        effective.per_repo.clear();
+        let effective = self.effective_orchestration(repo, me);
         let checks = self
             .quality_for(repo)
             .filter(|q| q.formal())
@@ -286,7 +300,8 @@ impl Default for PoolModel {
 }
 
 /// One way to review: an engine and the model it uses ("" = its default).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pick {
     pub engine: String,
     pub model: String,
@@ -912,6 +927,13 @@ pub(crate) fn valid_gitlab_url(url: &str) -> bool {
 }
 
 impl Config {
+    pub(crate) fn compatible_route(&self, pick: &Pick) -> bool {
+        self.task
+            .as_ref()
+            .and_then(|t| t.protocols())
+            .is_none_or(|p| p.allows(&pick.engine, &pick.model))
+    }
+
     pub(crate) fn reserve_request(&self, timeout: Duration) -> Result<Duration> {
         match &self.task {
             Some(task) => task.reserve(timeout),
@@ -1159,6 +1181,18 @@ impl Config {
         }
         if r.followup() == Followup::DualFull && o.max_children < 2 {
             errs.push("review.orchestration.dual_full requires max_children >= 2".into());
+        }
+        if o.preferred_models.iter().any(|(role, p)| {
+            !matches!(
+                role.as_str(),
+                "lead" | "module" | "bugs" | "verify" | "contract" | "quality"
+            ) || p.engine.trim().is_empty()
+                || p.engine.chars().any(char::is_control)
+                || p.model.chars().any(char::is_control)
+        }) {
+            errs.push(
+                "review.orchestration.preferred_models contains an invalid role or model".into(),
+            );
         }
         if [o.smart.files, o.smart.changed_lines, o.smart.modules].contains(&0)
             || o.per_repo.iter().any(|rule| !is_repo_pattern(&rule.repo))

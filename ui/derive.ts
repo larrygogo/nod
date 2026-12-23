@@ -99,7 +99,7 @@ function countedRows(all: Row[], since: Since): CountedRow[] {
   const included = (at: number, cutoff: number) => !cutoff || at > cutoff;
   return all.map((r) => ({
     ...r,
-    legacyFailure: r.status === "failed" && included(r.at, from(r.engine, "")) && !r.rounds.some((x) => x.error && x.engine),
+    legacyFailure: r.status === "failed" && !r.disputed && !r.manual_review && included(r.at, from(r.engine, "")) && !r.rounds.some((x) => x.error && x.engine),
     rounds: r.rounds.filter((x) => included(x.at, from(x.engine || r.engine, x.model))),
   })).filter((r) => r.rounds.length > 0 || r.legacyFailure);
 }

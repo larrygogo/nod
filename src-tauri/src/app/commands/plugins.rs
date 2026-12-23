@@ -32,8 +32,9 @@ pub(crate) async fn engine_models(
     engine: String,
     clear: Option<Vec<String>>,
 ) -> Result<crate::reviewer::models::Listed, String> {
-    let mut c = from_window(cfg, &clear.unwrap_or_default())?;
-    crate::vault::hydrate(&mut c);
+    // from_window has already restored only the keys allowed for this
+    // destination. Do not refill a cleared or moved key for discovery.
+    let c = from_window(cfg, &clear.unwrap_or_default())?;
     tauri::async_runtime::spawn_blocking(move || crate::reviewer::models::refresh(&c, &engine))
         .await
         .map_err(|e| e.to_string())

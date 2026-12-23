@@ -138,8 +138,12 @@ impl OpenIssues {
             // Only a complete, reconciled verdict replaces the open set.
             open.findings.clear();
         }
-        let posted =
-            r.comment_url.is_some() || (r.event.is_some() && !r.direct && !r.comments_pending);
+        // An always-approve vote on a disputed round contains no findings.
+        let posted = r.comment_url.is_some()
+            || (r.event.is_some()
+                && !r.direct
+                && !r.comments_pending
+                && !(r.partial() && r.event.as_deref() == Some("APPROVE")));
         let mut ids: BTreeSet<_> = open
             .findings
             .iter()
@@ -247,6 +251,9 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub queued_at: f64,
+    /// Automatically superseded head. The poll rechecks it before dispatch.
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub debounce_until: f64,
     pub started_at: f64,
     pub reviewed_at: f64,
     pub posted_at: f64,
@@ -449,6 +456,7 @@ impl Entry {
         self.attempts = 0;
         self.post_attempts = 0;
         self.waits = 0;
+        self.debounce_until = 0.;
         self.retry_at = 0.0;
         self.error = None;
         self.note = None;

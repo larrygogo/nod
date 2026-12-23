@@ -98,6 +98,31 @@ fn checkpoint_after_model_reply_survives_restart_with_no_budget_left() {
 }
 
 #[test]
+fn resume_ignores_presentation_and_scheduling_but_not_evidence_policy() {
+    for changed in [false, true] {
+        let (f, engine, dir) = setup();
+        let mut en = configured(&engine, 1);
+        let db = stop_before_commit(&f, &en, dir.path());
+        let c = &mut en.cfg.review;
+        c.debug = !c.debug;
+        c.concurrency += 1;
+        c.orchestration.parallel_total += 1;
+        c.orchestration.parallel_per_pr += 1;
+        c.footer = "new footer".into();
+        c.ci_wait_max_min += 5.;
+        c.api.name = "different label".into();
+        if changed {
+            c.orchestration.callers = crate::config::Callers::Required;
+        }
+        let d = resume(&en, &f, dir.path());
+        assert_eq!(e(&d.engine).coverage_blocked, changed);
+        assert_eq!(f.w().posts.is_empty(), changed);
+        assert_eq!(budget(&db).2, 1);
+        assert_eq!(f.w().asked.len(), 1);
+    }
+}
+
+#[test]
 fn a_dry_run_cannot_turn_into_a_live_review_on_restart() {
     let (f, engine, dir) = setup();
     let mut en = configured(&engine, 2);
@@ -237,6 +262,9 @@ fn discussion_refresh_cannot_spend_beyond_limit_or_publish_older_verdict() {
     assert_eq!(f.w().asked, ["before"]);
     assert_eq!(e(&en).status, "failed");
     assert!(e(&en).coverage_blocked);
+    let retained = e(&en).verdict.unwrap();
+    assert!(retained.partial() && !retained.approve_recommended);
+    assert!(!retained.findings.is_empty() && retained.resolved.is_empty());
     assert!(f.w().posts.is_empty());
 }
 
@@ -378,4 +406,62 @@ fn api_parameter_retry_must_reserve_another_request_before_posting() {
     assert_eq!(e(&en).status, "failed");
     assert!(e(&en).coverage_blocked);
     assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn insufficient_discussion_time_keeps_first_pass_local_even_for_always_approve() {
+    let (f, engine, _dir) = setup();
+    let en = configured(&engine, 10);
+    let mut v = minor();
+    v.meta.duration_s = (en.cfg.review.timeout_min * 180.) as u64;
+    f.w().verdict = Some(v);
+    f.w().discussions = vec!["before".into(), "after".into()];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(f.w().asked, ["before"]);
+    assert_eq!(entry.status, "failed");
+    assert!(entry.coverage_blocked);
+    let held = entry.verdict.unwrap();
+    assert!(held.partial() && !held.approve_recommended);
+    assert_eq!(held.findings.len(), 1);
+    assert!(held.resolved.is_empty() && f.w().posts.is_empty());
+}
+
+#[test]
+fn timeout_during_cleanup_retains_findings_and_never_approves() {
+    let (f, engine, _dir) = setup();
+    let mut en = configured(&engine, 10);
+    en.cfg.review.timeout_min = 1. / 60.;
+    f.w().verdict = Some(minor());
+    f.w().cleanup_delay_ms = 1100;
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert!(entry.coverage_blocked && f.w().posts.is_empty());
+    let v = entry.verdict.unwrap();
+    assert!(v.partial() && !v.approve_recommended);
+    assert_eq!(v.findings.len(), 1);
+}
+
+#[test]
+fn restart_after_discussion_failure_and_expiry_only_restores_local_findings() {
+    let (f, engine, dir) = setup();
+    let en = configured(&engine, 5);
+    f.w().discussions = vec!["before".into(), "after".into()];
+    f.w().fail_call = Some(2);
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "retry");
+    let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+    // Advance both timestamps. A pending retry sleeps through restart.
+    en.store
+        .with("o/r#1", |entry| entry.retry_at = util::now() - 1.);
+    en.store.save();
+    db.execute("UPDATE review_runs SET deadline=0", []).unwrap();
+    let d = resume(&en, &f, dir.path());
+    let entry = e(&d.engine);
+    assert!(entry.coverage_blocked && f.w().posts.is_empty());
+    assert_eq!(entry.status, "failed");
+    let v = entry.verdict.unwrap();
+    assert!(v.partial() && !v.approve_recommended && v.resolved.is_empty());
+    assert_eq!(v.findings.len(), 1);
+    assert_eq!(f.w().asked, ["before", "after"]);
 }

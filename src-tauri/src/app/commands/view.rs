@@ -68,6 +68,9 @@ pub(crate) struct Row {
     pub(crate) delivery_checks: Vec<supervisor::DeliveryCheck>,
     pub(crate) execution: Option<supervisor::ExecutionView>,
     pub(crate) checks: Vec<String>,
+    pub(crate) disputed: bool,
+    pub(crate) manual_review: bool,
+    pub(crate) native_gemini_required: Vec<String>,
     pub(crate) linked: Option<crate::record::linked::LinkedReview>,
     pub(crate) linked_members: Vec<(String, String, Vec<crate::record::linked::ContractFact>)>,
 }
@@ -78,6 +81,12 @@ pub(crate) struct FindingView {
     pub(crate) feedback: Option<crate::feedback::FeedbackView>,
     pub(crate) severity: String,
     pub(crate) title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) verification: Option<String>,
     pub(crate) path: String,
     pub(crate) line: u64,
     pub(crate) introduced_by_pr: bool,
@@ -85,10 +94,15 @@ pub(crate) struct FindingView {
 
 impl From<&crate::review::Finding> for FindingView {
     fn from(f: &crate::review::Finding) -> Self {
+        let detail = |s: &str| {
+            (!s.trim().is_empty() && crate::sensitive::detect(s).is_empty()).then(|| s.to_owned())
+        };
         FindingView {
             feedback: None,
             severity: f.severity.clone(),
             title: f.title.clone(),
+            body: detail(&f.body),
+            verification: detail(&f.verification),
             path: f.path.clone(),
             line: f.line,
             introduced_by_pr: f.introduced_by_pr,
@@ -99,6 +113,8 @@ impl From<&crate::review::Finding> for FindingView {
 /// One review of a PR (a round), as the window shows it.
 #[derive(Serialize, TS)]
 pub(crate) struct RoundView {
+    /// The local run id used to attach the task journal to this round detail.
+    pub(crate) run_id: String,
     /// The commit, short.
     pub(crate) sha: String,
     pub(crate) at: f64,
@@ -122,6 +138,10 @@ pub(crate) struct RoundView {
     pub(crate) partial_usage: bool,
     pub(crate) has_summary: bool,
     pub(crate) comments_pending: bool,
+    // Match the run, even when reviewing the same commit again.
+    pub(crate) current: bool,
+    /// Task and Agent records for this round. Loaded by the detailed review command.
+    pub(crate) execution: Option<supervisor::ExecutionView>,
 }
 
 /// A round's token counts (input, cached, output). Rounds recorded before they kept them still have them on the
@@ -181,6 +201,10 @@ pub(crate) fn project_row(
     projection: Projection,
 ) -> Row {
     let detail = projection == Projection::Detail;
+    let current = e
+        .rounds
+        .iter()
+        .rposition(|r| r.error.is_none() && r.sha == e.sha && r.run_id == e.run_id);
     // Counts, attribution and the presence of an AI summary drive the overview metrics.
     let finding = |f: &crate::review::Finding| {
         if detail {
@@ -191,6 +215,8 @@ pub(crate) fn project_row(
                 severity: f.severity.clone(),
                 introduced_by_pr: f.introduced_by_pr,
                 title: String::new(),
+                body: None,
+                verification: None,
                 path: String::new(),
                 line: 0,
             }
@@ -231,7 +257,16 @@ pub(crate) fn project_row(
             .filter(|_| projection != Projection::Tray)
             .map(|v| v.findings.iter().map(finding).collect())
             .unwrap_or_default(),
-        reasons: e.reasons.iter().map(|r| reason_text(lang, r)).collect(),
+        reasons: if matches!(e.status.as_str(), "posted" | "closed")
+            && e.event.as_deref() == Some("APPROVE")
+            && e.verdict_sha == e.sha
+            && !e.coverage_blocked
+            && e.verdict.as_ref().is_some_and(|v| v.dispute_only())
+        {
+            vec![crate::i18n::t(lang, "review.always_disputed")]
+        } else {
+            e.reasons.iter().map(|r| reason_text(lang, r)).collect()
+        },
         review_url: e.review_url.clone(),
         error: e.error.clone(),
         wait_until: if e.waits > 0 && e.status == "retry" {
@@ -256,10 +291,12 @@ pub(crate) fn project_row(
         } else {
             e.rounds
                 .iter()
+                .enumerate()
                 .rev()
-                .map(|r| {
+                .map(|(i, r)| {
                     let (input_tokens, cached_tokens, output_tokens, partial_usage) = tokens(e, r);
                     RoundView {
+                        run_id: r.run_id.clone(),
                         sha: r.sha.chars().take(7).collect(),
                         at: r.at,
                         engine: r.engine.clone(),
@@ -284,6 +321,8 @@ pub(crate) fn project_row(
                         cached_tokens,
                         output_tokens,
                         partial_usage,
+                        current: current == Some(i),
+                        execution: None,
                     }
                 })
                 .collect()
@@ -308,6 +347,35 @@ pub(crate) fn project_row(
         delivery_checks: Vec::new(),
         execution: None,
         checks: Vec::new(),
+        manual_review: e.status == "failed"
+            && e.coverage_blocked
+            && e.verdict_sha == e.sha
+            && e.verdict.as_ref().is_some_and(|v| {
+                v.partial()
+                    && !v.meta.task_failed
+                    && e.error.as_deref() == Some(v.unable_reason.as_str())
+            }),
+        // A failed task or missing coverage must still be shown even if
+        // another pair of reviewers also disagreed. Recognize old verdicts
+        // that predate the flag only by their exact host-generated reason.
+        disputed: e.status == "failed"
+            && e.coverage_blocked
+            && e.verdict_sha == e.sha
+            && e.verdict.as_ref().is_some_and(|v| {
+                e.error.as_deref() == Some(v.unable_reason.as_str())
+                    && (v.dispute_only()
+                        || (!v.meta.task_failed
+                            && !v.meta.disputed
+                            && v.meta.required_gaps.len() == 1
+                            && v.meta.unseen.is_empty()
+                            && v.meta.unseen_minor.is_empty()
+                            && matches!(
+                                v.unable_reason.as_str(),
+                                "Conflicting issue evidence. Check the original findings."
+                                    | "问题归属或处理状态存在冲突，请核对原始证据。"
+                            )))
+            }),
+        native_gemini_required: Vec::new(),
         linked: e.linked.as_ref().map(|g| {
             let mut l = g.clone();
             l.facts.clear();
@@ -380,6 +448,16 @@ pub(crate) fn review_detail(account: String, key: String) -> Result<Row, String>
     let reviews = supervisor::Reviews::open().map_err(|e| e.to_string())?;
     let (acc, entry) = reviews.detail(&account, &key).map_err(|e| e.to_string())?;
     let mut r = row(&reviews.cfg.language, &acc, &key, &entry);
+    // Keep historical multi-Agent runs inspectable. The record already keeps a
+    // run id for each round, so the task journal can be attached without
+    // changing the review verdict format.
+    for round in &mut r.rounds {
+        if !round.run_id.is_empty() {
+            round.execution = reviews
+                .execution(&account, &key, &round.run_id)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     if let Some(g) = entry.linked.as_ref() {
         r.linked = Some(g.clone());
         for m in &g.plan.members {
@@ -403,6 +481,8 @@ pub(crate) fn review_detail(account: String, key: String) -> Result<Row, String>
     {
         if let Some(v) = &entry.verdict {
             r.checks.clone_from(&v.meta.checks);
+            r.native_gemini_required
+                .clone_from(&v.meta.native_gemini_required);
             for (view, f) in r.findings.iter_mut().zip(&v.findings) {
                 view.feedback = reviews
                     .feedback(&account, &key, &entry, &f.identity())
@@ -456,6 +536,69 @@ pub(crate) fn revoke_lesson(account: String, repo: String, event: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_separate_reruns_and_only_project_finding_text_on_demand() {
+        use crate::record::Round;
+        let f: crate::review::Finding = serde_json::from_value(serde_json::json!({
+            "path": "app.rs", "line": 9, "severity": "medium", "title": "Mismatch",
+            "body": "What happened", "verification": "Checked the caller"
+        }))
+        .unwrap();
+        let round = |run: &str| Round {
+            run_id: run.into(),
+            sha: "abcdef123".into(),
+            findings: vec![f.clone()],
+            ..Default::default()
+        };
+        let e = Entry {
+            sha: "abcdef123".into(),
+            run_id: "two".into(),
+            rounds: vec![round("one"), round("two")],
+            ..Default::default()
+        };
+        let acc = ("github".into(), "github".into());
+        let list = project_row("en", &acc, "a/b#1", &e, Projection::List);
+        let summary = &list.rounds[0].findings[0];
+        assert!(summary.body.is_none() && summary.verification.is_none());
+        let detail = row("en", &acc, "a/b#1", &e);
+        assert!(detail.rounds[0].current);
+        assert!(!detail.rounds[1].current);
+        let item = &detail.rounds[0].findings[0];
+        assert_eq!(item.body.as_deref(), Some("What happened"));
+        assert_eq!(item.verification.as_deref(), Some("Checked the caller"));
+        let mut secret = f;
+        secret.body = format!("ghp_{}", "a".repeat(40));
+        assert!(FindingView::from(&secret).body.is_none());
+    }
+
+    #[test]
+    fn only_an_isolated_evidence_dispute_gets_the_manual_review_label() {
+        let mut verdict = crate::review::Verdict::default();
+        verdict.meta.disputed = true;
+        verdict.require_manual("Disagreement".into());
+        let mut e = Entry {
+            status: "failed".into(),
+            sha: "head".into(),
+            verdict_sha: "head".into(),
+            coverage_blocked: true,
+            error: Some(verdict.unable_reason.clone()),
+            verdict: Some(verdict),
+            ..Default::default()
+        };
+        let project = |e: &Entry| row("en", &("github".into(), "github".into()), "a/b#1", e);
+        assert!(project(&e).disputed);
+        e.sha = "next".into();
+        assert!(!project(&e).disputed);
+        e.sha = "head".into();
+        let v = e.verdict.as_mut().unwrap();
+        v.require_manual("Missing evidence in another task".into());
+        e.error = Some(v.unable_reason.clone());
+        assert!(!project(&e).disputed);
+        assert!(project(&e).manual_review);
+        e.verdict.as_mut().unwrap().meta.task_failed = true;
+        assert!(!project(&e).manual_review);
+    }
 
     #[test]
     fn rows_translate_reasons() {

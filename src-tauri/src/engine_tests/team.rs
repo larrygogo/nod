@@ -63,6 +63,9 @@ fn restart_rebuilds_only_parent_after_all_children_finish_at_the_limit() {
         UPDATE review_tasks SET result=NULL,state='running',finished=NULL WHERE task_id='base';",
     )
     .unwrap();
+    en.cfg.review.orchestration.parallel_total += 1;
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.cfg.review.debug = !en.cfg.review.debug;
     let d = super::tasks::resume(&en, &f, dir.path());
     let entry = e(&d.engine);
     assert_eq!(entry.status, "posted");
@@ -116,6 +119,35 @@ fn parallel_restart_only_retries_the_interrupted_partition_and_discards_its_late
 }
 
 #[test]
+fn free_slot_starts_the_next_partition_before_a_slow_sibling_finishes() {
+    let (f, engine, _dir) = setup();
+    let mut p = plan();
+    p["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .push(task("check", "f1", "verify"));
+    let s = serve(vec![("model-a", p), ("model-a", summary())]);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 2;
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, resume_ask) = std::sync::mpsc::channel();
+    f.w().pause_ask = Some((entered, resume_ask));
+    f.w().route_api = false;
+    f.w().verdict = Some(clean());
+    thread::scope(|scope| {
+        let run = scope.spawn(|| en.review_one(&f.pr()));
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_for(|| f.w().asked.len() == 3);
+        let before_release = f.w().asked.len();
+        release.send(()).unwrap();
+        run.join().unwrap();
+        assert_eq!(before_release, 3);
+        assert_eq!(f.w().asked.len(), 3);
+        assert_eq!(f.w().posts, ["APPROVE"]);
+    });
+}
+
+#[test]
 fn failed_dependency_never_dispatches_its_child_or_a_summary() {
     let (f, engine, dir) = setup();
     let mut p = plan();
@@ -130,6 +162,248 @@ fn failed_dependency_never_dispatches_its_child_or_a_summary() {
     let v = e(&en).verdict.unwrap();
     assert!(v.partial());
     assert!(v.unable_reason.contains("Prerequisite incomplete"));
+}
+
+#[test]
+fn first_review_discards_discussion_resolutions_but_holds_out_of_scope_findings() {
+    for outside in [false, true] {
+        let (f, engine, dir) = setup();
+        let mut block = good();
+        let mut issue = finding("medium", true, 1);
+        issue.path = if outside { "b.py" } else { "./a.py" }.into();
+        block["findings"] = json!([issue]);
+        block["approve_recommended"] = json!(false);
+        block["resolved"] =
+            json!([{"issue_id":"comment-45","status":"fixed","evidence":"old reply"}]);
+        let mut replies = vec![("model-a", plan()), ("model-a", block), ("model-a", good())];
+        if !outside {
+            let mut last = summary();
+            last["refs"] = json!(["i1"]);
+            replies.push(("model-a", last));
+        }
+        let s = serve(replies);
+        let mut en = configured(&f, &engine, &s);
+        en.cfg.review.orchestration.parallel_per_pr = 1;
+        en.review_one(&f.pr());
+        let entry = e(&en);
+        assert_eq!(entry.coverage_blocked, outside, "{:?}", entry.error);
+        let v = entry.verdict.unwrap();
+        assert!(v.resolved.is_empty() && !v.approve_recommended);
+        if outside {
+            assert!(f.w().posts.is_empty() && v.findings.is_empty());
+            assert!(v.unable_reason.contains("outside assigned files · 1"));
+            assert_eq!(requests(dir.path()), 3);
+        } else {
+            assert_eq!(f.w().posts, ["COMMENT"]);
+            assert_eq!(v.findings[0].path, "a.py");
+            assert_eq!(requests(dir.path()), 4);
+        }
+    }
+}
+
+#[test]
+fn fixed_and_invalid_close_one_issue_without_a_dispute_or_withdrawal() {
+    let (f, engine, dir) = setup();
+    let mut issue = finding("high", true, 1);
+    issue.issue_id = "earlier".into();
+    engine.store.with("o/r#1", |e| {
+        e.approve_ids = vec![7];
+        e.push_round(Round {
+            sha: "older".into(),
+            findings: vec![issue],
+            ..Default::default()
+        });
+    });
+    f.w().reviews = vec![(7, "APPROVED".into())];
+    let resolution = |status: &str, evidence: &str| {
+        let mut reply = good();
+        reply["resolved"] = json!([{"issue_id":"earlier","status":status,"evidence":evidence}]);
+        reply
+    };
+    let s = serve(vec![
+        ("model-a", resolution("fixed", "The patch preserves env")),
+        (
+            "model-b",
+            resolution("invalid", "Merge by name preserves env"),
+        ),
+        ("model-a", summary()),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    one_file(&f);
+    dual(&mut en);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.review_one(&f.pr());
+    assert_eq!(requests(dir.path()), 3);
+    assert!(!generations(&s)[2].body.contains("rulings"));
+    let entry = e(&en);
+    assert_eq!(f.w().posts, ["APPROVE"]);
+    assert!(f.w().dismissed.is_empty() && entry.open_issues("main", "").findings.is_empty());
+    let v = entry.verdict.unwrap();
+    assert!(!v.partial() && !v.meta.disputed);
+    assert_eq!(v.resolved.len(), 1);
+    let checks = v.meta.checks.join("\n");
+    assert!(checks.contains("The patch preserves env") && checks.contains("Merge by name"));
+}
+
+#[test]
+fn dispute_recheck_uses_both_accounts_and_only_list_votes_can_bypass_uncertainty() {
+    for (outcome, quote, listed, event) in [
+        ("agree", "", false, Some("COMMENT")),
+        ("open", "privateAlpha", false, Some("COMMENT")),
+        ("closed", "privateAlpha", false, Some("COMMENT")),
+        ("uncertain", "", false, None),
+        ("open", "unseen code", false, None),
+        ("uncertain", "", true, Some("APPROVE")),
+    ] {
+        let disputed = outcome != "agree";
+        let unresolved = disputed && quote != "privateAlpha";
+        let (f, engine, dir) = setup();
+        let mut issue = finding("medium", true, 1);
+        issue.issue_id = "previous-1".into();
+        engine.store.with("o/r#1", |e| {
+            e.push_round(Round {
+                sha: "older".into(),
+                findings: vec![issue.clone()],
+                ..Default::default()
+            });
+        });
+        let mut first = good();
+        issue.status = "still_open".into();
+        issue.title = "Concurrent rollouts lose the lock".into();
+        issue.verification = "Old pods still write".into();
+        first["findings"] = json!([issue]);
+        first["approve_recommended"] = json!(false);
+        let mut other = good();
+        if disputed {
+            other["resolved"] = json!([{"issue_id":"previous-1","status":"invalid","evidence":"Writes stop before deployment"}]);
+        } else {
+            issue.title = "Lock split during rollout".into();
+            issue.verification = "New pods use a different store".into();
+            other["findings"] = json!([issue]);
+            other["approve_recommended"] = json!(false);
+        }
+        let mut last = summary();
+        last["refs"] = json!(["i1"]);
+        if disputed {
+            last["rulings"] = json!([{"id":"i1","outcome":outcome,"line":1,"quote":quote,
+                "reason":"Checked when writes stop relative to deployment"}]);
+        }
+        let mut replies = vec![("model-a", first), ("model-b", other)];
+        let extend = outcome == "open" && !unresolved;
+        if extend {
+            let mut verified = good();
+            verified["summary"] = json!("Old processes keep a write handle");
+            replies.push((
+                "model-a",
+                json!({"version":1,"action":"extend",
+                "tasks":[task("trace_writes", "f1", "verify")]}),
+            ));
+            replies.push(("model-a", verified));
+        }
+        replies.push(("model-a", last));
+        let s = serve(replies);
+        let mut en = configured(&f, &engine, &s);
+        one_file(&f);
+        dual(&mut en);
+        en.cfg.review.orchestration.parallel_per_pr = 1;
+        if listed {
+            en.cfg.approve.always = vec![AlwaysRule {
+                author: "ALICE".into(),
+                ..Default::default()
+            }];
+            en.store.with("o/r#1", |e| e.approve_ids = vec![7]);
+            f.w().reviews = vec![(7, "APPROVED".into())];
+            f.w().ci = "failure".into();
+        }
+        en.review_one(&f.pr());
+        let entry = e(&en);
+        assert_eq!(
+            entry.coverage_blocked,
+            event.is_none(),
+            "{outcome} {:?}",
+            entry.error
+        );
+        assert_eq!(entry.event.as_deref(), event, "{outcome} {:?}", entry.error);
+        assert_eq!(requests(dir.path()), if extend { 5 } else { 3 });
+        if extend {
+            let sent = generations(&s);
+            assert!(sent[3].body.contains("check trace_writes"));
+            assert!(sent[4].body.contains("Old processes keep a write handle"));
+        }
+        assert_eq!(f.w().posts, event.into_iter().collect::<Vec<_>>());
+        let open = entry.open_issues("main", "");
+        assert_eq!(open.findings.len(), usize::from(outcome != "closed"));
+        if unresolved {
+            let mut notification = entry.clone();
+            en.prepare_notification(&mut notification);
+            let shown = notification.verdict.unwrap();
+            assert!(shown.findings.is_empty() && shown.meta.checks.is_empty());
+            assert!(!shown.summary.contains("rollouts"));
+            assert_eq!(shown.summary.contains("always-approve"), listed);
+        }
+        let v = entry.verdict.unwrap();
+        assert_eq!(v.meta.disputed, unresolved);
+        if outcome == "closed" {
+            assert_eq!(v.resolved[0].issue_id, "previous-1");
+            assert!(v.findings.is_empty() && !v.approve_recommended);
+            continue;
+        }
+        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.findings[0].issue_id, "previous-1");
+        assert!(!v.approve_recommended && v.resolved.is_empty());
+        if disputed {
+            let prompt = &generations(&s)[2].body;
+            assert!(
+                prompt.contains("Old pods still write")
+                    && prompt.contains("Writes stop before deployment")
+            );
+            assert!(prompt.contains("privateAlpha") && prompt.contains("rulings"));
+            let checks = v.meta.checks.join("\n");
+            assert!(checks.contains("Old pods still write"));
+            assert!(checks.contains("Writes stop before deployment"));
+            assert!(!v.unable_reason.contains("Writes stop"));
+            if listed {
+                assert!(f.w().dismissed.is_empty());
+                assert!(open.published.is_empty());
+                assert!(entry.rounds.last().unwrap().unable);
+                let body = f.w().bodies[0].to_string();
+                assert!(
+                    body.contains("always-approve")
+                        && !body.contains("Concurrent rollouts")
+                        && !body.contains("Old pods")
+                );
+            }
+        } else {
+            assert!(v.findings[0].verification.contains("Old pods still write"));
+            assert!(v.findings[0]
+                .verification
+                .contains("New pods use a different store"));
+        }
+    }
+}
+
+#[test]
+fn rejected_dispute_vote_does_not_fall_back_to_a_public_review() {
+    let (f, engine, _dir) = setup();
+    let mut v = bad();
+    v.summary = "Local dispute details".into();
+    v.meta.disputed = true;
+    v.require_manual("Compare the evidence".into());
+    let en = with_cfg(&engine, |c| {
+        c.approve.always = vec![AlwaysRule {
+            author: "alice".into(),
+            ..Default::default()
+        }];
+    });
+    f.w().journal = true;
+    f.w().verdict = Some(v);
+    f.w().rejected = vec![crate::forge::Rejection::Approval];
+    en.review_one(&f.pr());
+    let w = f.w();
+    assert_eq!(w.attempts.len(), 1);
+    assert_eq!(w.attempts[0]["event"], "APPROVE");
+    assert!(!w.attempts[0].to_string().contains("Local dispute details"));
+    assert!(w.posts.is_empty() && w.dismissed.is_empty());
 }
 
 #[test]
@@ -261,6 +535,179 @@ fn planner_runs_scoped_jobs_and_extends_once_without_leaking_other_patches() {
 }
 
 #[test]
+fn challenge_test_failures_in_the_existing_summary_without_silencing_findings() {
+    for (supported, quote, post) in [
+        (false, "", false),
+        (true, "", false),
+        (true, ":", false),
+        (true, "invented source line", false),
+        (true, "compute() returns 2, but the test expects 3", true),
+    ] {
+        let (f, engine, dir) = setup();
+        let mut issue = finding("medium", true, 1);
+        issue.title = "Test will fail".into();
+        issue.verification = if supported {
+            "a.py:1 compute() returns 2, but the test expects 3".into()
+        } else {
+            "package-lock.json pins jsdom. The getter must be missing.".into()
+        };
+        let mut block = good();
+        block["findings"] = json!([issue]);
+        block["approve_recommended"] = json!(false);
+        let mut last = summary();
+        last["refs"] = json!(["i1"]);
+        if !supported || !quote.is_empty() {
+            last["counterchecks"] = json!([{"id":"i1","supported":supported,"quote":quote,
+                "reason":if supported {"The function is constant"} else {"Check property inheritance"}}]);
+        }
+        let s = serve(vec![
+            ("model-a", plan()),
+            ("model-a", block),
+            ("model-a", good()),
+            ("model-a", last),
+        ]);
+        let mut en = configured(&f, &engine, &s);
+        en.cfg.review.orchestration.parallel_per_pr = 1;
+        en.review_one(&f.pr());
+        assert_eq!(requests(dir.path()), 4);
+        assert!(generations(&s)[3].body.contains("counterchecks"));
+        let entry = e(&en);
+        assert_eq!(
+            entry.event.as_deref(),
+            post.then_some("COMMENT"),
+            "{:?}",
+            entry.error
+        );
+        let v = entry.verdict.unwrap();
+        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.partial(), !post);
+        assert!(!v.approve_recommended);
+    }
+}
+
+#[test]
+fn discussion_reuses_only_the_validated_plan_and_counts_it_once() {
+    let (f, engine, dir) = setup();
+    let mut block = good();
+    block["findings"] = json!([finding("medium", true, 1)]);
+    block["approve_recommended"] = json!(false);
+    let mut last = summary();
+    last["refs"] = json!(["i1"]);
+    let s = serve(vec![
+        ("model-a", plan()),
+        ("model-a", block.clone()),
+        ("model-a", good()),
+        ("model-a", last.clone()),
+        ("model-a", block),
+        ("model-a", good()),
+        ("model-a", last),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.cfg.review.max_requests = 7;
+    f.w().discussions = vec!["before-thread".into(), "after-thread".into()];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.event.as_deref(), Some("COMMENT"), "{:?}", entry.error);
+    let v = entry.verdict.unwrap();
+    assert!(!v.partial());
+    assert_eq!(v.meta.input_tokens, Some(70));
+    assert!(v.meta.checks.iter().any(|x| x.contains("Reused")));
+    assert_eq!(requests(dir.path()), 7);
+    let seen = generations(&s);
+    assert_eq!(seen.len(), 7);
+    for i in [4, 5] {
+        assert!(seen[i].body.contains("after-thread"));
+        assert!(!seen[i].body.contains("before-thread"));
+    }
+    assert!(seen[4].body.contains("check first") && seen[5].body.contains("check other"));
+    assert_eq!(f.w().posts, ["COMMENT"]);
+}
+
+#[test]
+fn preferred_roles_use_enabled_pool_models_without_replacing_the_draw() {
+    let (f, engine, _dir) = setup();
+    let s = serve(vec![
+        ("model-b", plan()),
+        ("model-b", good()),
+        ("model-a", good()),
+        ("model-b", summary()),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    dual(&mut en);
+    en.cfg.review.orchestration.followup = Some(Followup::Off);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    for (role, model) in [
+        ("lead", "model-b"),
+        ("module", "model-b"),
+        ("bugs", "model-a"),
+    ] {
+        en.cfg.review.orchestration.preferred_models.insert(
+            role.into(),
+            crate::config::Pick {
+                engine: "api".into(),
+                model: model.into(),
+            },
+        );
+    }
+    en.review_one(&f.pr());
+    let models: Vec<_> = generations(&s)
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["model"].clone())
+        .collect();
+    assert_eq!(models, ["model-b", "model-b", "model-a", "model-b"]);
+    assert_eq!(f.w().posts, ["APPROVE"]);
+}
+
+#[test]
+fn protocol_rejection_skips_sibling_models_and_never_redirects_or_exposes_response() {
+    let (f, engine, dir) = setup();
+    let bad = fake::serve(vec![(
+        "POST /v1/chat/completions",
+        400,
+        "restricted to native AGY harness protocols (/v1beta) private-upstream-body".into(),
+    )]);
+    let good_api = serve(vec![
+        ("other", plan()),
+        ("other", good()),
+        ("other", good()),
+        ("other", summary()),
+    ]);
+    let mut en = configured(&f, &engine, &bad);
+    en.cfg.engine_first = "api".into();
+    en.cfg.review.pool.insert(
+        "api".into(),
+        ["gemini-pro", "gemini-fast"]
+            .map(|model| PoolModel {
+                model: model.into(),
+                weight: 1,
+            })
+            .to_vec(),
+    );
+    en.cfg.review.apis.push(crate::config::ApiEngine {
+        id: "other".into(),
+        model: "other".into(),
+        base_url: format!("{}/v1", good_api.url),
+        ..en.cfg.review.api.clone()
+    });
+    en.cfg
+        .review
+        .engines
+        .as_mut()
+        .unwrap()
+        .push("api:other".into());
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.event.as_deref(), Some("APPROVE"), "{:?}", entry.error);
+    let meta = entry.verdict.unwrap().meta;
+    assert_eq!(meta.native_gemini_required, ["api"]);
+    let checks = meta.checks.join(" ");
+    assert!(checks.contains("Google GenAI") && !checks.contains("private-upstream-body"));
+    assert_eq!(generations(&bad).len(), 1);
+    assert_eq!(requests(dir.path()), 5);
+}
+
+#[test]
 fn invalid_plan_retries_once_then_preserves_findings_and_stops_always_approval() {
     let (f, engine, dir) = setup();
     let mut invalid = plan();
@@ -286,6 +733,9 @@ fn invalid_plan_retries_once_then_preserves_findings_and_stops_always_approval()
     assert!(v.partial());
     assert_eq!(v.findings.len(), 1);
     assert!(v.unable_reason.contains("Lead unavailable"));
+    assert!(v.unable_reason.contains("planning") && v.unable_reason.contains("model-a"));
+    assert!(!v.summary.contains("host_bugs"));
+    assert!(f.w().posts.is_empty());
     assert_eq!(v.meta.input_tokens, Some(30));
 }
 
@@ -299,7 +749,130 @@ fn budget_is_shared_even_when_both_jobs_are_ready() {
     assert_eq!(requests(dir.path()), 2);
     assert_eq!(generations(&s).len(), 2);
     assert_ne!(e(&en).event.as_deref(), Some("APPROVE"));
-    assert!(e(&en).verdict.unwrap().partial());
+    let v = e(&en).verdict.unwrap();
+    assert!(
+        v.partial() && v.unable_reason.contains("No more model requests"),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn delayed_gateway_retry_is_charged_to_the_original_child_and_shared_limit() {
+    let route = "POST /v1/chat/completions";
+    for cap in [4, 6] {
+        let (f, engine, dir) = setup();
+        let completion = |v: Value| {
+            json!({"model":"model-a","choices":[{"message":{"role":"assistant","content":v.to_string()}}]}).to_string()
+        };
+        let first = json!({"model":"model-a","choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"c1","type":"function","function":{"name":"search","arguments":"{\"pattern\":\"text\"}"}}]}}]});
+        let s = fake::serve(vec![
+            (route, 200, first.to_string()),
+            (route, 502, "gateway".into()),
+            (route, 502, "gateway".into()),
+            (route, 502, "gateway".into()),
+            (route, 200, completion(good())),
+            (route, 200, completion(summary())),
+        ]);
+        let mut en = configured(&f, &engine, &s);
+        one_file(&f);
+        en.cfg.review.max_requests = cap;
+        en.review_one(&f.pr());
+        assert_eq!(requests(dir.path()), cap);
+        assert_eq!(generations(&s).len(), cap as usize);
+        if cap == 4 {
+            assert!(e(&en).coverage_blocked && f.w().posts.is_empty());
+        } else {
+            assert_eq!(f.w().posts, ["APPROVE"]);
+            let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+            let counts: (u32, u32) = db
+                .query_row(
+                    "SELECT count(*),sum(requests) FROM review_tasks WHERE task_id='base/bugs_0'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (1, 5));
+        }
+    }
+}
+
+#[test]
+fn dual_failure_shows_the_protocol_error_without_disclosing_the_response_or_blending_causes() {
+    let (f, engine, dir) = setup();
+    let s = fake::serve(vec![
+        ("POST /v1/chat/completions", 200, json!({"model":"model-a","choices":[{"message":{"role":"assistant","content":good().to_string()}}]}).to_string()),
+        ("POST /v1/chat/completions", 400, "restricted to native AGY harness protocols (/v1beta) PRIVATE_RESPONSE".into()),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    dual(&mut en);
+    en.cfg.review.orchestration.mode = ReviewMode::Single;
+    en.review_one(&f.pr());
+    assert_eq!(requests(dir.path()), 2);
+    let entry = e(&en);
+    assert!(entry.coverage_blocked && f.w().posts.is_empty());
+    let reason = entry.error.unwrap();
+    assert!(
+        reason.contains("Second full review") && reason.contains("model-b"),
+        "{reason}"
+    );
+    assert!(reason.contains("HTTP 400") && reason.contains("Google GenAI"));
+    assert!(!reason.contains("PRIVATE_RESPONSE") && !reason.contains("model ID"));
+}
+
+fn one_file(f: &Fake) {
+    let ctx = f.w().context.clone().unwrap();
+    std::fs::write(
+        ctx.join("diff.patch"),
+        "diff --git a/a.py b/a.py\n@@ -0,0 +1 @@\n+privateAlpha\n",
+    )
+    .unwrap();
+    std::fs::write(ctx.join("changed-files.z"), "a.py\0").unwrap();
+}
+
+#[test]
+fn one_file_skips_partition_request_but_keeps_both_lanes_and_final_lead() {
+    let (f, engine, dir) = setup();
+    let s = serve(vec![
+        ("model-a", good()),
+        ("model-b", good()),
+        ("model-a", summary()),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    one_file(&f);
+    dual(&mut en);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.cfg.review.max_requests = 3;
+    en.review_one(&f.pr());
+    assert_eq!(requests(dir.path()), 3);
+    let sent = generations(&s);
+    assert!(sent[..2].iter().all(|r| r.body.contains("privateAlpha")));
+    assert!(sent[2].body.contains("summarize") && !sent[2].body.contains("privateAlpha"));
+    assert_eq!(e(&en).event.as_deref(), Some("APPROVE"));
+}
+
+#[test]
+fn discussion_does_not_repeat_a_team_with_a_required_gap() {
+    let (f, engine, dir) = setup();
+    let mut block = good();
+    block["findings"] = json!([finding("medium", true, 1)]);
+    block["approve_recommended"] = json!(false);
+    let mut partial = good();
+    partial["unable_reason"] = json!("missing context");
+    partial["approve_recommended"] = json!(false);
+    let s = serve(vec![
+        ("model-a", plan()),
+        ("model-a", block),
+        ("model-a", partial),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    f.w().discussions = vec!["before".into(), "after".into()];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(requests(dir.path()), 3);
+    assert_eq!(entry.verdict.unwrap().findings.len(), 1);
+    assert!(entry.coverage_blocked && f.w().posts.is_empty());
 }
 
 #[test]

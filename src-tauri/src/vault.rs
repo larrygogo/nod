@@ -237,6 +237,46 @@ pub fn redacted(c: &Config) -> Config {
 /// does not erase a secret the user did not retype — unless the user cleared it (`cleared`, keychain names) or what
 /// it belongs to changed (see `binding`).
 pub fn keep_unchanged(new: &mut Config, current: &Config, cleared: &[String]) {
+    keep_window_keys(new, current, cleared, &[]);
+}
+
+/// Permit one explicitly requested version change on the original HTTPS
+/// relay. Compare the whole prefix literally, including port and tenant.
+fn native_version_change(new: &Config, name: &str, before: &str, after: &str) -> bool {
+    let api = if name == "review.api.key" {
+        &new.review.api
+    } else if let Some(id) = name
+        .strip_prefix("review.apis.")
+        .and_then(|n| n.strip_suffix(".key"))
+    {
+        let Some(a) = new.review.apis.iter().find(|a| a.id == id) else {
+            return false;
+        };
+        a
+    } else {
+        return false;
+    };
+    api.protocol == "google"
+        && before.ends_with("/v1")
+        && after == format!("{before}beta")
+        && !before.contains(['\\', '?', '#'])
+        && !before.chars().any(char::is_whitespace)
+        && ureq::get(before).request_url().is_ok_and(|parsed| {
+            let url = parsed.as_url();
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().ends_with("/v1")
+        })
+}
+
+pub(crate) fn keep_window_keys(
+    new: &mut Config,
+    current: &Config,
+    cleared: &[String],
+    native: &[String],
+) {
     let mut cur = current.clone();
     hydrate(&mut cur);
     let keys = plugin_secret_keys();
@@ -253,10 +293,14 @@ pub fn keep_unchanged(new: &mut Config, current: &Config, cleared: &[String]) {
                 continue;
             }
             let b = binding(&probe, &name);
-            if (b.is_empty() && binding(&cur, &name).is_empty()) == tied {
+            let before = binding(&cur, &name);
+            if (b.is_empty() && before.is_empty()) == tied {
                 continue;
             }
-            if tied && b != binding(&cur, &name) {
+            if tied
+                && b != before
+                && !(native.contains(&name) && native_version_change(&probe, &name, &before, &b))
+            {
                 continue;
             }
             if let Some(v) = cur_map.get(&name) {
@@ -270,6 +314,41 @@ mod tests {
     use super::*;
     use crate::config::ForgeAccount;
     use crate::secrets::{fake_put, use_fake};
+
+    #[test]
+    fn gemini_key_reuse_is_only_for_a_confirmed_version_change_on_the_same_relay() {
+        use_fake();
+        let mut saved = Config::default();
+        saved.review.apis.push(crate::config::ApiEngine {
+            id: "relay".into(),
+            base_url: "https://relay.invalid:9443/team/v1/".into(),
+            key: "saved-only".into(),
+            ..Default::default()
+        });
+        let (disk, _) = stash(&saved, &Config::default());
+        let name = vec!["review.apis.relay.key".to_owned()];
+        let attempt = |base: &str, protocol: &str, cleared: &[String], native: &[String]| {
+            let mut draft = redacted(&disk);
+            draft.review.apis[0].base_url = base.into();
+            draft.review.apis[0].protocol = protocol.into();
+            keep_window_keys(&mut draft, &disk, cleared, native);
+            draft.review.apis[0].key.clone()
+        };
+        let to = "https://relay.invalid:9443/team/v1beta";
+        assert_eq!(attempt(to, "google", &[], &name), "saved-only");
+        assert_eq!(attempt(to, "openai", &[], &name), "");
+        assert_eq!(attempt(to, "google", &name, &name), "");
+        assert_eq!(attempt(to, "google", &[], &[]), "");
+        for wrong in [
+            "https://other.invalid:9443/team/v1beta",
+            "https://relay.invalid/team/v1beta",
+            "https://relay.invalid:9443/other/v1beta",
+            "https://relay.invalid:9443/team/v1beta?redirect=1",
+            "http://relay.invalid:9443/team/v1beta",
+        ] {
+            assert_eq!(attempt(wrong, "google", &[], &name), "");
+        }
+    }
 
     #[test]
     fn secrets_leave_the_file_and_come_back() {

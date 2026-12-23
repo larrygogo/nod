@@ -72,6 +72,9 @@ impl FeishuClient {
                 .unwrap_or(json!({"code": -1, "msg": "http error"})),
             Err(e) => bail!("{method} {}: {e}", path.split('?').next().unwrap_or(path)),
         };
+        if method == "PATCH" && v["code"].as_i64() == Some(230031) {
+            return Err(ExpiredCard.into());
+        }
         if v["code"].as_i64().unwrap_or(0) != 0 {
             bail!(
                 "{method} {}: code={} {}",
@@ -591,6 +594,15 @@ pub struct FeishuNotifier {
     dry_run: bool,
 }
 
+#[derive(Debug)]
+struct ExpiredCard;
+impl std::fmt::Display for ExpiredCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Feishu card expired (230031)")
+    }
+}
+impl std::error::Error for ExpiredCard {}
+
 /// The card sent for a PR, kept in the record's `channels` under "feishu".
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -601,6 +613,9 @@ struct Card {
     chat_id: String,
     /// When it was first sent (unix seconds).
     sent_at: f64,
+    /// A permanent PATCH rejection. Avoid retries or a duplicate push for this head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired_for: Option<String>,
     /// What it shows now, to skip unchanged updates.
     #[serde(skip_serializing_if = "String::is_empty")]
     sig: String,
@@ -648,6 +663,12 @@ impl Notifier for FeishuNotifier {
         let card = render(&self.lang, key, e, st, &self.me, self.direct_on_own);
         let sig = signature(&card);
         let mut sent = Card::of(channels);
+        if let Some(head) = &sent.expired_for {
+            if head == &e.sha || e.status == "closed" {
+                return Ok(true);
+            }
+            sent = Card::default();
+        }
         if sig == sent.sig {
             return Ok(true);
         }
@@ -662,7 +683,14 @@ impl Notifier for FeishuNotifier {
             sent.chat_id = c;
             sent.sent_at = now();
         } else {
-            self.client.update_card(&sent.message_id, &card)?;
+            if let Err(err) = self.client.update_card(&sent.message_id, &card) {
+                if !err.is::<ExpiredCard>() {
+                    return Err(err);
+                }
+                sent.expired_for = Some(e.sha.clone());
+                sent.save(channels);
+                return Ok(true);
+            }
         }
         sent.sig = sig;
         sent.save(channels);
@@ -706,7 +734,10 @@ impl Notifier for FeishuNotifier {
     /// else. When the recipient is configured by id, the operator id must match as well.
     fn may_act(&self, ids: &ClickIds, e: &Entry) -> bool {
         let sent = Card::of(&e.channels);
-        if sent.message_id.is_empty() || ids.message_id != sent.message_id {
+        if sent.expired_for.is_some()
+            || sent.message_id.is_empty()
+            || ids.message_id != sent.message_id
+        {
             return false;
         }
         if !sent.chat_id.is_empty() && ids.chat_id != sent.chat_id {
@@ -1005,6 +1036,51 @@ mod tests {
         );
         b = serde_json::from_str(&s).unwrap();
         assert_eq!(signature(&a), signature(&b));
+    }
+
+    #[test]
+    fn expired_card_is_retired_only_for_its_current_head() {
+        let srv = crate::forge::http::fake::serve(vec![
+            (
+                "POST /open-apis/auth/v3/tenant_access_token/internal",
+                200,
+                json!({"code":0,"tenant_access_token":"t","expire":7200}).to_string(),
+            ),
+            (
+                "PATCH /open-apis/im/v1/messages/old",
+                400,
+                json!({"code":230031}).to_string(),
+            ),
+            (
+                "POST /open-apis/im/v1/messages",
+                200,
+                json!({"code":0,"data":{"message_id":"new","chat_id":"chat"}}).to_string(),
+            ),
+        ]);
+        let mut cfg = Config::default();
+        cfg.notify.feishu.domain = srv.url.clone();
+        cfg.notify.feishu.recipient = "open_id:ou_test".into();
+        let n = FeishuNotifier::new(&cfg, "me");
+        let mut e = Entry {
+            sha: "first".into(),
+            status: "failed".into(),
+            ..Default::default()
+        };
+        let mut channels = Channels::default();
+        Card {
+            message_id: "old".into(),
+            ..Default::default()
+        }
+        .save(&mut channels);
+        assert!(n.update("o/r#1", &e, None, &mut channels).unwrap());
+        e.title = "title changed".into();
+        assert!(n.update("o/r#1", &e, None, &mut channels).unwrap());
+        assert_eq!(srv.seen.lock().unwrap().len(), 2);
+        e.sha = "next".into();
+        e.status = "queued".into();
+        assert!(n.update("o/r#1", &e, None, &mut channels).unwrap());
+        assert_eq!(Card::of(&channels).message_id, "new");
+        assert_eq!(srv.seen.lock().unwrap().len(), 3);
     }
 
     #[test]

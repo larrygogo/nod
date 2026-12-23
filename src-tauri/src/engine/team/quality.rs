@@ -13,6 +13,12 @@ use crate::review_task::{Read, Source};
 use crate::util::truncate;
 use serde_json::json;
 
+pub(super) fn added_lines(patch: &str) -> impl Iterator<Item = (u64, &str)> {
+    signals::changed(patch)
+        .filter(|line| !line.old)
+        .map(|line| (line.number, line.text))
+}
+
 /// Match draft trigger settings against one in-memory hunk only. The path
 /// is a label for the matcher and is never opened. Show disabled matches too.
 pub(crate) fn preview_rules(
@@ -241,7 +247,7 @@ impl Audit {
         &self,
         pass: &Pass<'_>,
         files: &[FileDiff],
-        started: &dyn Fn(&str, &str),
+        started: &(dyn Fn(&str, &str) + Sync),
         hints: &[String],
     ) -> Result<Verdict> {
         let en = pass.cfg.language == "en";
@@ -249,22 +255,20 @@ impl Audit {
         let language = if en { "English" } else { "Simplified Chinese" };
         let system = format!("{}\nWrite all explanations in {language}.", report::SYSTEM);
         let input = digest(serde_json::to_vec(&(&data, &system, VERSION))?);
-        let candidates: Vec<_> = pass
-            .order()
-            .into_iter()
-            .filter(|p| pass.cfg.api_for(&p.engine).is_some() && independent::eligible(pass.cfg, p))
-            .take(2)
-            .collect();
+        let candidates = pass.api_candidates("quality", &pass.order());
         ensure!(!candidates.is_empty(), "no enabled API reviewer");
         let ask = |limited: &Config| -> Result<Verdict> {
-            let _permit = Permit::for_pass(pass)?;
             let boundary = uuid::Uuid::new_v4();
             let message = format!("BEGIN {boundary}\n{data}\nEND {boundary}");
             let mut usage: Option<review::Meta> = None;
             let mut accepted = vec![None; self.checks.len()];
+            let mut tried = None;
             for n in 0..2 {
                 pass.active()?;
-                let p = &candidates[n.min(candidates.len() - 1)];
+                let Some(p) = super::lead::candidate(limited, &candidates, tried) else {
+                    break;
+                };
+                tried = Some(p);
                 started(&p.engine, &p.model);
                 if let Some(task) = &limited.task {
                     task.select_engine(&p.engine, &p.model)?;
@@ -312,7 +316,14 @@ impl Audit {
             meta.partial_usage |= accepted.iter().any(Option::is_none);
             Ok(self.finish(accepted, en, meta))
         };
-        pass.run.child(pass.phase, "quality", &input, pass.cfg, ask)
+        pass.run.child(
+            pass.phase,
+            "quality",
+            &input,
+            pass.cfg,
+            || Permit::acquire(pass, false),
+            ask,
+        )
     }
 
     fn merge(self, v: &mut Verdict, result: Option<Result<Verdict>>, en: bool) {
@@ -373,6 +384,7 @@ impl Audit {
         if let Some(reason) = failed {
             v.meta.checks.push(reason.clone());
             if self.checks.iter().any(|c| c.required) {
+                v.meta.task_failed = true;
                 v.require_manual(reason);
             }
         }
@@ -383,7 +395,7 @@ impl Pass<'_> {
     pub(crate) fn ask(
         &self,
         failed: &mut Vec<Failed>,
-        started: &dyn Fn(&str, &str),
+        started: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<Verdict> {
         let Some(q) = self.cfg.review.quality_for(&self.pr.repo) else {
             return self.primary(failed, started, 0, false);

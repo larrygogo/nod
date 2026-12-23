@@ -47,7 +47,11 @@ later one has problems, it tries to dismiss its own approval. See [code host lim
 
 ### Choose a review mode
 
-Go to **Settings → Reviewing → Review mode** to set the default or add repository rules. The first matching rule wins. Existing installations keep the single reviewer. Daily, Deep and Strict fill in the default mode, recheck policy and caller checks. Check the changes before saving.
+Choose **Daily**, **Deep** or **Strict** in **Settings → Reviewing**. Only the default mode, recheck policy and caller checks change. Review the differences or restore those three saved choices without discarding other edits. Expand **Review policy and repositories** for individual options. The first matching repository rule wins.
+
+Under **Model assignments**, choose a preferred model for each role or keep automatic selection. Planning and specialized checks use enabled API models. Unavailable preferences fall back to the eligible pool. Dual reviews keep two independent model assignments and ignore child-role preferences.
+
+When a discussion changes mid-review, Nod can reuse a validated initial plan from the same run to review the latest discussion. If required coverage is already incomplete, Nod skips the repeat review, keeps results local and holds automatic approval.
 
 | Mode | What runs |
 |---|---|
@@ -55,13 +59,19 @@ Go to **Settings → Reviewing → Review mode** to set the default or add repos
 | Smart | A team starts at 20 effective files, 800 lines added or removed, or 3 modules. Migrations, public interface changes and two or more distinct required checks also trigger a team. You can adjust the thresholds. Lock files still get reviewed. |
 | Multi-agent | A lead proposes tasks. Nod checks file scopes and dependencies, fills coverage gaps and runs independent tasks in parallel. The lead can request extra checks or summarize the evidence. Review details show each task’s engine, model, request count and status. |
 
-An enabled API model receives the PR title, commit ID, file list and evidence needed for the lead summary. Reviewers have separate contexts and share the read-only checkout. If the lead is unavailable or returns invalid output, Multi-agent keeps available findings and holds approval. Smart can use a fixed plan and records why. Extra calls can cost more. The lead cannot drop findings or approve a PR.
+An enabled API model receives the PR title, commit ID, file list and evidence needed for the lead summary. Reviewers have separate contexts and share the read-only checkout. Incomplete required tasks hold approval and preserve available findings. Smart can use a fixed plan and records why. Extra calls can cost more. The lead cannot approve a PR.
+
+For a single file, Nod assigns work directly and keeps the lead summary. The lead checks potential approval blockers involving test failures or dependency behavior against counterexamples and the original evidence. Disputed or unsupported findings keep the review local. Once an API task receives all assigned diffs, it gets up to 10 more tool rounds to check context before Nod asks for a verdict.
+
+If both reviewers agree a previous issue is gone but disagree between fixed and invalid, Nod counts it once as fixed and keeps both explanations. For disagreements about attribution or whether the issue remains open, the multi-agent lead receives both accounts and nearby added lines. It can request a focused check within budget. It must cite a matching line to select an existing conclusion. Unresolved disputes stay local and that round closes no previous issues.
+
+When a dispute is the only hold, a matching **Always approve** rule still casts a vote with a short notice and keeps the findings local. Other PRs show **Evidence needs review**. On a first review, resolved discussion threads do not count as previous Nod issues.
 
 **Two full reviews** is a separate recheck policy. Single agent runs two sequential reviews. A team can split the first review across tasks while a second model reviews the whole diff independently. Both routes need complete coverage and distinct reported model IDs, even with Always approve. The second model checks risky changes without an extra targeted pass. Smart, Multi-agent and Two full reviews use the full patch.
 
 ### Requirements, standards and rule checks
 
-Under **Settings → Reviewing → Requirements, standards and rule checks**, add an account and exact repository. See the [example configuration](examples/config.example.toml). All checks default to off. Set an ID, source, revision and text for each clause. A blank PR number applies to the whole repository. Source labels are for reference only. Nod does not fetch links. PR descriptions and discussion are claims to verify.
+Under **Settings → Reviewing → Specialized checks**, add an account and exact repository. See the [example configuration](examples/config.example.toml). All checks default to off. Set an ID, source, revision and text for each clause. A blank PR number applies to the whole repository. Source labels are for reference only. Nod does not fetch links. PR descriptions and discussion are claims to verify.
 
 | Mode | Effect |
 |---|---|
@@ -95,19 +105,27 @@ Reviewing the same commit again or following a partial verdict triggers a full r
 
 Nod checks the patch against Git’s independent list of changed files. The API engine tracks the diff ranges delivered to the model. Command-line engines and external reviewers must return the current read markers for each file and long section. This helps detect skipped sections. It cannot establish whether the model understood the changes.
 
-When a complete first pass recommends approval with no blocking issues, Nod checks additions for specific risks involving retried writes, deduplication keys, missing measurements, state counts and hover or keyboard focus. By default Nod opens a fresh review with the same engine and model settings. It omits the first verdict and asks for a concrete input, outcome or guard tied to a line in the selected diff. Enable **Check removed guards** under **Settings → Reviewing → Running** to check removed query filters, row limits, locks and idempotency checks. A match only prompts investigation.
+When a complete first pass recommends approval with no blocking issues, Nod checks additions for specific risks involving retried writes, deduplication keys, missing measurements, state counts and hover or keyboard focus. By default Nod opens a fresh review with the same engine and model settings. It omits the first verdict and asks for a concrete input, outcome or guard tied to a line in the selected diff. Enable **Check removed guards** under **Settings → Reviewing → Review policy and repositories** to check removed query filters, row limits, locks and idempotency checks. A match only prompts investigation.
 
 **Different model** uses enabled models and compares the IDs reported in API responses or Claude Code usage. Map deployment aliases to a common ID in `model_aliases`. Missing IDs, overlapping identities, rechecks over the limit or incomplete required evidence hold automatic approval, including *Always approve* rules. When no risk matches, Nod skips the second model.
 
-**Caller checks** are off by default. Start with **Local scan only** to see candidate calls. Preload and required modes send surrounding code and candidate calls in unchanged files to the reviewer and can increase costs. Name matching covers common Rust, Go, Python and JS/TS declarations. Dynamic calls, aliases and references outside the repository may be missed. Required mode holds automatic approval when a scan is truncated, source is unavailable or receipts are missing. Review details show candidate locations and gaps.
+**Caller checks** are off by default. Start with **Local scan only** to see candidate calls. Name matching covers common Rust, Go, Python and JS/TS declarations. For scripts with a sh or Bash shebang, Nod also looks for the script path in CI workflows, build configuration and other scripts. Dynamic calls, aliases and references outside the repository may be missed.
+
+Preload and required modes send candidate calls first and use any space left for code around changes. This can increase costs. Extra source is limited to 24 KiB. To fit more calls, Nod can reduce the surrounding context to as little as one line on each side and shows the adjustment in review details. The full patch still gets reviewed when no declarations or calls apply. Required mode holds automatic approval if the scan is truncated, required source is unavailable or too large, or delivery receipts are missing.
 
 The extra pass uses at most three files and 64 KiB of patch data. Nod checks Rust source files for test modules and functions so that test code does not trigger a recheck. The initial review still covers the full change.
 
 Each review has 25 minutes by default. The initial pass, targeted recheck, discussion updates and automatic retries share one deadline. Switching models or restarting Nod keeps the remaining time. A recheck can use up to 300 seconds. If the first pass takes 23 minutes, the recheck gets two minutes. With less than 15 seconds left, Nod asks for a manual check. Waiting for CI and publishing have separate timers.
 
-Set a request limit under **Settings → Reviewing → Running**. Review details show request usage and task attempts. Each model API request (including retries), CLI launch or review plugin call counts once. Nod cannot count calls made inside a CLI or plugin. Check your provider's bill for actual charges.
+Set a request limit under **Settings → Reviewing → Resources and concurrency**. Review details show request usage and task attempts. Each model API request (including retries), CLI launch or review plugin call counts once. Nod cannot count calls made inside a CLI or plugin. Check your provider's bill for actual charges.
 
-After a restart, Nod checks the revision, patch, discussion and review settings before reusing a verified result. Interrupted requests still count. If time or requests run out before the review finishes, Nod holds automatic approval. Choose **Review again** to start a new run.
+Multi-agent tasks take turns across PRs. When summaries and ordinary tasks are both waiting, the scheduler alternates between the two. A queued task is waiting for a slot. This time counts toward the review deadline. If the discussion changes and less than 15 seconds or half the duration of the first pass remains, Nod keeps the initial findings locally for manual review. Findings retained after a timeout cannot trigger posting, approval or resolution of earlier issues.
+
+When a push supersedes a queued or running review, Nod stops the obsolete work and waits for the latest head to remain stable for 60 seconds. The next poll checks the head before dispatch. First reviews and explicit review requests can start immediately.
+
+After a restart, Nod checks the revision, patch, discussion and effective review policy for this repository before reusing a verified result. Changes to appearance, parallelism or unrelated repository rules preserve completed work. Interrupted requests still count. If time or requests run out before the review finishes, Nod holds automatic approval. Choose **Review again** to start a new run.
+
+An interrupted first response or repeated HTTP 502, 503 or 504 errors after the short retries can trigger one more attempt for an API task. If time permits, Nod discards any incomplete response, waits 12 seconds and resends the current request. This happens at most once per conversation and counts against the same request limit and deadline.
 
 When Git only reports a binary change, Nod lists files that need human review and saves findings about the remaining code locally. It withholds automatic approval and excludes the incomplete round from incremental review. PRs containing only opaque changes go directly to manual review without a model call.
 
@@ -182,6 +200,18 @@ want to delete them too.
 - **Settings**: language, light or dark theme, start at sign-in, approval rules, scope, timeouts. Saving restarts
   reviewing with the new settings right away.
 
+### Connect a relay that requires the native Gemini API
+
+If a relay requests the native protocol and lists `GET /v1beta/models`, open its engine under **Plugins**.
+For an HTTPS relay with a saved key and a URL ending in `/v1`, check the displayed address and click
+**Switch to /v1beta and reuse key**. Nod switches the entire engine to Google GenAI, keeps your models
+and weights, and refreshes the model list. Click **Test** next to a model. Once it succeeds, save your
+settings and rerun any incomplete reviews.
+
+For manual setup, choose Google GenAI and enter a base URL such as `https://relay.example/team/v1beta`,
+keeping any path prefix your relay requires. Nod adds the model list and generation paths.
+Reenter your key if you change the address manually.
+
 ### Compare engines and models
 
 In **Overview**, expand an engine to compare individual models. Hover over a rate to see the counts behind it.
@@ -209,7 +239,7 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `approve.mode` | `auto` | `auto` (approve when every rule passes) or `never` (comment only) |
 | `approve.repos` / `approve.authors` | all | auto-approve only in these repositories / for these authors (e.g. `dependabot[bot]`) |
 | `approve.exclude_repos` / `exclude_authors` | | never auto-approve these |
-| `review.targeted_recheck` | `true` | **Settings → Reviewing → Running → Recheck policy**. This can incur additional model charges. |
+| `review.targeted_recheck` | `true` | **Settings → Reviewing → Review policy and repositories → Recheck policy**. This can incur additional model charges. |
 | `review.orchestration.mode` | `single` | Choose `single`, `smart` or `multi`. See [example settings](examples/config.example.toml) for repository rules and thresholds. |
 | `review.orchestration.max_children` | `6` | 1 to 32 tasks per pass including extensions. Two full reviews need at least 2. |
 | `review.orchestration.parallel_per_pr` | `3` | 1 to 8 parallel tasks per PR, up to the task limit. |
@@ -223,7 +253,7 @@ in on the first start and kept as `config.toml.bak`. Every option is described i
 | `review.max_requests` | `0` | Maximum requests per review. Zero means unlimited. |
 | `review.recheck_timeout_seconds` | `300` | Maximum recheck duration in seconds. The minimum setting is 15. The remaining review time also limits this duration. |
 | `review.debug` | `false` | Enable **Review debug logging** in Settings → General and save. **Show log** locates `autoreview.log`. Filter `DEBUG` lines by PR or commit to inspect timings, API usage, retry reasons, tool outcomes and approval decisions. Windows also samples the review worker's private memory. |
-| `review.progress_comment` | `false` | Enable under Settings → Reviewing → PR comments. Nod posts the commit under review as a comment from your account on GitHub, GitLab, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
+| `review.progress_comment` | `false` | Enable under Settings → Reviewing. Nod posts the commit under review as a comment from your account on GitHub, GitLab, Gitee or Gitea. It updates that comment when the review ends or runs again. Dry runs skip this step. |
 | `review.model` | Claude Code's default | e.g. a faster model for small repositories |
 | `review.claude_config_dir` | | leave empty for the account you use in a terminal; only for another Claude account, its config directory (`CLAUDE_CONFIG_DIR`, normally `~/.claude`), not your home folder |
 | `review.engines` | `["claude"]` | engines switched on: `claude`, `codex`, `antigravity`, `kimi`, `api`, `api:<id>` or `ext:<plugin>`. Each review draws one by weight (see `review.pool`); when it fails, the next takes over |
@@ -246,7 +276,7 @@ authors = ["dependabot[bot]"]
 
 *Approve now* on a Feishu card is your own action and is not limited by `[approve]`. The approve lists only **narrow**
 auto-approval: the quality rules (no high-severity issue, CI not failing, …) always apply. The one exception is
-`[[approve.always]]` rules (*Always approve* in Settings; a repository, an author, or both): matching PRs bypass severity and CI checks and still receive comments. Detected gaps in coverage and changes of target still prevent automatic approval.
+`[[approve.always]]` rules in Settings. A rule can name a repository, an author, or both. Matching PRs bypass severity and CI checks. Unresolved disputes stay local. Detected gaps in coverage and changes of target still prevent automatic approval.
 
 Tokens, app secrets, API keys and robot webhook addresses live in the system keychain, not in the file (only if the
 keychain is unavailable do they stay in the file, and the app tells you). The Feishu and webhook secrets can also come
