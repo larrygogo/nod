@@ -4,7 +4,7 @@ import type { Row } from "../api";
 import { Icon } from "../icons";
 import { duration, t, type Key } from "../i18n";
 import { InfoTip } from "../ui";
-import { byAgent, byModel, isDiscussion, latestTasks, liveTasks, requests, taskKey } from "../review-execution";
+import { byAgent, byModel, checkRows, failureKind, isDiscussion, latestTasks, liveTasks, requests, taskKey, unfinished } from "../review-execution";
 import { statusLabel } from "./review-row";
 
 const roles: Record<string, Key> = {
@@ -30,13 +30,9 @@ function taskState(j: ExecutionTask) {
 }
 const phaseLabel = (j: ExecutionTask) => t(isDiscussion(j) ? "run.discussion" : "run.base");
 const modelLabel = (model: string) => model || t("run.unknown");
-export function failureExplanation(error: string) {
-  const code = error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
-  if (code === "503") return t("rv.http_503");
-  if (code && code.startsWith("5")) return t("rv.http_5xx", { code });
-  if (code === "429") return t("rv.http_429");
-  if (code) return t("rv.http_error", { code });
-  return t("rv.failure_generic");
+export function failureExplanation(error: string, other: Key = "rv.failure_generic") {
+  const kind = failureKind(error);
+  return t(kind ?? other);
 }
 const agentLabel = (agent: string, name?: (id: string) => string) => agent === "__auto__"
   ? t("run.agent_auto") : name?.(agent) ?? agent;
@@ -109,29 +105,25 @@ export function ReviewProgress({ r, deadline, engine, inspect }: {
   </>;
 }
 
-function TaskGroup({ title, jobs, focus, agentName }: { title: string; jobs: ExecutionTask[]; focus?: string; agentName?: (id: string) => string }) {
-  if (!jobs.length) return null;
+function TaskGroup({ title, rows, agentName }: {
+  title?: string; rows: ReturnType<typeof checkRows>; agentName?: (id: string) => string;
+}) {
+  if (!rows.length) return null;
   return <section>
-    <div class="review-section-title">
-      <h3>{title} <span class="small muted">{t("run.rows", { n: jobs.length })}</span></h3>
-      <span class="muted small">{t("run.request_count", { n: requests(jobs) })}</span>
-    </div>
+    {title && <div class="review-section-title"><h3>{title}</h3></div>}
     <div class="review-box task-list">
       <div class="job-cols job-labels small muted">
         <span>{t("run.task")}</span><span>{t("run.agent")}</span><span>{t("run.model")}</span><span>{t("run.calls")}</span><span>{t("run.status")}</span>
       </div>
-      {jobs.map((j) => <details key={taskKey(j)} open={focus === taskKey(j)} data-task={taskKey(j)}>
-        <summary class="job-cols">
-          <span>{taskName(j)}{j.attempt > 1 && <span class="muted small"> · {attempt(j)}</span>}</span>
-          <span class="job-agent small muted">{agentLabel(j.engine, agentName)}</span>
+      {rows.map(({ job: j, earlier, count }) => {
+        const tries = earlier.length + 1;
+        return <div key={taskKey(j)} class="job-cols job-row" data-task={taskKey(j)}>
+          <span>{taskName(j)}{tries > 1 && <span class="muted small"> · {t("run.tries", { n: tries })}</span>}</span>
+          <span class="job-agent small muted">{j.engine && agentLabel(j.engine, agentName)}</span>
           <span class="job-model small muted">{modelLabel(j.model)}</span>
-          <span class="job-calls">{times(j.requests)}</span>{taskState(j)}<Icon name="chevron" size={13} />
-        </summary>
-        <div class="job-extra small muted">
-          {phaseLabel(j)} · {attempt(j)}{j.engine && <> · {agentLabel(j.engine, agentName)}</>}
-          {j.state === "partial" && <p>{t("run.incomplete")}</p>}
-        </div>
-      </details>)}
+          <span class="job-calls">{times(count)}</span>{taskState(j)}
+        </div>;
+      })}
     </div>
   </section>;
 }
@@ -161,7 +153,6 @@ function ModelUsage({ run, agentName }: { run: ExecutionView; agentName?: (id: s
         </details>;
       })}
     </div>
-    <p class="small muted run-help">{t("run.usage_note")}</p>
   </>;
 }
 
@@ -190,58 +181,49 @@ function AgentUsage({ run, agentName }: { run: ExecutionView; agentName?: (id: s
         </details>;
       })}
     </div>
-    <p class="small muted run-help">{t("run.agent_help")}</p>
   </>;
 }
 
+/** The checks of an earlier round that did not finish, without a frame of their own. */
+export function UnfinishedChecks({ run }: { run: ExecutionView }) {
+  const rows = checkRows(run).filter(({ job }) => unfinished(job));
+  if (!rows.length) return null;
+  return <ul class="unfinished-checks">
+    {rows.map(({ job }) => <li key={taskKey(job)}>
+      <span>{taskName(job)}</span><span class="muted small grow">{modelLabel(job.model)}</span>{taskState(job)}
+    </li>)}
+  </ul>;
+}
+
 export function ExecutionDetails({ run, focus, agentName }: { run: ExecutionView; focus?: string; agentName?: (id: string) => string }) {
-  const [view, setView] = useState<"task" | "agent" | "model">("task");
+  const [chosen, setView] = useState<"task" | "agent" | "model">("task");
   const pane = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (focus) Array.from(pane.current?.querySelectorAll<HTMLDetailsElement>("details[data-task]") ?? [])
+    if (focus) Array.from(pane.current?.querySelectorAll<HTMLElement>("[data-task]") ?? [])
       .find(el => el.dataset.task === focus)?.scrollIntoView({ block: "nearest" });
   }, [focus]);
-  const all = [...run.tasks, ...run.phases];
-  const currentTasks = latestTasks(run.tasks);
-  const completed = currentTasks.filter((job) => job.state === "succeeded").length;
-  const taskTotal = currentTasks.length;
-  const incomplete = Math.max(0, taskTotal - completed);
-  const summaryKey = taskTotal === 0 ? "run.execution_empty"
-    : completed === taskTotal ? (run.active ? "run.execution_finalizing" : "run.execution_done")
-      : run.active ? "run.execution_progress" : "run.execution_partial";
-  const newFirst = (xs: ExecutionTask[]) => [...xs].reverse().sort((a, b) =>
-    Number(b.state === "running") - Number(a.state === "running"));
+  const rows = checkRows(run);
+  const done = rows.filter(({ job }) => !unfinished(job)).length;
+  const discussion = rows.filter(({ job }) => isDiscussion(job));
+  const base = rows.filter(({ job }) => !isDiscussion(job));
+  // A grouping with a single group says nothing.
+  const views = (["task", "agent", "model"] as const).filter((v) =>
+    v === "task" || (v === "agent" ? byAgent(run) : byModel(run)).length > 1);
+  const view = views.includes(chosen) ? chosen : "task";
   return <div ref={pane}>
-    <section class="review-box execution-overview">
-      <div class="execution-overview-head">
-        <span class="execution-overview-icon"><Icon name="info" size={18} /></span>
-        <div>
-          <h3>{t("run.execution_title")}</h3>
-          <p>{t(summaryKey, { n: taskTotal, done: completed, failed: incomplete, calls: run.requests })}</p>
-        </div>
-      </div>
-      <div class="execution-stats" aria-label={t("run.execution_title")}>
-        <div><b>{taskTotal}</b><span>{t("run.stat_checks")}</span></div>
-        <div><b>{run.requests}</b><span>{t("run.stat_calls")}</span></div>
-        <div><b>{run.phases.length}</b><span>{t("run.stat_flow")}</span></div>
-      </div>
-    </section>
     <div class="review-section-title run-switch">
       <div class="title-line">
-        {t("run.breakdown_title")}
+        {t(done === rows.length ? "run.all_done" : "run.some_done", { n: rows.length, done })} · {t("run.request_count", { n: run.requests })}
         <InfoTip text={t("rv.request_help", { attempts: run.attempts, interrupted: run.interrupted })} />
       </div>
-      <div class="segmented">
-        {(["task", "agent", "model"] as const).map((value) => <button key={value} class={view === value ? "on" : ""}
+      {views.length > 1 && <div class="segmented">
+        {views.map((value) => <button key={value} class={view === value ? "on" : ""}
           aria-pressed={view === value} onClick={() => setView(value)}>{t(`run.by_${value}` as Key)}</button>)}
-      </div>
+      </div>}
     </div>
-    {run.requests !== requests(all) && <p class="small muted run-help">{t("run.recorded", { n: requests(all) })}</p>}
-        {view === "model" ? <ModelUsage run={run} agentName={agentName} /> : view === "agent" ? <AgentUsage run={run} agentName={agentName} /> : <>
-      <p class="muted small">{t("run.counts", { n: taskTotal, p: run.phases.length })}</p>
-      <TaskGroup title={t("run.discussion")} jobs={newFirst(run.tasks.filter(isDiscussion))} focus={focus} agentName={agentName} />
-      <TaskGroup title={t("run.base")} jobs={run.tasks.filter(j => !isDiscussion(j))} focus={focus} agentName={agentName} />
-      <TaskGroup title={t("run.phases")} jobs={newFirst(run.phases)} />
+    {view === "model" ? <ModelUsage run={run} agentName={agentName} /> : view === "agent" ? <AgentUsage run={run} agentName={agentName} /> : <>
+      <TaskGroup title={t("run.discussion")} rows={discussion} agentName={agentName} />
+      <TaskGroup title={discussion.length ? t("run.base") : undefined} rows={base} agentName={agentName} />
     </>}
   </div>;
 }

@@ -10,8 +10,8 @@ import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { FindingFeedback } from "../components/finding-feedback";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
-import { displaySummary, failedStage, reviewHistory, taskKey } from "../review-execution";
-import { ExecutionDetails, ReviewProgress, failureExplanation, taskName } from "../components/review-execution";
+import { checkRows, displaySummary, failedStage, failureKind, hasProcess, reviewHistory, taskKey } from "../review-execution";
+import { ExecutionDetails, ReviewProgress, UnfinishedChecks, failureExplanation, taskName } from "../components/review-execution";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
 
@@ -276,40 +276,19 @@ function CurrentFindings({ findings }: { findings: Row["findings"] }) {
 
 type Round = Row["rounds"][number];
 
-/** Several reviews of one PR, drawn: one column per review, oldest first, stacked by severity, so "fewer issues each
- *  round" (or not) is seen at a glance. The sentence says the same in words, counting high and medium. */
-function RoundTrend({ rounds }: { rounds: Round[] }) {
-  // a round with no summary was not reviewed (e.g. approved directly before Nod got to it): it says nothing about issues
-  const xs = [...rounds].reverse().filter((x) => !x.error && (x.summary || x.findings.length > 0));
-  if (xs.length < 2) return null;
-  const max = Math.max(1, ...xs.map((x) => x.findings.length));
-  // the sentence follows the PR's own issues; old ones do not change with its commits
-  const serious = (x: Round) => { const c = sevCounts(x.findings.filter((f) => f.introduced_by_pr)); return c.high + c.medium; };
-  const first = serious(xs[0]), last = serious(xs[xs.length - 1]);
-  const line = last < first ? t("rd.trend_down", { n: xs.length, a: first, b: last })
-    : last > first ? t("rd.trend_up", { n: xs.length, a: first, b: last }) : t("rd.trend_same", { n: xs.length, a: last });
-  return (
-    <details class="trend">
-      <summary>{line}</summary>
-      <div class="trend-bars" style={{ gridTemplateColumns: `repeat(${xs.length}, minmax(0, 28px))` }}>
-        {xs.map((x, i) => {
-          const c = sevCounts(x.findings);
-          const o = roundOutcome(x);
-          return (
-            <div class="trend-col" title={`${x.sha} · ${clock(x.at)} · ${o.text} · ${x.findings.length ? t("rd.n_findings", { n: x.findings.length }) : t("rd.no_findings")}`}>
-              <div class="trend-stack">
-                {SEV.slice().reverse().map((s) => c[s] > 0 && <span class={`seg ${s}`} style={{ height: `${(c[s] / max) * 100}%` }} />)}
-                {x.findings.length === 0 && <span class="seg none" />}
-              </div>
-              <span class={`trend-n ${o.tone}`}>{x.event === "APPROVE" && !x.withdrawn ? <Icon name="check" size={11} /> : i + 1}</span>
-            </div>
-          );
-        })}
-      </div>
-      <div class="trend-legend">{(["high", "medium", "low", "nit"] as const).map((s) => <span><i class={s} />{t(`sev.${s}` as Key)}</span>)}
-        <span><Icon name="check" size={11} />{t("rd.approved")}</span></div>
-    </details>
-  );
+/** One round's issues by severity, in the same tags as the list below. Issues older than the PR are counted apart. */
+function IssueCounts({ findings }: { findings: Row["findings"] }) {
+  const own = findings.filter((f) => f.introduced_by_pr);
+  const c = sevCounts(own);
+  const old = findings.length - own.length;
+  if (!findings.length) return <span class="muted">{t("rd.no_findings")}</span>;
+  return <>
+    {SEV.filter((k) => c[k] > 0).map((k) => {
+      const full = t(`rv.n_${k}` as Key, { n: c[k] });
+      return <span key={k} class={`sev ${k}`} title={full} aria-label={full} role="img">{t(`sev.${k}` as Key)} <b>{c[k]}</b></span>;
+    })}
+    {old > 0 && <span class="muted small">{t("rv.n_old", { n: old })}</span>}
+  </>;
 }
 
 /** What went up to GitHub for one review. */
@@ -600,7 +579,10 @@ export function Detail({ r }: { r: Row }) {
   const who = (x: Round) => x.engine ? humanPname(x.engine) : x.summary ? humanPname(r.engine) : "";
   // how much of the round's input came from the prompt cache, when the engine said; the token counts on hover
   const cache = (x: Round) => { const c = cacheLabel(x.input_tokens, x.cached_tokens); return c && <> · <span title={c.tip}>{c.text}</span></>; };
-  const { pending, current: latest, earlier, previous, groups } = reviewHistory(r);
+  // a single agent's review has no process tab: its model and calls go on the result line
+  const singleUsage = (x: Round) => x.execution && !hasProcess(x.execution) && <>
+    {x.model && <> · {x.model}</>}{x.execution.requests > 0 && <> · {t("run.request_count", { n: x.execution.requests })}</>}</>;
+  const { pending, current: latest, previous } = reviewHistory(r);
   const [tab, setTab] = useState<"summary" | "tasks" | "history">("summary");
   const [focus, setFocus] = useState("");
   const [prior, setPrior] = useState<Round | undefined>();
@@ -617,7 +599,7 @@ export function Detail({ r }: { r: Row }) {
     if (prior) root.current?.querySelector("details.round[open]")?.scrollIntoView({ block: "nearest" });
   }, [tab, focus, prior]);
   const execution = r.execution;
-  const activeTab = tab === "tasks" && !execution ? "summary" : tab;
+  const activeTab = tab === "tasks" && !hasProcess(execution) ? "summary" : tab;
   const risks = (findings: Row["findings"]) => {
     const counts = sevCounts(findings.filter(f => f.introduced_by_pr));
     return [counts.high && t("rv.n_high", { n: counts.high }), counts.medium && t("rv.n_medium", { n: counts.medium })]
@@ -660,13 +642,13 @@ export function Detail({ r }: { r: Row }) {
         </div>
         <div class="review-tabs" role="group" aria-label={t("rv.title")}>
           <button aria-pressed={activeTab === "summary"} onClick={() => show("summary")}>
-            {t(pending ? "run.progress" : "run.result")}
+            {t(pending ? "run.progress" : "run.latest_review")}
           </button>
-          {execution && <button aria-pressed={activeTab === "tasks"} onClick={() => show("tasks")}>
-            {t("run.usage")}{execution.tasks.length > 0 && <small>{execution.tasks.length}</small>}
+          {execution && hasProcess(execution) && <button aria-pressed={activeTab === "tasks"} onClick={() => show("tasks")}>
+            {t("run.usage")}<small>{checkRows(execution).length}</small>
           </button>}
           <button aria-pressed={activeTab === "history"} onClick={() => show("history")}>
-            {t("run.history")}{earlier.length > 0 && <small>{earlier.length}</small>}
+            {t("run.history")}{r.rounds.length > 0 && <small>{r.rounds.length}</small>}
           </button>
         </div>
       </header>
@@ -718,7 +700,7 @@ export function Detail({ r }: { r: Row }) {
                 {latest && <div class="muted small">
                   {ago(latest.at)}{who(latest) && <> · {who(latest)}</>}
                   {roundOutcome(latest).text !== statusLabel(r) && <> · {roundOutcome(latest).text}</>}
-                  {cache(latest)}{latest.duration_s != null && <> · {t("rd.duration", { time: duration(latest.duration_s) })}</>}
+                  {singleUsage(latest)}{cache(latest)}{latest.duration_s != null && <> · {t("rd.duration", { time: duration(latest.duration_s) })}</>}
                 </div>}
               </div>
             </div>
@@ -777,47 +759,46 @@ export function Detail({ r }: { r: Row }) {
         </section>}
       </>}
       {activeTab === "history" && <>
-        {earlier.length === 0 && <p class="muted">{t("run.no_history")}</p>}
-        {earlier.length > 0 && <RoundTrend rounds={earlier} />}
-        {[...groups].map(([sha, rounds]) => <section key={sha} class="rounds">
-          <h3 class="review-section-title"><span class="mono">{sha}</span>
-            <span class="muted small">{t("run.rows", { n: rounds.length })}</span></h3>
-          {rounds.map((x) => {
-            const o = roundOutcome(x);
-            const n = x.findings.length;
-            // the review marks issues already raised in the discussion: list the new ones, fold the rest
-            const fresh = x.findings.filter((f) => !splitRaised(f.title)[1]);
-            const again = x.findings.filter((f) => splitRaised(f.title)[1]);
-            return (
-              <details key={roundId(x)} class="round" open={!!prior && roundId(prior) === roundId(x)}>
+        {r.rounds.length === 0 && <p class="muted">{t("run.no_history")}</p>}
+        {r.rounds.map((x) => {
+          const o = roundOutcome(x);
+          const n = x.findings.length;
+          // the review marks issues already raised in the discussion: list the new ones, fold the rest
+          const fresh = x.findings.filter((f) => !splitRaised(f.title)[1]);
+          const again = x.findings.filter((f) => splitRaised(f.title)[1]);
+          return (
+            <section key={roundId(x)} class="rounds">
+              <h3 class="round-title"><span class="mono">{x.sha}</span>
+                <span class="muted small" title={clock(x.at)}>{ago(x.at)}</span>
+                {x === latest && <span class="state-label small">{t("run.latest")}</span>}</h3>
+              <details class="round" open={!!prior && roundId(prior) === roundId(x)}>
                 <summary>
-                  <span class="muted">{ago(x.at)}</span>
-                  {who(x) && <span class="muted round-who">{who(x)}</span>}
-                  <span class={`state-label ${o.tone}`}>{o.text}</span>
-                  <span class="muted grow">{x.error ? "" : n ? t("rd.n_findings", { n }) : t("rd.no_findings")}{again.length > 0 && fresh.length > 0 && <> · {t("rd.n_new", { n: fresh.length })}</>}{!x.error && cache(x)}{x.duration_s != null && <> · {t("rd.duration", { time: duration(x.duration_s) })}</>}</span>
+                  <span class={`state-label round-outcome ${o.tone}`}>{o.text}</span>
+                  <span class="grow round-counts">{!x.error && <IssueCounts findings={x.findings} />}{again.length > 0 && fresh.length > 0 && <span class="muted small">{t("rd.n_new", { n: fresh.length })}</span>}</span>
+                  <span class="muted small round-who">{[who(x), x.duration_s != null && duration(x.duration_s)].filter(Boolean).join(" · ")}</span>
                   <Icon name="chevron" size={14} />
                 </summary>
                 <div class="round-body">
-                  {x.error && <p class="mono small round-error">{x.error}</p>}
+                  {x.error && <p class="round-failure">{/[\u4e00-\u9fff]/.test(x.error) && !failureKind(x.error) ? x.error : failureExplanation(x.error, "rv.failed_note")}</p>}
                   {x.summary && <p class="summary">{summaryText(x.summary)}</p>}
-                  {x.execution && <details class="round-execution">
-                    <summary>{t("run.round_assignments")} · {t("run.rows", { n: x.execution.attempts })}<Icon name="chevron" size={13} /></summary>
-                    <div class="round-execution-body"><ExecutionDetails run={x.execution} agentName={humanPname} /></div>
-                  </details>}
+                  {x.execution && hasProcess(x.execution) && <UnfinishedChecks run={x.execution} />}
                   {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} /> : <>
                     {fresh.length > 0 && <FindingList findings={fresh} />}
                     <details class="raised-fold"><summary><Icon name="chevron" size={13} />{t(fresh.length ? "rd.more_raised" : "rd.all_raised", { n: again.length })}</summary>
                       <FindingList findings={again} /></details>
                   </>)}
                   <div class="round-links">
+                    <span class="muted small">{[x.model, x.execution && hasProcess(x.execution) && t("run.checks_n", { n: checkRows(x.execution).length }),
+                      !!x.execution?.requests && t("run.request_count", { n: x.execution.requests })].filter(Boolean).join(" · ")}{cache(x)}</span>
                     {x.comment_url && x.comment_url !== x.url && <button class="link small" onClick={() => api.url(x.comment_url!)}>{t("rd.open_comments")} <Icon name="external" size={12} /></button>}
                     {x.url && <button class="link small" onClick={() => api.url(x.url!)}>{t("btn.open_review")} <Icon name="external" size={12} /></button>}
                   </div>
+                  {x.error && <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small round-error">{x.error}</p></details>}
                 </div>
               </details>
-            );
-          })}
-        </section>)}
+            </section>
+          );
+        })}
       </>}
     </article>
   );

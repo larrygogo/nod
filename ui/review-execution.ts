@@ -1,5 +1,5 @@
 import type { ExecutionTask, ExecutionView } from "./bindings";
-import type { Row, RoundView } from "./api";
+import type { Row } from "./api";
 
 export const taskKey = (job: ExecutionTask) => `${job.task}/${job.attempt}`;
 export const isDiscussion = (job: ExecutionTask) => job.task.split("/")[0] === "discussion";
@@ -43,6 +43,41 @@ export function latestTasks(jobs: ExecutionTask[]) {
   return [...byName.values()];
 }
 
+const broken = (job: ExecutionTask) => ["partial", "failed", "interrupted", "cancelled"].includes(job.state);
+
+/** One row per check: its latest attempt, and the attempts before it. Unfinished checks come first. */
+export function checkRows(run: ExecutionView) {
+  const phases = run.phases.filter((p) => {
+    const children = latestTasks(run.tasks).filter((j) => j.task.startsWith(`${p.task}/`));
+    // A parent only repeats its children, unless it called a model itself or failed after they all finished.
+    return !children.length || p.requests > 0 || (broken(p) && !children.some(unfinished));
+  });
+  const jobs = [...run.tasks, ...phases];
+  const rank = (j: ExecutionTask) => broken(j) ? 0 : unfinished(j) ? 1 : 2;
+  return latestTasks(jobs).sort((a, b) => rank(a) - rank(b)).map((job) => {
+    const earlier = jobs.filter((x) => x.task === job.task && x.attempt < job.attempt);
+    return { job, earlier, count: requests([job, ...earlier]) };
+  });
+}
+
+/** A single agent's review is one check. Its result already says everything the process page could. */
+export const hasProcess = (run: ExecutionView | null) => !!run && run.tasks.length > 0;
+
+/** What went wrong with a review, as a text key. Unknown errors have none. */
+export function failureKind(error: string) {
+  const code = error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+  if (code === "503") return "rv.http_503";
+  if (code?.startsWith("5")) return "rv.http_5xx";
+  if (code === "429") return "rv.http_429";
+  if (code === "401" || code === "403") return "rv.http_auth";
+  if (code) return "rv.http_error";
+  if (/output limit/i.test(error)) return "rv.fail_cut";
+  if (/repeated resolution|unknown previous issue|^malformed |no JSON verdict|not valid JSON|no message content/i.test(error)) return "rv.fail_reply";
+  if (/did not finish within|timed out/i.test(error)) return "rv.fail_timeout";
+  if (/cannot reach the API/i.test(error)) return "rv.fail_offline";
+  if (/PR target moved/i.test(error)) return "rv.fail_moved";
+}
+
 export const unfinished = (job: ExecutionTask) => job.state !== "succeeded";
 export function failedStage(run: ExecutionView | null) {
   if (!run) return;
@@ -69,11 +104,5 @@ export function reviewHistory(r: Row) {
   const current = pending ? undefined : r.rounds.find((x) => x.current);
   const earlier = r.rounds.filter((x) => x !== current);
   const previous = earlier.find((x) => !x.error && (x.summary || x.findings.length));
-  const groups = new Map<string, RoundView[]>();
-  for (const x of earlier) {
-    const group = groups.get(x.sha) ?? [];
-    group.push(x);
-    groups.set(x.sha, group);
-  }
-  return { pending, current, earlier, previous, groups };
+  return { pending, current, earlier, previous };
 }

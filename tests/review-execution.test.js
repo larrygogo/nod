@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { failureReasons, needsYou } from "../ui/derive";
-import { byAgent, byModel, displaySummary, failedStage, liveTasks, reviewHistory } from "../ui/review-execution";
+import { byAgent, byModel, checkRows, displaySummary, failedStage, failureKind, hasProcess, liveTasks, reviewHistory } from "../ui/review-execution";
 
 test("disputed evidence needs attention without inventing an engine outage", () => {
   const current = { status: "failed", pr_state: "open", engine: "api", disputed: true, at: 12, rounds: [] };
@@ -71,12 +71,10 @@ test("an earlier review of the same head belongs in history until this run has i
   const during = reviewHistory({ status: "reviewing", rounds });
   expect(during.current).toBeUndefined();
   expect(during.previous).toBe(prior);
-  expect([...during.groups.keys()]).toEqual(["abc", "def"]);
   const current = { sha: "abc", summary: "latest", current: true, findings: [] };
   const after = reviewHistory({ status: "posted", rounds: [current, ...rounds] });
   expect(after.current).toBe(current);
   expect(after.earlier).toEqual(rounds);
-  expect(after.groups.get("abc")).toEqual([fail, prior]);
   expect(reviewHistory({ status: "queued", rounds: [current] }).current).toBeUndefined();
 });
 
@@ -94,4 +92,43 @@ test("a queued child is pending with no request, engine failure or usage", () =>
   expect(liveTasks(run)).toEqual({ pending: [queued], complete: 1 });
   expect(failedStage(run)).toBeUndefined();
   expect(byModel(run).map(x => x.model)).toEqual(["alpha"]);
+});
+
+test("only a review split into separate checks has a process to show", () => {
+  const single = { active: false, tasks: [], phases: [task("base", 3, "alpha", "failed")] };
+  expect(hasProcess(null)).toBe(false);
+  expect(hasProcess(single)).toBe(false);
+  expect(hasProcess({ ...single, tasks: [task("base/bugs_0", 1, "alpha")] })).toBe(true);
+});
+
+test("a failed review says why in plain words", () => {
+  for (const [error, kind] of [
+    ["invalid or repeated resolution", "rv.fail_reply"],
+    ["the reply was cut off at the model's output limit: the verdict is not valid JSON", "rv.fail_cut"],
+    ["the API returned HTTP 502: <html>", "rv.http_5xx"],
+    ["the API returned HTTP 401: invalid api key", "rv.http_auth"],
+    ["the API review did not finish within 25 minutes", "rv.fail_timeout"],
+    ["something new", undefined],
+  ]) expect(failureKind(error)).toBe(kind);
+});
+
+test("checks list the unfinished one first and fold earlier attempts and the parent", () => {
+  const run = {
+    active: false,
+    phases: [task("base", 0, "", "partial")],
+    tasks: [
+      task("base/plan", 1, "alpha"),
+      task("base/module_0", 2, "alpha", "failed"),
+      task("base/module_0", 3, "beta", "succeeded", 2),
+      task("base/second_1", 4, "beta", "failed"),
+    ],
+  };
+  const rows = checkRows(run);
+  expect(rows.map((x) => [x.job.task, x.job.attempt, x.count])).toEqual([
+    ["base/second_1", 1, 4], ["base/plan", 1, 1], ["base/module_0", 2, 5],
+  ]);
+  expect(rows[2].earlier).toEqual([run.tasks[1]]);
+  // a parent that failed after its children finished is the only place that says so
+  const parent = task("base", 0, "", "failed");
+  expect(checkRows({ ...run, phases: [parent], tasks: [run.tasks[0]] })[0].job).toBe(parent);
 });
