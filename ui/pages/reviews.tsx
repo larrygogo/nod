@@ -49,15 +49,17 @@ function NoRows({ q, filter, anything, onClear, onAll }: { q: string; filter: Fi
 const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved", commented: "rv.f.commented", active: "rv.f.active",
   failed: "rv.f.failed", needs: "rv.f.needs" } as const)[f]);
 
-// Several recent failures with the same temporary service response are one incident, not several unrelated PR bugs.
-// Keep this notice deliberately human-readable. The provider route and HTTP response remain in the review details.
+// A historical failed round is useful inside a review's details, but it should not make the list look broken after
+// the PR has completed. Only current, unresolved review failures belong in this notice. The provider route and HTTP
+// response remain in the review details.
+function currentServiceFailure(r: Row): boolean {
+  if (r.status !== "failed" || r.disputed || r.manual_review) return false;
+  return /\bHTTP\s+(?:502|503|504)\b/i.test(r.error ?? "");
+}
+
 function sharedServiceFailure(rows: Row[]) {
   const now = Date.now() / 1000;
-  const affected = rows.filter((r) => {
-    if (now - r.at > 7 * 86400) return false;
-    const errors = [r.error, ...r.rounds.map((x) => x.error)].filter(Boolean).join("\n");
-    return /\bHTTP\s+503\b/i.test(errors);
-  });
+  const affected = rows.filter((r) => now - r.at <= 7 * 86400 && currentServiceFailure(r));
   return affected.length >= 2 ? affected.length : 0;
 }
 

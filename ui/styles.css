@@ -717,7 +717,7 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .filter-bar .icon-btn { width: 24px; height: 24px; color: var(--warn); }
 .filter-bar.info { background: var(--accent-bg); color: var(--accent-fg); border-color: color-mix(in srgb, var(--accent) 20%, transparent); }
 .filter-bar.info .icon-btn { color: var(--accent-fg); }
-.filter-bar.incident-bar { align-items: flex-start; background: var(--bad-bg); color: var(--text-1); border-color: color-mix(in srgb, var(--bad) 22%, transparent); }
+.filter-bar.incident-bar { align-items: flex-start; height: auto; min-height: 32px; padding-block: 6px; background: var(--bad-bg); color: var(--text-1); border-color: color-mix(in srgb, var(--bad) 22%, transparent); }
 .filter-bar.incident-bar > .icon { color: var(--bad); margin-top: 2px; }
 .filter-bar.incident-bar .grow { display: grid; gap: 2px; min-width: 0; }
 .filter-bar.incident-bar .small { color: var(--text-2); line-height: 1.45; }
