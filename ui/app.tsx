@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, withApis, type Config, type LoadedConfig, type Overview, type Plugin, type Status } from "./api";
-import { StoreCtx, stateLabel, useStore, useUpdate, type Page, type Store } from "./store";
+import { StoreCtx, stateLabel, statusPillLabel, useStore, useUpdate, type Page, type Store } from "./store";
 import "./theme";
 import { Icon } from "./icons";
 import { ago, setLang, t, type Key } from "./i18n";
@@ -264,7 +264,7 @@ function StatusPill() {
   return (
     <div class={`status-pill ${s.state}`} title={`${stateLabel(s)} · ${detail}`}>
       <span class="dot" />
-      <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : t(`state.${s.state}` as Key)}</span>
+      <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : statusPillLabel(s)}</span>
       <button class="status-pill-act" title={act} aria-label={act} onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
         <Icon name={paused ? "play" : "pause"} size={12} />
       </button>

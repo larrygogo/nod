@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::PoolModel;
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs;
 
@@ -81,6 +82,55 @@ fn failure_reason(err: &anyhow::Error, lang: &str) -> String {
         }
     };
     message.into()
+}
+
+/// A gateway/server outage is usually shared by many PRs and should put the
+/// review back into the normal retry lifecycle. It must not be converted into
+/// a completed-but-incomplete verdict, which would permanently block the PR.
+fn is_transient_service_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    [
+        "http 502",
+        "http 503",
+        "http 504",
+        "status 502",
+        "status 503",
+        "status 504",
+    ]
+    .iter()
+    .any(|code| text.contains(code))
+}
+
+/// Candidate routes for one full-review lane. The lane keeps its selected
+/// route first, then may try another eligible route whose reported model
+/// identity differs from the other lane. This preserves the meaning of a
+/// dual review while allowing a temporary outage on one provider to recover
+/// without rerunning the whole PR.
+fn dual_candidates(cfg: &Config, order: &[Pick], pair: &[Pick; 2], lane: usize) -> Vec<Pick> {
+    let other = &pair[1 - lane];
+    let Some(other_id) = reviewer::independent::identity(cfg, &other.model) else {
+        return vec![pair[lane].clone()];
+    };
+    let allowed = |p: &Pick| {
+        cfg.compatible_route(p)
+            && reviewer::independent::eligible(cfg, p)
+            && reviewer::independent::identity(cfg, &p.model).is_some_and(|id| id != other_id)
+    };
+    let mut out = Vec::new();
+    if allowed(&pair[lane]) {
+        out.push(pair[lane].clone());
+    }
+    for p in order {
+        if allowed(p) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    if out.is_empty() {
+        // Preserve the pre-existing lane error when no compatible fallback is
+        // available. The caller will report it as an incomplete check.
+        out.push(pair[lane].clone());
+    }
+    out
 }
 
 impl Session<'_> {
@@ -175,6 +225,12 @@ impl Session<'_> {
                     slots[i] = Some(match result {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) => {
+                            if is_transient_service_error(&err) {
+                                // Do not turn a temporary provider outage into
+                                // a manual/partial verdict. The outer engine
+                                // will schedule the whole review for retry.
+                                return Err(reviewer::TransientService(format!("{err:#}")).into());
+                            }
                             incomplete(failure_reason(&err, &self.pass.cfg.language), false)
                         }
                         Err(_) => {
@@ -227,16 +283,30 @@ impl Session<'_> {
             started(&pick.engine, &pick.model);
             let mut cfg = reviewer::registry::with_pick(limited, &pick.engine, &pick.model);
             if self.dual {
-                // Each lane is locked to its own draw. A failover into the
-                // other lane cannot count as an independent review.
-                cfg.review.engines = Some(vec![pick.engine.clone()]);
-                cfg.review.pool.insert(
-                    pick.engine.clone(),
-                    vec![PoolModel {
-                        model: pick.model.clone(),
-                        weight: 1,
-                    }],
-                );
+                // Keep this lane independent from the other one, while
+                // allowing a temporary provider outage to fail over to an
+                // eligible route with a different model identity.
+                let lane = usize::from(job.role == Role::Second);
+                let candidates = self
+                    .pair
+                    .as_ref()
+                    .map(|pair| dual_candidates(pass.cfg, &self.order, pair, lane))
+                    .unwrap_or_else(|| vec![pick.clone()]);
+                let mut engines = Vec::new();
+                let mut pool = BTreeMap::new();
+                for candidate in candidates {
+                    if !engines.contains(&candidate.engine) {
+                        engines.push(candidate.engine.clone());
+                    }
+                    pool.entry(candidate.engine)
+                        .or_insert_with(Vec::new)
+                        .push(PoolModel {
+                            model: candidate.model,
+                            weight: 1,
+                        });
+                }
+                cfg.review.engines = Some(engines);
+                cfg.review.pool = pool;
             }
             let dir = tempfile::Builder::new().prefix("nod-agent-").tempdir()?;
             let ctx = dir.path();
@@ -361,6 +431,12 @@ impl Session<'_> {
         ) {
             Ok(v) => Ok(v),
             Err(err) => {
+                if is_transient_service_error(&err) {
+                    // Let the outer review lifecycle retry the PR. Turning a
+                    // temporary provider outage into a manual verdict would
+                    // make the failure permanent after this child finishes.
+                    return Err(reviewer::TransientService(format!("{err:#}")).into());
+                }
                 // Failover joins errors in attempt order. Attribute the last
                 // failure to its own route and preserve host-level holds.
                 let (engine, model, cause) = match failed.last() {
@@ -377,5 +453,49 @@ impl Session<'_> {
                 Ok(incomplete(format!("{engine} · {model} · {reason}"), false))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ApiEngine, Config, Pick};
+
+    fn api(id: &str, model: &str) -> ApiEngine {
+        ApiEngine {
+            id: id.into(),
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dual_candidates_keep_lanes_on_distinct_model_identities() {
+        let mut cfg = Config::default();
+        cfg.review.engines = Some(vec!["api:a".into(), "api:b".into(), "api:c".into()]);
+        cfg.review.apis = vec![api("a", "alpha"), api("b", "beta"), api("c", "gamma")];
+        let order = vec![
+            Pick {
+                engine: "api:a".into(),
+                model: "alpha".into(),
+            },
+            Pick {
+                engine: "api:b".into(),
+                model: "beta".into(),
+            },
+            Pick {
+                engine: "api:c".into(),
+                model: "gamma".into(),
+            },
+        ];
+        let pair = [order[0].clone(), order[1].clone()];
+
+        let first = dual_candidates(&cfg, &order, &pair, 0);
+        assert_eq!(first, [order[0].clone(), order[2].clone()]);
+        assert!(!first.iter().any(|p| p.model == "beta"));
+
+        let second = dual_candidates(&cfg, &order, &pair, 1);
+        assert_eq!(second, [order[1].clone(), order[2].clone()]);
+        assert!(!second.iter().any(|p| p.model == "alpha"));
     }
 }

@@ -31,6 +31,16 @@ export function stateLabel(s: Status) {
   return s.state === "error" && s.title ? s.title : t(`state.${s.state}` as Key);
 }
 
+/** A short status-pill label that tells the user what needs attention without repeating the full explanation. */
+export function statusPillLabel(s: Status) {
+  if (s.state === "error") {
+    if (/github/i.test(s.title ?? "")) return t("status.github_setup");
+    if (s.action === "plugins") return t("status.plugin_setup");
+    if (s.action === "settings") return t("status.settings_setup");
+  }
+  return t(`state.${s.state}` as Key);
+}
+
 /** "Nod x.y.z is out": compact pill in the top bar while a newer release is available. */
 export function useUpdate() {
   const [u, setU] = useState<UpdateState | null>(null);
