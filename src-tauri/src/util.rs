@@ -125,105 +125,109 @@ macro_rules! debug { ($($t:tt)*) => { $crate::util::log("DEBUG", &format!($($t)*
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Review subprocesses that are currently running, keyed by PR, so a "direct approve" can stop them.
-fn active() -> &'static Mutex<HashMap<String, u32>> {
-    static A: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-    A.get_or_init(|| Mutex::new(HashMap::new()))
+/// A key identifies one review run. A scope remains registered across engine
+/// failover, tool requests and child process lifetimes, including gaps between them.
+#[derive(Default)]
+struct RunTargets {
+    registrations: usize,
+    processes: std::collections::HashSet<u32>,
+    stopped: bool,
 }
 
-/// Reviews that run inside this process, with no child to kill (the API engine), keyed by PR: whether a stop was
-/// asked for. The review checks [`stop_requested`] between its requests.
-fn in_process() -> &'static Mutex<HashMap<String, bool>> {
-    static A: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    A.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct Targets {
+    runs: HashMap<String, RunTargets>,
+    exiting: bool,
 }
 
-/// Registers an in-process review for `key` until dropped.
-pub struct InProcess(String);
+fn targets() -> &'static Mutex<Targets> {
+    static ACTIVE: OnceLock<Mutex<Targets>> = OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+pub struct InProcess {
+    key: String,
+    pid: Option<u32>,
+}
 
 pub fn track_in_process(key: &str) -> InProcess {
-    in_process().lock().unwrap().insert(key.to_string(), false);
-    InProcess(key.to_string())
+    let mut active = targets().lock().unwrap();
+    active.runs.entry(key.to_owned()).or_default().registrations += 1;
+    InProcess {
+        key: key.to_owned(),
+        pid: None,
+    }
+}
+
+impl InProcess {
+    /// If cancellation won the race with spawn, the caller must reap its child.
+    fn attach(&mut self, pid: u32) -> bool {
+        let mut active = targets().lock().unwrap();
+        if active.exiting {
+            return false;
+        }
+        let run = active.runs.get_mut(&self.key).expect("registered run");
+        if run.stopped {
+            return false;
+        }
+        run.processes.insert(pid);
+        self.pid = Some(pid);
+        true
+    }
 }
 
 impl Drop for InProcess {
     fn drop(&mut self) {
-        in_process().lock().unwrap().remove(&self.0);
+        let mut active = targets().lock().unwrap();
+        if let Some(run) = active.runs.get_mut(&self.key) {
+            if let Some(pid) = self.pid {
+                run.processes.remove(&pid);
+            }
+            run.registrations -= 1;
+            if run.registrations == 0 {
+                active.runs.remove(&self.key);
+            }
+        }
     }
 }
 
-/// Whether [`abort`] was called for the in-process review of `key`.
+/// No task can consume a sibling's cancellation by finishing first.
 pub fn stop_requested(key: &str) -> bool {
-    in_process()
-        .lock()
-        .unwrap()
-        .get(key)
-        .copied()
-        .unwrap_or(false)
+    let active = targets().lock().unwrap();
+    active.exiting || active.runs.get(key).is_some_and(|run| run.stopped)
 }
 
-/// Whether a review process for `key` is currently running.
 #[cfg(test)]
 pub fn abort_target_exists(key: &str) -> bool {
-    active().lock().unwrap().contains_key(key) || in_process().lock().unwrap().contains_key(key)
+    targets().lock().unwrap().runs.contains_key(key)
 }
 
-/// Reviews stopped on purpose (a direct approval; "*" = the worker is exiting): their engine's error is not a reason
-/// to try the backup engine.
-fn aborted() -> &'static Mutex<std::collections::HashSet<String>> {
-    static A: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    A.get_or_init(Default::default)
-}
-
-/// Whether the review of `key` was stopped on purpose since [`clear_aborted`]; forgets it.
-pub fn take_aborted(key: &str) -> bool {
-    let mut a = aborted().lock().unwrap();
-    a.remove(key) || a.contains("*")
-}
-
-/// Whether the review of `key` was stopped on purpose, without forgetting it (the engine checks before going on;
-/// the fallback decision still sees it).
-pub fn was_aborted(key: &str) -> bool {
-    let a = aborted().lock().unwrap();
-    a.contains(key) || a.contains("*")
-}
-
-/// A new review of `key` starts: an earlier stop no longer counts.
-pub fn clear_aborted(key: &str) {
-    aborted().lock().unwrap().remove(key);
-}
-
-/// Stop the tracked review process for `key` (and everything it started), or ask the in-process one to stop.
-/// Returns whether one was running.
+/// Publish the stop before killing processes. Never wait for a child under the registry lock.
 pub fn abort(key: &str) -> bool {
-    let inside = match in_process().lock().unwrap().get_mut(key) {
-        Some(stop) => {
-            *stop = true;
-            true
-        }
-        None => false,
+    let pids = {
+        let mut active = targets().lock().unwrap();
+        let Some(run) = active.runs.get_mut(key) else {
+            return false;
+        };
+        run.stopped = true;
+        run.processes.drain().collect::<Vec<_>>()
     };
-    let pid = active().lock().unwrap().get(key).copied();
-    let running = match pid {
-        Some(pid) => {
-            kill_tree(pid);
-            true
-        }
-        None => inside,
-    };
-    if running {
-        aborted().lock().unwrap().insert(key.to_string());
+    for pid in pids {
+        kill_tree(pid);
     }
-    running
+    true
 }
 
-/// Stop every tracked review process (the worker is exiting).
 pub fn abort_all() {
-    aborted().lock().unwrap().insert("*".into());
-    for stop in in_process().lock().unwrap().values_mut() {
-        *stop = true;
-    }
-    let pids: Vec<u32> = active().lock().unwrap().values().copied().collect();
+    let pids = {
+        let mut active = targets().lock().unwrap();
+        active.exiting = true;
+        active
+            .runs
+            .values_mut()
+            .flat_map(|run| run.processes.drain())
+            .collect::<Vec<_>>()
+    };
     for pid in pids {
         kill_tree(pid);
     }
@@ -369,6 +373,10 @@ pub fn bounded_lines(
 }
 
 pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
+    let mut registration = opts.track.map(track_in_process);
+    if opts.track.is_some_and(stop_requested) {
+        bail!("the review was stopped");
+    }
     let mut cmd = Command::new(args[0]);
     cmd.args(&args[1..])
         .stdin(Stdio::piped())
@@ -384,8 +392,14 @@ pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
     let mut child: Child = cmd
         .spawn()
         .with_context(|| format!("cannot start `{}`", args[0]))?;
-    if let Some(key) = opts.track {
-        active().lock().unwrap().insert(key.to_string(), child.id());
+    if registration
+        .as_mut()
+        .is_some_and(|guard| !guard.attach(child.id()))
+    {
+        kill_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("the review was stopped");
     }
     let input = opts.stdin.unwrap_or("").to_string();
     let mut stdin = child.stdin.take();
@@ -404,12 +418,9 @@ pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
             Ok(Some(s)) => break s.code(),
             Ok(None) => {}
             Err(e) => {
-                // stop the process and forget it, or "direct approve" would later try to stop a stale pid
                 kill_tree(child.id());
                 let _ = child.kill();
-                if let Some(key) = opts.track {
-                    active().lock().unwrap().remove(key);
-                }
+                let _ = child.wait();
                 return Err(e.into());
             }
         }
@@ -421,9 +432,7 @@ pub fn run_raw(args: &[&str], opts: RunOpts) -> Result<Output> {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    if let Some(key) = opts.track {
-        active().lock().unwrap().remove(key);
-    }
+    drop(registration);
     let _ = writer.join();
     Ok(Output {
         status,
@@ -589,6 +598,70 @@ pub fn safe_env(keep: &[&str]) -> std::collections::HashMap<String, String> {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_reaches_all_cli_and_api_tasks_of_one_run() {
+        let key = "multi-process-review";
+        let api = track_in_process(key);
+        let sibling = track_in_process(key);
+        let other = track_in_process("another-review");
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                thread::spawn(move || {
+                    #[cfg(windows)]
+                    let args = [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "Start-Sleep -Seconds 20",
+                    ];
+                    #[cfg(not(windows))]
+                    let args = ["sleep", "20"];
+                    run_raw(
+                        &args,
+                        RunOpts {
+                            track: Some(key),
+                            timeout: Duration::from_secs(12),
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        let registered = || targets().lock().unwrap().runs[key].processes.len();
+        while registered() < 2 && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let count = registered();
+        assert!(abort(key));
+        assert_eq!(count, 2);
+        drop(sibling);
+        assert!(stop_requested(key));
+        assert!(!stop_requested("another-review"));
+        let late = track_in_process(key);
+        assert!(stop_requested(key));
+        let stopped = run_raw(
+            &["must-not-spawn-after-cancel"],
+            RunOpts {
+                track: Some(key),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(stopped.to_string().contains("stopped"));
+        drop(late);
+        for handle in handles {
+            let child = handle.join().unwrap().unwrap();
+            assert!(!child.timed_out && child.status != Some(0));
+        }
+        assert!(stop_requested(key));
+        drop(api);
+        drop(other);
+        assert!(!abort_target_exists(key));
+        let _next = track_in_process(key);
+        assert!(!stop_requested(key));
+    }
 
     #[test]
     fn rejects_partial_output_and_resumes_after_oversized_lines() {

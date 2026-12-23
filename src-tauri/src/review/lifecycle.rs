@@ -37,7 +37,7 @@ impl Finding {
         !self.introduced_by_pr && super::blocks_approval(&other)
     }
 
-    pub(super) fn identity(&self) -> String {
+    pub(crate) fn identity(&self) -> String {
         if !self.issue_id.is_empty() {
             return self.issue_id.clone();
         }
@@ -66,14 +66,17 @@ impl Finding {
 }
 
 /// Check the entire transition before the verdict can reach approval or publication.
-pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: bool) -> Result<()> {
+pub fn reconcile(
+    v: &mut Verdict,
+    previous: &[Finding],
+    published: impl Fn(&str) -> bool,
+    en: bool,
+) -> Result<()> {
     // Only earlier Nod findings can be closed. A first review may mention resolved
     // discussion threads here, which have no bearing on the current findings.
-    if previous.is_empty() {
+    let partial = v.partial();
+    if previous.is_empty() || partial {
         v.resolved.clear();
-    }
-    if !v.unable_reason.trim().is_empty() {
-        return Ok(());
     }
     let ids: HashSet<_> = previous.iter().map(Finding::identity).collect();
     let mut accounted = HashSet::new();
@@ -120,7 +123,7 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
                 ),
                 "invalid open status"
             );
-            if published && raised_before(&f.title).is_none() {
+            if published(&id) && raised_before(&f.title).is_none() {
                 f.title.push_str(if en {
                     " (raised in discussion)"
                 } else {
@@ -141,6 +144,9 @@ pub fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: boo
                 "missing counterexample check"
             );
         }
+    }
+    if partial {
+        return Ok(());
     }
     ensure!(accounted == ids, "previous finding missing from review");
     if !previous.is_empty() {
@@ -170,6 +176,10 @@ mod tests {
         tests::{clean, finding},
         Resolution,
     };
+
+    fn reconcile(v: &mut Verdict, previous: &[Finding], published: bool, en: bool) -> Result<()> {
+        super::reconcile(v, previous, |_| published, en)
+    }
 
     #[test]
     fn without_history_open_findings_get_local_ids_and_still_block_approval() {

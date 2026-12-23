@@ -21,11 +21,20 @@ pub(crate) fn get_config() -> Value {
 
 /// A configuration from the window, with the secrets it was not shown filled back in from the keychain (except the
 /// ones the user cleared, keychain names in `clear`).
-pub(crate) fn from_window(v: Value, clear: &[String]) -> Result<Config, String> {
+pub(crate) fn from_window(mut v: Value, clear: &[String]) -> Result<Config, String> {
+    // Only the window's explicit "use /v1beta" action sets this transient
+    // list. Never read it from imported TOML or persist it with the config.
+    let native: Vec<String> = v
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_geminiNative"))
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
     let mut c: Config = serde_json::from_value(v).map_err(|e| e.to_string())?;
     c.upgrade();
     let current = config::load_saved(false).unwrap_or_default();
-    crate::vault::keep_unchanged(&mut c, &current, clear);
+    crate::vault::keep_window_keys(&mut c, &current, clear, &native);
     Ok(c)
 }
 

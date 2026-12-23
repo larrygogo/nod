@@ -1,6 +1,7 @@
 // The models of one engine that take part in the draw, each with a weight and the chance it comes out first
 // (src-tauri/src/reviewer/draw.rs does the drawing).
-import { enabledEngines, getPath, poolOf, setPath, setPool, type ApiEndpoint, type Config, type PoolModel } from "../api";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { api, enabledEngines, getPath, poolOf, setPath, setPool, type ApiEndpoint, type Config, type PoolModel } from "../api";
 import { useStore } from "../store";
 import { Icon } from "../icons";
 import { t } from "../i18n";
@@ -63,6 +64,47 @@ export function WeightInput({ value, onChange, disabled, label, min = 0, title }
     onBlur={(e) => { const el = e.target as HTMLInputElement; if (el.value === "") el.value = String(value); }} />;
 }
 
+/** A manual call belongs to this row, independently of the engine's health and the draw. */
+export function ModelTest({ engine, model, endpoint, children }: {
+  engine: string; model: string; endpoint?: ApiEndpoint; children?: preact.ComponentChildren;
+}) {
+  const { draft, cleared } = useStore();
+  const run = useRef(0);
+  const [result, setResult] = useState<{ ms: number; error?: string } | "pending" | null>(null);
+  // A row can be renamed or replaced while the old request is still running.
+  useLayoutEffect(() => {
+    run.current++;
+    setResult(null);
+  }, [engine, model, cleared, endpoint?.base_url, endpoint?.protocol, endpoint?.key, endpoint?.params,
+    draft.review[engine]?.exe, draft.review.claude, draft.review.claude_config_dir]);
+  const test = async () => {
+    const id = ++run.current;
+    setResult("pending");
+    const start = performance.now();
+    let error: string | undefined;
+    try { await api.testModel(draft, engine, model, cleared); }
+    catch (e) { error = String(e); }
+    if (id === run.current) setResult({ ms: Math.round(performance.now() - start), error });
+  };
+  const busy = result === "pending";
+  const missing = endpoint && (!model.trim() || !endpoint.base_url?.trim());
+  const name = model || t("ov.eng.default_model");
+  const title = missing ? t("pool.test_missing") : t("pool.test_help", { model: name });
+  return <>
+    <div class="model-actions">
+      <button class="link small" disabled={busy || missing} onClick={test} title={title}
+        aria-label={busy ? t("pool.testing", { model: name }) : title} aria-busy={busy}>
+        {busy ? <span class="spinner" /> : t("pool.test")}
+      </button>
+      {children}
+    </div>
+    {result && !busy && <div class={`model-test-result small ${result.error === undefined ? "good" : "bad"}`} role="status">
+      <Icon name={result.error === undefined ? "check-circle" : "alert"} size={14} />
+      {result.error === undefined ? t("pool.test_ok", { ms: result.ms }) : t("pool.test_failed", { ms: result.ms, error: result.error })}
+    </div>}
+  </>;
+}
+
 /** The pool of a command-line engine (Claude Code, Codex, Kimi, Antigravity): one row per model. */
 export function ModelPool({ engine, engineName }: { engine: string; engineName: string }) {
   const { draft, edit } = useStore();
@@ -91,10 +133,10 @@ export function ModelPool({ engine, engineName }: { engine: string; engineName: 
             <WeightInput value={r.weight} label={t("pool.weight")} min={last ? 1 : 0} title={last ? t("pool.last") : undefined}
               onChange={(w) => put(rows.map((x, j) => (j === i ? { ...x, weight: w } : x)))} />
             <span class={`pool-chance${r.weight ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off ? "—" : chanceOf(draft, engine, r.weight) || "—"}</span>
-            {rows.length > 1
-              ? <button class="icon-btn" aria-label={t("btn.remove")} title={last ? t("pool.last") : t("btn.remove")} disabled={last}
-                  onClick={() => put(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>
-              : <span />}
+            <ModelTest engine={engine} model={r.model}>
+              {rows.length > 1 && <button class="icon-btn" aria-label={t("btn.remove")} title={last ? t("pool.last") : t("btn.remove")} disabled={last}
+                onClick={() => put(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>}
+            </ModelTest>
           </div>
           );
         })}

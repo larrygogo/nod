@@ -72,7 +72,7 @@ pub fn fetch(cfg: &Config, engine: &str) -> Result<Vec<ApiModel>> {
             if a.base_url.trim().is_empty() {
                 bail!("set the endpoint address first");
             }
-            super::api::list_models(a)
+            super::api::list_models(a, &cfg.language)
         }
         e => bail!("{e} has no model list"),
     }

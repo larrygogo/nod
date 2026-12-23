@@ -19,6 +19,7 @@ mod doctor;
 mod engine;
 #[cfg(test)]
 mod engine_tests;
+mod feedback;
 mod forge;
 mod http_client;
 mod i18n;
@@ -35,8 +36,10 @@ mod rename;
 mod review;
 #[cfg(feature = "review-bench")]
 mod review_bench;
+mod review_task;
 mod reviewer;
 mod secrets;
+mod sensitive;
 mod supervisor;
 mod tray;
 mod update;

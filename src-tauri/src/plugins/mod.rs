@@ -33,6 +33,9 @@ pub fn example_dir() -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) use tests::script_plugin;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use external::{discover_in, Manifest};
@@ -84,7 +87,7 @@ mod tests {
         assert!(text.contains("\"key\": \"a/b#1\"") || text.contains("\"key\":\"a/b#1\""));
     }
 
-    fn script_plugin(dir: &Path, body: &str) -> Option<Manifest> {
+    pub(crate) fn script_plugin(dir: &Path, body: &str) -> Option<Manifest> {
         let py = python()?;
         std::fs::write(dir.join("p.py"), body).unwrap();
         Some(Manifest {

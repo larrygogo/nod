@@ -7,12 +7,13 @@ import { accounts, activeChannels, api, apiNamePath, enabledEngines, engineOn, g
 import { healthOf, recordHealth, usePluginHealth } from "../health";
 import { useStore } from "../store";
 import { MODEL_FIELDS, ModelPicker } from "../components/engine-choice";
-import { ModelPool, WeightInput, chanceOf, savePool } from "../components/model-pool";
+import { ModelPool, ModelTest, WeightInput, chanceOf, savePool } from "../components/model-pool";
 import { AvatarEditor } from "../components/avatar-editor";
 import { GithubSignIn } from "../components/github-signin";
 import { Icon, Tile } from "../icons";
 import { t } from "../i18n";
 import { ApiParameters } from "./api-parameters";
+import { allowNativeKey, nativeGeminiBase, nativeKeySelected } from "../gemini-native";
 import { Badge, Button, Empty, Note, SecretInput, Select, Switch, TextInput, errText, isAddress, InfoTip } from "../ui";
 
 // ------------------------------------------------------------------ shared pieces
@@ -251,7 +252,8 @@ function secretTarget(c: Config, name: string): string {
 function secretState(loaded: { config: Config; secrets: Record<string, boolean> }, draft: Config, cleared: string[], name: string) {
   if (!loaded.secrets[name]) return "none";
   if (cleared.includes(name)) return "clearing";
-  return secretTarget(draft, name) === secretTarget(loaded.config, name) ? "saved" : "moved";
+  const before = secretTarget(loaded.config, name), after = secretTarget(draft, name);
+  return after === before || nativeKeySelected(draft, name, before, after) ? "saved" : "moved";
 }
 
 /** Older configurations have no [[forges]] (one implicit GitHub account): make it explicit before editing. */
@@ -737,7 +739,8 @@ const PROTOCOLS: [string, string, string][] = [
 function ApiForm({ p, engine, prefix, defaultName, secretName }: {
   p: Plugin; engine: string; prefix: string; defaultName: string; secretName: (k: string) => string;
 }) {
-  const { draft, edit } = useStore();
+  const { draft, edit, loaded, cleared } = useStore();
+  const [syncVersion, setSyncVersion] = useState(0);
   const get = (k: string) => getPath(draft, `${prefix}.${k}`);
   const set = (k: string, v: unknown) => edit((c) => setPath(c, `${prefix}.${k}`, v));
   const field = (k: string) => p.fields.find((f) => f.key.endsWith(`.${k}`));
@@ -766,6 +769,21 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
     save(list, drawn.some((d) => d.model === id) ? drawn : [...drawn, { model: id, weight: 1 }]);
   };
   const key = field("key"), params = field("params");
+  const keyName = secretName(`${prefix}.key`);
+  const base = String(get("base_url") ?? "");
+  const native = protocol === "google" || rows.some(r => /^(models\/)?gemini-/i.test(r.id))
+    ? nativeGeminiBase(base) : undefined;
+  const keep = !get("key") && secretState(loaded, draft, cleared, keyName) === "saved";
+  const useNative = () => {
+    if (!native) return;
+    edit(c => {
+      allowNativeKey(c, keyName, keep);
+      setPath(c, `${prefix}.protocol`, "google");
+      setPath(c, `${prefix}.base_url`, native);
+    });
+    // Refresh discovery on explicit selection, never on every URL keystroke.
+    setSyncVersion(n => n + 1);
+  };
   return (
     <div class="api-form">
       <label class="field">
@@ -775,6 +793,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
       <label class="field">
         <span class="field-label">{t("api.protocol")}<i class="req">*</i></span>
         <Select value={protocol} options={PROTOCOLS.map(([id, label]) => [id, label])} onChange={(v) => edit((c) => {
+          if (v !== protocol) allowNativeKey(c, keyName, false);
           const base = String(getPath(c, `${prefix}.base_url`) ?? "").trim();
           setPath(c, `${prefix}.protocol`, v);
           // an address that was empty or another protocol's usual one follows the protocol
@@ -784,8 +803,19 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
       </label>
       <label class="field">
         <span class="field-label">{t("api.base_url")}<i class="req">*</i></span>
-        <TextInput mono value={String(get("base_url") ?? "")} placeholder={PROTOCOLS.find(([id]) => id === protocol)?.[2]} onInput={(v) => set("base_url", v)} />
+        <TextInput mono value={base} placeholder={PROTOCOLS.find(([id]) => id === protocol)?.[2]} onInput={(v) => edit(c => {
+          allowNativeKey(c, keyName, false);
+          setPath(c, `${prefix}.base_url`, v);
+        })} />
       </label>
+      {native && <Note>
+        <b>{t("api.native_title")}</b>
+        <p>{t("api.native_help")}</p>
+        <p class="mono small" style={{ overflowWrap: "anywhere" }}>{native}</p>
+        <Button small onClick={useNative}>{t(keep ? "api.native_keep" : "api.native_switch")}</Button>
+      </Note>}
+      {syncVersion > 0 && protocol === "google" && base.endsWith("/v1beta") &&
+        <p class="muted small">{t("api.native_draft")}</p>}
       {key && <label class="field">
         <span class="field-label">{key.label}</span>
         <FieldInput f={key} value={get("key")} onChange={(v) => set("key", v)} secretName={secretName(key.key)} />
@@ -822,13 +852,15 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
               <TextInput value={r.name ?? ""} placeholder={r.id} onInput={(v) => put({ name: v })} />
               <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
               <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
-              <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
+              <ModelTest engine={engine} model={r.id} endpoint={getPath(draft, prefix)}>
+                <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
+              </ModelTest>
             </Fragment>;
           })}
         </div>}
         <div class="api-models-add">
           <button class="link small api-add-model" onClick={() => edit((c) => setPath(c, `${prefix}.models`, [...rows, { id: "" }]))}><Icon name="plus" size={13} />{t("api.add_model")}</button>
-          <div class="api-models-pick"><ModelPicker engine={engine} engineName={p.name} required value="" quiet onChange={choose} /></div>
+          <div class="api-models-pick"><ModelPicker key={syncVersion} engine={engine} engineName={p.name} required value="" quiet onChange={choose} /></div>
         </div>
       </div>
 

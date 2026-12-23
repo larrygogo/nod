@@ -19,6 +19,10 @@ use crate::review::Verdict;
 use crate::reviewer::Reviewer;
 use crate::util;
 
+mod linked;
+mod tasks;
+mod team;
+
 const HEAD: &str = "aaaaaaa1";
 
 /// Tests that approve directly stop the running review of "o/r#1", and every fake PR is "o/r#1": the registry of
@@ -31,6 +35,8 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 
 #[derive(Default)]
 struct World {
+    linked_prs: Option<Vec<Pr>>,
+    route_api: bool,
     offline: bool,
     posts: Vec<String>,
     progress: Vec<(Option<u64>, String)>,
@@ -42,8 +48,16 @@ struct World {
     bodies: Vec<Value>,
     post_delay_ms: u64,
     post_fail: bool,
+    journal: bool,
+    lose_response: bool,
+    hide_receipt: bool,
+    lookups: u32,
+    rejected: Vec<crate::forge::Rejection>,
+    push_on_rejection: bool,
+    attempts: Vec<Value>,
     preapproved: bool,
     checkout_delay_ms: u64,
+    cleanup_delay_ms: u64,
     /// Opt in to real checkout and ref validation against a local repository.
     git_root: Option<PathBuf>,
     context: Option<PathBuf>,
@@ -69,6 +83,11 @@ struct World {
     dismissed: Vec<u64>,
     updates: Vec<(String, String)>,
     claude_fail: bool,
+    use_api: bool,
+    asked: Vec<String>,
+    discussions: Vec<String>,
+    fail_call: Option<usize>,
+    pause_ask: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     incomplete: bool,
     /// The engine's error when `claude_fail` (default "boom").
     fail_msg: String,
@@ -133,8 +152,15 @@ impl Forge for Fake {
     fn current_user(&self) -> Result<String> {
         Ok("me".into())
     }
-    fn fetch_pr(&self, _: &str, _: u64) -> Result<Pr> {
+    fn fetch_pr(&self, repo: &str, number: u64) -> Result<Pr> {
         anyhow::ensure!(!self.w().offline, "offline");
+        if let Some(prs) = &self.w().linked_prs {
+            return prs
+                .iter()
+                .find(|p| p.repo == repo && p.number == number)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no access"));
+        }
         Ok(self.pr())
     }
     fn requested_prs(&self, _teams: bool) -> Result<Vec<(String, u64)>> {
@@ -162,7 +188,12 @@ impl Forge for Fake {
         })
     }
     fn discussion(&self, _: &Pr) -> Result<String> {
-        Ok(String::new())
+        let mut w = self.w();
+        Ok(if w.discussions.len() > 1 {
+            w.discussions.remove(0)
+        } else {
+            w.discussions.first().cloned().unwrap_or_default()
+        })
     }
     fn find_progress(&self, _: &Pr, _: &str) -> Result<Option<(u64, String)>> {
         Ok(self.w().progress_body.clone().map(|text| (42, text)))
@@ -185,6 +216,13 @@ impl Forge for Fake {
         let (delay, fail) = {
             let mut w = self.w();
             w.posting = true;
+            w.attempts.push(review.clone());
+            if !w.rejected.is_empty() {
+                if w.push_on_rejection {
+                    w.pr_head = "bbbbbbb2".into();
+                }
+                return Err(w.rejected.remove(0).into());
+            }
             (w.post_delay_ms, w.post_fail)
         };
         thread::sleep(Duration::from_millis(delay));
@@ -197,10 +235,39 @@ impl Forge for Fake {
         }
         w.posts.push(review["event"].as_str().unwrap().to_string());
         w.bodies.push(review.clone());
+        if std::mem::take(&mut w.lose_response) {
+            bail!("response lost after submitting review");
+        }
         Ok((
             "https://github.com/o/r/pull/1#r".into(),
             w.posts.len() as u64,
         ))
+    }
+    fn review_endpoint(&self) -> Option<&str> {
+        self.w().journal.then_some("https://api.example.invalid")
+    }
+    fn lookup_review(
+        &self,
+        pr: &Pr,
+        me: &str,
+        marker: &str,
+    ) -> Result<Option<crate::forge::ReviewReceipt>> {
+        let mut w = self.w();
+        w.lookups += 1;
+        if w.hide_receipt || me != "me" {
+            return Ok(None);
+        }
+        Ok(w.bodies
+            .iter()
+            .enumerate()
+            .find(|(_, body)| {
+                body["commit_id"] == pr.head && body["body"].as_str().unwrap().ends_with(marker)
+            })
+            .map(|(i, body)| crate::forge::ReviewReceipt {
+                id: i as u64 + 1,
+                url: "https://example.invalid/receipt".into(),
+                event: body["event"].as_str().unwrap().into(),
+            }))
     }
     fn owns_approval(&self, _: u64) -> bool {
         !self.w().preapproved
@@ -233,25 +300,61 @@ impl Reviewer for Fake {
         }
         let d = self.w().checkout_delay_ms;
         thread::sleep(Duration::from_millis(d));
-        Ok((
-            "wt".into(),
-            self.w().context.clone().unwrap_or_else(|| "ctx".into()),
-        ))
+        let ctx = self.w().context.clone().expect("isolated fake checkout");
+        if !ctx.join("diff.patch").exists() {
+            std::fs::write(
+                ctx.join("diff.patch"),
+                "diff --git a/a.py b/a.py\n@@ -0,0 +1 @@\n+x\n",
+            )?;
+            std::fs::write(ctx.join("changed-files.z"), "a.py\0")?;
+        }
+        Ok(("wt".into(), ctx))
     }
     fn ask(
         &self,
-        _: &Config,
+        cfg: &Config,
         pr: &Pr,
-        _: &Path,
-        _: &Path,
-        _: &str,
+        wt: &Path,
+        ctx: &Path,
+        discussion: &str,
         failed: &mut Vec<crate::reviewer::Failed>,
         started: &dyn Fn(&str, &str),
     ) -> Result<Verdict> {
-        let (proc_, fail, msg) = {
-            let w = self.w();
-            (w.claude_proc, w.claude_fail, w.fail_msg.clone())
+        if self.w().route_api {
+            return crate::reviewer::Router {
+                ws: Arc::new(crate::reviewer::Workspace {
+                    forge: Arc::new(self.clone()),
+                    account: "github".into(),
+                    root: ctx.to_owned(),
+                }),
+                platform: "GitHub",
+                me: "me".into(),
+            }
+            .ask(cfg, pr, wt, ctx, discussion, failed, started);
+        }
+        if self.w().use_api {
+            use crate::reviewer::Engine as _;
+            cfg.task
+                .as_ref()
+                .unwrap()
+                .select_engine("api", &cfg.review.api.model)?;
+            return crate::reviewer::api::Api.ask(cfg, pr, wt, ctx, discussion, "GitHub");
+        }
+        cfg.reserve_request(Duration::from_secs(60))?;
+        let (proc_, fail, msg, pause) = {
+            let mut w = self.w();
+            w.asked.push(discussion.into());
+            (
+                w.claude_proc,
+                w.claude_fail || w.fail_call == Some(w.asked.len()),
+                w.fail_msg.clone(),
+                w.pause_ask.take(),
+            )
         };
+        if let Some((entered, resume)) = pause {
+            entered.send(())?;
+            resume.recv_timeout(Duration::from_secs(15))?;
+        }
         if self.w().incomplete {
             bail!(crate::reviewer::CoverageFailure(if msg.is_empty() {
                 "missing review markers".into()
@@ -292,6 +395,8 @@ impl Reviewer for Fake {
         Ok(verdict)
     }
     fn cleanup(&self, pr: &Pr, wt: &Path) {
+        let delay = self.w().cleanup_delay_ms;
+        thread::sleep(Duration::from_millis(delay));
         if let Some(router) = self.router() {
             router.cleanup(pr, wt);
         }
@@ -349,7 +454,10 @@ fn minor() -> Verdict {
 
 fn setup() -> (Fake, Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("review-context");
+    std::fs::create_dir(&context).unwrap();
     let f = Fake(Arc::new(Mutex::new(World {
+        context: Some(context),
         post_delay_ms: 50,
         pr_head: HEAD.into(),
         pr_base: "main".into(),
@@ -650,8 +758,15 @@ fn review_again_starts_over_whatever_happened() {
         (x.status.as_str(), x.verdict.is_none(), x.event.is_none()),
         ("queued", true, true)
     );
-    f.w().verdict = Some(clean());
+    let mut verdict = clean();
+    verdict.resolved.push(crate::review::Resolution {
+        issue_id: x.rounds[0].findings[0].issue_id.clone(),
+        status: "invalid".into(),
+        evidence: "The caller validates this input.".into(),
+    });
+    f.w().verdict = Some(verdict);
     en.review_one(&f.pr());
+    assert_eq!(f.w().since, [None, None]);
     assert_eq!(f.w().posts, vec!["COMMENT", "APPROVE"]);
 }
 
@@ -747,6 +862,118 @@ fn full_review_keeps_legacy_issues_but_excludes_known_target_mismatches() {
         );
         assert_eq!(f.w().posts, ["COMMENT"]);
     }
+}
+
+#[test]
+fn partial_review_keeps_old_and_new_issues_across_restart_without_reusing_coverage() {
+    let (f, en, dir) = setup();
+    let mut en = with_cfg(&en, |_| {});
+    en.review_one(&f.pr());
+    let first = e(&en).rounds[0].findings[0].clone();
+    let mut partial = minor();
+    partial.findings[0].title = "another issue".into();
+    partial.findings[0].issue_id = "model-invented".into();
+    partial.meta.unseen.push("asset.bin".into());
+    partial.unable_reason = "partial".into();
+    partial.resolved.push(crate::review::Resolution {
+        issue_id: first.issue_id.clone(),
+        status: "fixed".into(),
+        evidence: "premature".into(),
+    });
+    f.w().pr_head = "bbbbbbb2".into();
+    f.w().verdict = Some(partial);
+    en.review_one(&f.pr());
+    let partial = e(&en).rounds.pop().unwrap();
+    assert!(partial.unable && partial.resolved.is_empty());
+    let second = &partial.findings[0];
+    assert!(!second.issue_id.is_empty() && second.issue_id != "model-invented");
+    en.store.with("o/r#1", |entry| {
+        for n in 0..25 {
+            entry.record_failure(&format!("failed-{n}"), "api", "", "failed");
+        }
+    });
+    en.store.save();
+    en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+    f.w().pr_head = "ccccccc3".into();
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    assert_eq!(f.w().since.last(), Some(&None));
+    assert_eq!(e(&en).status, "retry");
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    let ctx = f.w().context.clone().unwrap();
+    let prompt = crate::review::build_prompt_with(&en.cfg, &f.pr(), &ctx, "", "GitHub", "", true);
+    for issue in [&first, second] {
+        assert!(prompt.contains(&format!("issue_id={}", issue.issue_id)));
+    }
+    assert!(!prompt.contains("incremental.patch"));
+    let mut v = bad();
+    v.findings.push(second.clone());
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+    let last = e(&en).rounds.pop().unwrap();
+    assert!(last.since.is_empty());
+    assert_eq!(last.findings[0].issue_id, first.issue_id);
+    assert!(last.findings[0].title.contains("已有评论提过"));
+    assert_eq!(last.findings[1].title, second.title);
+    assert_eq!(f.w().posts, ["COMMENT", "COMMENT"]);
+}
+
+#[test]
+fn same_head_requires_evidence_to_close_issues_and_starts_a_full_review() {
+    let (f, en, _dir) = setup();
+    en.review_one(&f.pr());
+    let id = e(&en).rounds[0].findings[0].issue_id.clone();
+    en.store.with("o/r#1", |entry| entry.reset_for_rereview());
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "retry");
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    let mut v = clean();
+    v.resolved.push(crate::review::Resolution {
+        issue_id: id,
+        status: "invalid".into(),
+        evidence: "The caller checks the input.".into(),
+    });
+    f.w().verdict = Some(v);
+    en.review_one(&f.pr());
+    assert_eq!(f.w().since, [None, None, None]);
+    assert_eq!(e(&en).rounds.last().unwrap().resolved.len(), 1);
+    assert_eq!(f.w().posts, ["COMMENT", "APPROVE"]);
+    assert!(e(&en).open_issues("main", "").findings.is_empty());
+}
+
+#[test]
+fn invalid_partial_review_cannot_fall_through_to_approval_on_engine_error() {
+    let (f, en, _dir) = setup();
+    let en = with_cfg(&en, |cfg| {
+        cfg.review.max_attempts = 1;
+        cfg.approve.always = vec![AlwaysRule {
+            repo: "o/*".into(),
+            ..Default::default()
+        }];
+    });
+    let mut partial = bad();
+    partial.meta.unseen_minor.push("bundle.min.js".into());
+    partial.findings[0].verification.clear();
+    f.w().verdict = Some(partial);
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "failed");
+    assert!(e(&en).coverage_blocked);
+    assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn unreadable_history_cannot_silently_clear_a_blocker() {
+    let (f, en, _dir) = setup();
+    en.review_one(&f.pr());
+    let ctx = f.w().context.clone().unwrap();
+    std::fs::create_dir(ctx.join("previous.json")).unwrap();
+    f.w().pr_head = "bbbbbbb2".into();
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    assert!(e(&en).coverage_blocked);
+    assert_eq!(e(&en).open_issues("main", "").findings.len(), 1);
 }
 
 #[test]
@@ -992,6 +1219,642 @@ fn reviewing_a_failed_pr_again_on_request() {
     );
 }
 
+// Real forge adapters and SQLite across restarts, with only the HTTP host simulated.
+fn split_host(en: &mut Engine, gitlab: bool, failure: u16) -> crate::forge::http::fake::Fake {
+    use crate::forge::{gitee::Gitee, gitlab::GitLab, http::fake};
+    let patch = "@@ -0,0 +1,2 @@\n+x\n+y\n";
+    let pr = json!({
+        "iid":1, "state":"opened", "title":"t", "author":{"username":"alice"}, "sha":HEAD,
+        "source_branch":"fix","target_branch":"main","web_url":"https://gitlab.test/o/r/-/merge_requests/1",
+        "diff_refs":{"head_sha":HEAD,"start_sha":"base","base_sha":"base"},
+        "changes_count":"1","head_pipeline":{"status":"success","sha":HEAD}
+    });
+    let approval = json!({"approved_by":[{"user":{"username":"me","id":123},"approved_at":"2026-01-10T12:00:00.000Z"}]});
+    let pull = |accepted| {
+        json!({
+            "number":1, "state":"open","title":"t","html_url":"https://gitee.test/o/r/pulls/1",
+            "user":{"login":"alice"},"head":{"sha":HEAD},"base":{"ref":"main"},
+            "assignees":[{"login":"me","accept":accepted}]
+        })
+        .to_string()
+    };
+    let note = json!({"id":32,"html_url":"https://gitee.test/o/r/pulls/1#note_32"});
+    let error = json!({"message":"upstream HTTP 400"}).to_string();
+    let server = if gitlab {
+        fake::serve(vec![
+            (
+                "GET /api/v4/user",
+                200,
+                json!({"username":"me"}).to_string(),
+            ),
+            (
+                "GET /api/v4/projects/o%2Fr/merge_requests/1",
+                200,
+                pr.to_string(),
+            ),
+            (
+                "GET /api/v4/projects/o%2Fr/merge_requests/1/diffs",
+                200,
+                json!([{"old_path":"a.py","new_path":"a.py","diff":patch}]).to_string(),
+            ),
+            (
+                "GET /api/v4/projects/o%2Fr/merge_requests/1/notes",
+                200,
+                "[]".into(),
+            ),
+            (
+                "GET /api/v4/projects/o%2Fr/merge_requests/1/approvals",
+                200,
+                json!({"approved_by":[]}).to_string(),
+            ),
+            (
+                "GET /api/v4/projects/o%2Fr/merge_requests/1/approvals",
+                200,
+                approval.to_string(),
+            ),
+            (
+                "POST /api/v4/projects/o%2Fr/merge_requests/1/approve",
+                201,
+                approval.to_string(),
+            ),
+            (
+                "POST /api/v4/projects/o%2Fr/merge_requests/1/discussions",
+                201,
+                json!({"notes":[{"id":31}]}).to_string(),
+            ),
+            (
+                "POST /api/v4/projects/o%2Fr/merge_requests/1/notes",
+                failure,
+                error,
+            ),
+            (
+                "POST /api/v4/projects/o%2Fr/merge_requests/1/notes",
+                201,
+                note.to_string(),
+            ),
+            (
+                "POST /api/v4/projects/o%2Fr/merge_requests/1/unapprove",
+                201,
+                "{}".into(),
+            ),
+        ])
+    } else {
+        let get = "GET /api/v5/repos/o/r/pulls/1";
+        let post = "POST /api/v5/repos/o/r/pulls/1/comments";
+        fake::serve(vec![
+            ("GET /api/v5/user", 200, json!({"login":"me"}).to_string()),
+            (get, 200, pull(false)),
+            (get, 200, pull(false)),
+            (get, 200, pull(false)),
+            (get, 200, pull(false)),
+            (get, 200, pull(true)),
+            (
+                "GET /api/v5/repos/o/r/commits/aaaaaaa1/check-runs",
+                200,
+                json!({"check_runs":[{"status":"completed","conclusion":"success"}]}).to_string(),
+            ),
+            (
+                "GET /api/v5/repos/o/r/pulls/1/files",
+                200,
+                json!([{"filename":"a.py","status":"modified","patch":{"diff":patch}}]).to_string(),
+            ),
+            ("GET /api/v5/repos/o/r/pulls/1/comments", 200, "[]".into()),
+            ("POST /api/v5/repos/o/r/pulls/1/review", 201, String::new()),
+            (post, 201, json!({"id":31}).to_string()),
+            (post, failure, error),
+            (post, 201, note.to_string()),
+        ])
+    };
+    en.forge = if gitlab {
+        Arc::new(GitLab::new(&server.url, "test-token"))
+    } else {
+        Arc::new(Gitee::new(&server.url, "test-token"))
+    };
+    server
+}
+
+fn prepare_split(en: &Engine) {
+    en.store.with("o/r#1", |entry| {
+        entry.status = "reviewed".into();
+        entry.sha = HEAD.into();
+        entry.base_ref = "main".into();
+        entry.verdict_sha = HEAD.into();
+        entry.verdict = Some(minor());
+        entry.rounds.push(Round {
+            sha: HEAD.into(),
+            findings: minor().findings,
+            ..Default::default()
+        });
+    });
+}
+
+#[test]
+fn delivery_attention_can_resume_or_close_without_fabricating_a_receipt() {
+    for resume in [true, false] {
+        let (f, engine, dir) = setup();
+        let en = with_cfg(&engine, |cfg| cfg.review.max_attempts = 1);
+        f.w().journal = true;
+        f.w().verdict = Some(clean());
+        f.w().lose_response = true;
+        f.w().hide_receipt = true;
+        en.review_one(&f.pr());
+        let db = dir.path().join("nod.db");
+        let conn = crate::db::connect(&db).unwrap();
+        let snapshot = crate::db::view_version(&conn).unwrap();
+        en.recover_deliveries().unwrap();
+        assert_ne!(snapshot, crate::db::view_version(&conn).unwrap());
+        let id: String = conn
+            .query_row(
+                "SELECT id FROM review_effects WHERE state='attention'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let daemon = Daemon::with_db("github", with_cfg(&en, |_| {}), db.clone());
+        let kind = crate::db::kind::APPROVE;
+        let action = if resume { "resume" } else { "handled" };
+        queue(&db, kind, "delivery o/r#1 unknown handled");
+        queue(&db, kind, &format!("delivery o/r#1 {id} {action}"));
+        daemon.take_approvals();
+        assert!(queued(&db, kind).is_empty());
+        f.w().hide_receipt = false;
+        en.recover_deliveries().unwrap();
+        queue(&db, kind, &format!("delivery o/r#1 {id} resume"));
+        daemon.take_approvals();
+        assert_eq!(f.w().posts, ["APPROVE"]);
+        let (state, confirmed): (String, bool) = conn
+            .query_row(
+                "SELECT state,receipt IS NOT NULL FROM review_effects",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, if resume { "sent" } else { "manual" });
+        assert_eq!(confirmed, resume);
+        assert_eq!(e(&en).approve_ids.contains(&1), resume);
+        assert_eq!(e(&en).event.is_some(), resume);
+    }
+}
+
+#[test]
+fn delivery_split_restart_retries_only_the_refused_summary() {
+    for gitlab in [true, false] {
+        let (_f, engine, dir) = setup();
+        let mut en = with_cfg(&engine, |_| {});
+        let server = split_host(&mut en, gitlab, 429);
+        prepare_split(&en);
+        en.finish_safe("o/r#1");
+        let before = e(&en);
+        assert_eq!(
+            before.status,
+            "posted",
+            "gitlab={gitlab} {:?} {:?}",
+            before.error,
+            server.seen.lock().unwrap()
+        );
+        assert_eq!(before.approve_ids.len(), 1);
+        assert!(before.rounds[0].comments_pending);
+        en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+        assert!(e(&en).rounds[0].comments_pending);
+        en.recover_deliveries().unwrap();
+        en.recover_deliveries().unwrap();
+        let done = e(&en);
+        assert!(
+            !done.rounds[0].comments_pending,
+            "gitlab={gitlab} {:?}",
+            server.seen.lock().unwrap()
+        );
+        assert_eq!(done.approve_ids, before.approve_ids);
+        assert!((done.posted_at - before.posted_at).abs() < 0.001);
+        assert_eq!(done.rounds[0].review_id, Some(before.approve_ids[0]));
+        assert!(done.review_url.unwrap().ends_with("#note_32"));
+        let requests = server.seen.lock().unwrap();
+        let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), 4, "{posts:?}");
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|r| r.body.contains("part=line-0"))
+                .count(),
+            1
+        );
+        assert!(posts[2].body.contains("part=summary"));
+        assert_eq!(posts[2].body, posts[3].body);
+        let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+        let (state, intent): (String, String) = db
+            .query_row("SELECT state,intent FROM review_effects", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(state, "sent");
+        assert!(!intent.contains("test-token") && !intent.contains("<!--"));
+    }
+}
+
+#[test]
+fn delivery_split_server_error_is_not_permission_to_resend() {
+    for gitlab in [true, false] {
+        let (_f, engine, dir) = setup();
+        let mut en = with_cfg(&engine, |cfg| cfg.review.max_attempts = 1);
+        let server = split_host(&mut en, gitlab, 503);
+        prepare_split(&en);
+        en.finish_safe("o/r#1");
+        en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+        en.recover_deliveries().unwrap();
+        assert!(e(&en).rounds[0].comments_pending);
+        let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM review_effects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "attention");
+        assert_eq!(
+            server
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            3
+        );
+    }
+}
+
+#[test]
+fn delivery_split_direct_and_outage_approvals_can_finish_the_summary() {
+    let _one = one_at_a_time();
+    for direct in [true, false] {
+        let (f, engine, dir) = setup();
+        let mut en = with_cfg(&engine, |cfg| {
+            cfg.review.max_attempts = 1;
+            cfg.approve.always = vec![AlwaysRule {
+                author: "alice".into(),
+                ..Default::default()
+            }];
+        });
+        let server = split_host(&mut en, true, 429);
+        if direct {
+            prepare_split(&en);
+            en.direct_approve("o/r#1", HEAD);
+        } else {
+            f.w().claude_fail = true;
+            en.review_one(&f.pr());
+        }
+        let before = e(&en);
+        assert!(
+            before.rounds.last().unwrap().comments_pending,
+            "direct={direct} {:?} {:?}",
+            before.error,
+            server.seen.lock().unwrap()
+        );
+        assert_eq!(before.direct_approve_id.is_some(), direct);
+        en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+        en.recover_deliveries().unwrap();
+        let done = e(&en);
+        assert!(
+            !done.rounds.last().unwrap().comments_pending,
+            "direct={direct} {:?} {:?}",
+            done.error,
+            server.seen.lock().unwrap()
+        );
+        assert_eq!(done.direct_approve_id, before.direct_approve_id);
+        assert_eq!(done.approve_ids, before.approve_ids);
+        assert!(done.error.is_none() && done.action_msg.is_empty());
+        assert_eq!(
+            server
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path.ends_with("/approve"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn delivery_split_new_merge_base_withdraws_only_our_gitlab_vote() {
+    let (f, engine, _dir) = setup();
+    let mut en = with_cfg(&engine, |_| {});
+    let server = split_host(&mut en, true, 429);
+    prepare_split(&en);
+    f.w().merge_base = "base".into();
+    en.store
+        .with("o/r#1", |entry| entry.rounds[0].merge_base = "base".into());
+    en.finish_safe("o/r#1");
+    assert_eq!(e(&en).approve_ids.len(), 1);
+    f.w().merge_base = "new-base".into();
+    en.recover_deliveries().unwrap();
+    let entry = e(&en);
+    assert!(entry.approve_ids.is_empty());
+    assert!(entry.rounds[0].withdrawn);
+    let seen = server.seen.lock().unwrap();
+    let posts: Vec<_> = seen.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(posts.len(), 4);
+    assert!(posts[3].path.ends_with("/unapprove"));
+}
+
+#[test]
+fn delivery_after_lost_response_recovers_only_the_original_vote_on_restart() {
+    let (f, en, dir) = setup();
+    f.w().journal = true;
+    f.w().lose_response = true;
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "reviewed");
+    let run = e(&en).run_id;
+    assert!(!run.is_empty());
+    let mut restarted = with_cfg(&en, |_| {});
+    restarted.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+    restarted.finish_safe("o/r#1");
+    restarted.finish_safe("o/r#1");
+    let entry = e(&restarted);
+    assert_eq!(entry.status, "posted");
+    assert_eq!(entry.approve_ids, [1]);
+    assert_eq!(entry.rounds[0].run_id, run);
+    assert_eq!(entry.rounds[0].review_id, Some(1));
+    assert_eq!(entry.rounds[0].event.as_deref(), Some("APPROVE"));
+    assert_eq!(f.w().attempts.len(), 1);
+    assert_eq!(f.w().lookups, 1);
+    let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+    let (state, intent): (String, String) = db
+        .query_row("SELECT state, intent FROM review_effects", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "sent");
+    assert!(intent.contains(&run));
+    assert!(!intent.contains("规则全部通过"));
+}
+
+#[test]
+fn delivery_recovery_never_attributes_an_old_receipt_to_a_rerun() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().lose_response = true;
+    en.review_one(&f.pr());
+    let old = e(&en).run_id;
+    en.store.with("o/r#1", |e| e.reset_for_rereview());
+    f.w().hide_receipt = true;
+    en.review_one(&f.pr());
+    let new = e(&en).run_id;
+    assert_ne!(new, old);
+    assert_eq!(f.w().attempts.len(), 1);
+    f.w().hide_receipt = false;
+    en.finish_safe("o/r#1");
+    let entry = e(&en);
+    assert_eq!(entry.rounds[0].review_id, Some(1));
+    assert_eq!(entry.rounds[1].review_id, None);
+    assert_eq!(entry.rounds[1].run_id, new);
+    assert_eq!(entry.event, None);
+    assert_eq!(f.w().attempts.len(), 1);
+}
+
+#[test]
+fn delivery_lost_early_comment_is_not_repeated_when_ci_finishes() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().lose_response = true;
+    f.w().verdict = Some(minor());
+    f.w().ci = "pending".into();
+    en.review_one(&f.pr());
+    f.w().ci = "success".into();
+    en.finish_safe("o/r#1");
+    let entry = e(&en);
+    assert_eq!(entry.status, "posted");
+    assert_eq!(entry.rounds[0].comment_id, Some(1));
+    assert_eq!(entry.rounds[0].review_id, Some(2));
+    assert_eq!(f.w().posts, ["COMMENT", "APPROVE"]);
+    assert!(f.w().bodies[1].get("comments").is_none());
+}
+
+#[test]
+fn delivery_unknown_stops_on_missing_marker_or_changed_account() {
+    for changed in [false, true] {
+        let (f, en, _dir) = setup();
+        let mut en = with_cfg(&en, |_| {});
+        f.w().journal = true;
+        f.w().lose_response = true;
+        f.w().hide_receipt = true;
+        en.review_one(&f.pr());
+        if changed {
+            en.me = "different".into();
+        }
+        en.finish_safe("o/r#1");
+        assert_eq!(e(&en).status, "failed");
+        assert!(e(&en).error.unwrap().contains("无法确认"));
+        assert_eq!(f.w().attempts.len(), 1);
+        assert_eq!(f.w().lookups, u32::from(!changed));
+    }
+}
+
+#[test]
+fn delivery_422_preserves_inline_findings_and_records_the_actual_event() {
+    use crate::forge::Rejection;
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().verdict = Some(minor());
+    f.w().rejected = vec![Rejection::InlineLocation, Rejection::Approval];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.event.as_deref(), Some("COMMENT"));
+    assert_eq!(entry.rounds[0].event, entry.event);
+    assert!(entry.approve_ids.is_empty());
+    assert_eq!(entry.reasons, ["approval_rejected"]);
+    let w = f.w();
+    assert_eq!(w.attempts.len(), 3);
+    let marker = w.attempts[0]["body"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap();
+    for body in &w.attempts[1..] {
+        assert_eq!(body["comments"], json!([]));
+        assert!(body["body"].as_str().unwrap().contains("a.py:1"));
+        assert!(body["body"].as_str().unwrap().ends_with(marker));
+    }
+    assert_eq!(w.posts, ["COMMENT"]);
+}
+
+#[test]
+fn delivery_reconciles_fallback_and_direct_votes_even_without_a_pending_verdict() {
+    let _one = one_at_a_time();
+    for direct in [false, true] {
+        let (f, en, dir) = setup();
+        let mut en = with_cfg(&en, |cfg| {
+            cfg.review.max_attempts = 1;
+            cfg.approve.always = vec![AlwaysRule {
+                repo: "o/*".into(),
+                ..Default::default()
+            }];
+        });
+        f.w().journal = true;
+        f.w().lose_response = true;
+        if direct {
+            en.store.with("o/r#1", |e| {
+                e.sha = HEAD.into();
+                e.status = "queued".into();
+            });
+            en.direct_approve("o/r#1", HEAD);
+        } else {
+            f.w().claude_fail = true;
+            en.review_one(&f.pr());
+        }
+        assert_eq!(f.w().posts, ["APPROVE"]);
+        assert!(e(&en).event.is_none());
+        en.store = Arc::new(Store::open(Some(dir.path().join("nod.db")), "github").unwrap());
+        en.recover_deliveries().unwrap();
+        en.recover_deliveries().unwrap();
+        let entry = e(&en);
+        assert_eq!(entry.event.as_deref(), Some("APPROVE"));
+        assert_eq!(entry.direct_approve_id, direct.then_some(1));
+        assert_eq!(entry.approve_ids.contains(&1), !direct);
+        assert_eq!(entry.rounds.last().unwrap().direct, direct);
+        assert_eq!(f.w().attempts.len(), 1);
+        assert_eq!(f.w().lookups, 1);
+    }
+}
+
+#[test]
+fn delivery_late_manual_vote_cannot_replace_a_newer_direct_approval() {
+    let _one = one_at_a_time();
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().lose_response = true;
+    en.store.with("o/r#1", |entry| {
+        entry.sha = HEAD.into();
+        entry.status = "queued".into();
+    });
+    en.direct_approve("o/r#1", HEAD);
+    f.w().pr_head = "bbbbbbb2".into();
+    en.store.with("o/r#1", |entry| {
+        entry.reset_for_rereview();
+        entry.sha = "bbbbbbb2".into();
+    });
+    en.direct_approve("o/r#1", "bbbbbbb2");
+    en.recover_deliveries().unwrap();
+    let entry = e(&en);
+    assert_eq!(entry.direct_approve_id, Some(2));
+    assert_eq!(entry.prior_direct_ids, [1]);
+    assert_eq!(entry.status, "direct_approved");
+    assert!(entry.approve_ids.is_empty());
+    assert!(f.w().dismissed.is_empty());
+}
+
+#[test]
+fn delivery_recovery_only_withdraws_the_specific_superseded_vote() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().lose_response = true;
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    f.w().pr_head = "bbbbbbb2".into();
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).approve_ids, [2]);
+    en.recover_deliveries().unwrap();
+    assert_eq!(f.w().dismissed, [1]);
+    let entry = e(&en);
+    assert_eq!(entry.approve_ids, [2]);
+    assert_eq!(entry.status, "posted");
+    assert_eq!(entry.rounds[0].review_id, Some(1));
+    assert!(entry.rounds[0].withdrawn);
+    assert_eq!(entry.rounds[1].review_id, Some(2));
+    assert!(!entry.rounds[1].withdrawn);
+}
+
+#[test]
+fn delivery_confirmed_vote_does_not_repeat_when_the_same_head_is_reviewed_again() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().verdict = Some(clean());
+    en.review_one(&f.pr());
+    en.store.with("o/r#1", |e| e.reset_for_rereview());
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(f.w().attempts.len(), 1);
+    assert_eq!(entry.approve_ids, [1]);
+    assert!(entry.rounds[1].event.is_none());
+    assert!(entry.error.unwrap().contains("未重复发布"));
+}
+
+#[test]
+fn delivery_unclassified_422_is_not_retried_or_downgraded() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().rejected = vec![crate::forge::Rejection::Other];
+    en.review_one(&f.pr());
+    en.finish_safe("o/r#1");
+    assert_eq!(e(&en).status, "failed");
+    assert_eq!(f.w().attempts.len(), 1);
+    assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn delivery_revalidates_the_head_before_retrying_an_inline_rejection() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().rejected = vec![crate::forge::Rejection::InlineLocation];
+    f.w().push_on_rejection = true;
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "stale");
+    assert_eq!(f.w().attempts.len(), 1);
+    assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn delivery_retry_after_a_known_refusal_uses_the_normal_retry_path() {
+    let (f, en, _dir) = setup();
+    f.w().journal = true;
+    f.w().rejected = vec![crate::forge::Rejection::RetryLater];
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "reviewed");
+    en.finish_safe("o/r#1");
+    assert_eq!(e(&en).status, "posted");
+    assert_eq!(f.w().attempts.len(), 2);
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    assert_eq!(f.w().lookups, 0);
+}
+
+#[test]
+fn delivery_recovers_after_remote_success_and_a_local_commit_failure() {
+    let (f, en, dir) = setup();
+    f.w().journal = true;
+    let path = dir.path().join("nod.db");
+    let db = crate::db::connect(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE UPDATE ON review_effects
+        WHEN new.state='sent' BEGIN SELECT RAISE(ABORT, 'receipt not saved'); END;",
+    )
+    .unwrap();
+    en.review_one(&f.pr());
+    assert!(e(&en).rounds[0].review_id.is_none());
+    assert_eq!(f.w().posts, ["COMMENT"]);
+    db.execute_batch("DROP TRIGGER reject_receipt").unwrap();
+    let mut restarted = with_cfg(&en, |_| {});
+    restarted.store = Arc::new(Store::open(Some(path), "github").unwrap());
+    restarted.finish_safe("o/r#1");
+    assert_eq!(e(&restarted).rounds[0].review_id, Some(1));
+    assert_eq!(f.w().attempts.len(), 1);
+    assert_eq!(f.w().lookups, 1);
+}
+
+#[test]
+fn delivery_fails_closed_when_the_intent_cannot_be_saved() {
+    let (f, en, dir) = setup();
+    f.w().journal = true;
+    let db = crate::db::connect(&dir.path().join("nod.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_delivery BEFORE INSERT ON review_effects
+        BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+    )
+    .unwrap();
+    en.review_one(&f.pr());
+    assert!(f.w().attempts.is_empty());
+    assert_eq!(e(&en).status, "reviewed");
+}
+
 #[test]
 fn post_failure_keeps_verdict_then_gives_up() {
     let (f, en, dir) = setup();
@@ -1007,6 +1870,27 @@ fn post_failure_keeps_verdict_then_gives_up() {
     en.store.with("o/r#1", |e| e.reviewed_at -= 301.0);
     d.poll_once().unwrap();
     assert_eq!(e(&en).status, "failed");
+}
+
+#[test]
+fn enabling_strict_checks_during_ci_does_not_approve_an_old_verdict() {
+    let (f, en, _dir) = setup();
+    f.w().verdict = Some(clean());
+    f.w().ci = "pending".into();
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "awaiting_ci");
+    f.w().ci = "success".into();
+    let strict = with_cfg(&en, |cfg| {
+        cfg.review.orchestration.callers = crate::config::Callers::Required;
+        cfg.approve.always = vec![AlwaysRule {
+            author: "alice".into(),
+            ..Default::default()
+        }];
+    });
+    strict.finish_safe("o/r#1");
+    assert_eq!(e(&strict).status, "failed");
+    assert!(e(&strict).coverage_blocked && e(&strict).error.is_some());
+    assert!(f.w().posts.is_empty());
 }
 
 #[test]
@@ -1279,6 +2163,70 @@ fn secret_in_review_is_blocked() {
     en.review_one(&f.pr());
     assert_eq!(e(&en).status, "failed");
     assert!(f.w().posts.is_empty());
+}
+
+#[test]
+fn delivery_gitea_forbidden_withdrawal_keeps_the_warning_and_vote() {
+    use crate::forge::{gitea::Gitea, http::fake};
+    let (_f, engine, _dir) = setup();
+    let mut en = with_cfg(&engine, |_| {});
+    let server = fake::serve(vec![
+        ("GET /api/v1/user", 200, json!({"login":"me"}).to_string()),
+        (
+            "GET /api/v1/repos/o/r/pulls/1",
+            200,
+            json!({
+                "number":1,"user":{"login":"alice"},"head":{"sha":HEAD},"base":{"ref":"main"},
+                "title":"Fix", "state":"open", "html_url":"https://example.test/o/r/pulls/1"
+            })
+            .to_string(),
+        ),
+        (
+            "GET /api/v1/repos/o/r/commits/aaaaaaa1/status",
+            200,
+            json!({"state":"failure","total_count":1}).to_string(),
+        ),
+        (
+            "GET /api/v1/repos/o/r/pulls/1.diff",
+            200,
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+x\n".into(),
+        ),
+        (
+            "POST /api/v1/repos/o/r/pulls/1/reviews",
+            200,
+            json!({"id":11,"state":"COMMENT","commit_id":HEAD}).to_string(),
+        ),
+        (
+            "GET /api/v1/repos/o/r/pulls/1/reviews",
+            200,
+            json!([{"state":"APPROVED","id":7},{"state":"APPROVED","id":8}]).to_string(),
+        ),
+        (
+            "POST /api/v1/repos/o/r/pulls/1/reviews/7/dismissals",
+            403,
+            "{}".into(),
+        ),
+    ]);
+    en.forge = Arc::new(Gitea::new(&server.url, "test-token"));
+    prepare_split(&en);
+    en.store.with("o/r#1", |entry| entry.approve_ids = vec![7]);
+    en.finish_safe("o/r#1");
+    let entry = e(&en);
+    assert_eq!(entry.event.as_deref(), Some("COMMENT"));
+    assert_eq!(entry.approve_ids, [7]);
+    assert!(entry.earlier_approval_counts());
+    assert!(entry
+        .note
+        .unwrap()
+        .text
+        .contains(&crate::i18n::t(&en.cfg.language, "note.withdraw_failed")));
+    let seen = server.seen.lock().unwrap();
+    let dismissed: Vec<_> = seen
+        .iter()
+        .filter(|r| r.path.ends_with("/dismissals"))
+        .collect();
+    assert_eq!(dismissed.len(), 1);
+    assert!(dismissed[0].path.ends_with("/7/dismissals"));
 }
 
 #[test]
@@ -2039,6 +2987,18 @@ fn prs_are_reviewed_side_by_side() {
 
 /// A new commit stops the review of the previous one at once, instead of waiting for a result that is thrown away.
 #[test]
+fn cancellation_of_one_review_does_not_stop_a_rerun_at_the_same_commit() {
+    let (_, en, _dir) = setup();
+    let first = en.store.run_key_for("o/r#1", HEAD, "first");
+    let second = en.store.run_key_for("o/r#1", HEAD, "second");
+    let _first = util::track_in_process(&first);
+    let _second = util::track_in_process(&second);
+    assert!(util::abort(&first));
+    assert!(util::stop_requested(&first));
+    assert!(!util::stop_requested(&second));
+}
+
+#[test]
 fn a_new_commit_stops_the_review_of_the_old_one() {
     let _one = one_at_a_time();
     let (f, en, _d) = setup();
@@ -2570,4 +3530,39 @@ fn audit_coverage_paths_are_not_quota_messages() {
     assert_eq!(entry.attempts, 1);
     assert_eq!(entry.waits, 0);
     assert!(entry.coverage_blocked);
+}
+
+#[test]
+fn repeated_automatic_pushes_wait_for_one_stable_head_without_spending_requests() {
+    let (f, engine, dir) = setup();
+    let d = Daemon::with_db(
+        "github",
+        with_cfg(&engine, |_| {}),
+        dir.path().join("nod.db"),
+    );
+    let first = f.pr();
+    d.enqueue(first.clone());
+    f.w().pr_head = "bbbbbbbb".into();
+    let second = f.pr();
+    assert!(d.enqueue_new(second.clone()));
+    let until = e(&engine).debounce_until;
+    assert!(until > util::now());
+    assert!(!d.enqueue_new(second.clone()));
+    assert_eq!(e(&engine).debounce_until, until);
+    f.w().pr_head = "cccccccc".into();
+    assert!(d.enqueue_new(f.pr()));
+    for pr in [first, second, f.pr()] {
+        d.work_one(&pr);
+    }
+    assert!(f.w().asked.is_empty());
+    d.requeue_unfinished();
+    assert!(engine.collect_todo().unwrap().is_empty());
+    engine
+        .store
+        .with("o/r#1", |e| e.debounce_until = util::now() - 1.);
+    d.poll_once().unwrap();
+    assert_eq!(e(&engine).debounce_until, 0.);
+    d.work_one(&f.pr());
+    assert_eq!(f.w().asked.len(), 1);
+    assert_eq!(e(&engine).sha, "cccccccc");
 }

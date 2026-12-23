@@ -33,6 +33,78 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS prs (
     account TEXT NOT NULL, key TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (account, key));
+CREATE TABLE IF NOT EXISTS review_feedback (
+    event TEXT PRIMARY KEY, account TEXT NOT NULL, key TEXT NOT NULL, repo TEXT NOT NULL,
+    head TEXT NOT NULL, run_id TEXT NOT NULL, issue TEXT NOT NULL,
+    prev TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, label TEXT NOT NULL,
+    evidence TEXT NOT NULL, guidance TEXT NOT NULL, anchor TEXT NOT NULL,
+    created REAL NOT NULL, expires REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS feedback_issue ON review_feedback(account,key,run_id,issue);
+CREATE INDEX IF NOT EXISTS feedback_lessons ON review_feedback(account,repo,action,expires);
+CREATE TRIGGER IF NOT EXISTS feedback_pr_removed AFTER DELETE ON prs
+    BEGIN DELETE FROM review_feedback WHERE account=OLD.account AND key=OLD.key; END;
+CREATE TRIGGER IF NOT EXISTS feedback_changed AFTER INSERT ON review_feedback
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TABLE IF NOT EXISTS review_runs (
+    id TEXT PRIMARY KEY, account TEXT NOT NULL, key TEXT NOT NULL, head TEXT NOT NULL,
+    branch TEXT NOT NULL, dry_run INTEGER NOT NULL, generation INTEGER NOT NULL,
+    state TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
+    attempt_limit INTEGER NOT NULL, request_limit INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
+    snapshot TEXT, manifest TEXT, merge_base TEXT, version INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS review_runs_pr ON review_runs(account,key,state);
+CREATE TABLE IF NOT EXISTS review_tasks (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    generation INTEGER NOT NULL, input_hash TEXT NOT NULL, state TEXT NOT NULL,
+    started REAL NOT NULL, finished REAL, requests INTEGER NOT NULL DEFAULT 0,
+    route INTEGER NOT NULL DEFAULT 0, engine TEXT, model TEXT,
+    input_tokens INTEGER, output_tokens INTEGER,
+    cached_tokens INTEGER, turns INTEGER, cost_usd REAL,
+    partial_usage INTEGER NOT NULL DEFAULT 1, result TEXT,
+    PRIMARY KEY (run_id,task_id,attempt));
+CREATE TABLE IF NOT EXISTS review_evidence (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    generation INTEGER NOT NULL, route INTEGER NOT NULL, request INTEGER NOT NULL,
+    engine TEXT, model TEXT, recheck INTEGER NOT NULL, at REAL NOT NULL, ranges TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS review_evidence_task ON review_evidence(run_id,task_id,attempt,route);
+CREATE TRIGGER IF NOT EXISTS review_run_retired AFTER UPDATE OF state ON review_runs
+    WHEN OLD.state='active' AND NEW.state!='active'
+    BEGIN
+        UPDATE review_tasks SET result=NULL,
+            state=CASE WHEN state='running' THEN 'cancelled' ELSE state END
+            WHERE run_id=NEW.id;
+    END;
+CREATE TRIGGER IF NOT EXISTS review_queue_retired AFTER UPDATE OF state ON review_runs
+    WHEN OLD.state='active' AND NEW.state!='active'
+    BEGIN
+        UPDATE review_tasks SET state='cancelled' WHERE run_id=NEW.id AND state='queued';
+    END;
+CREATE TRIGGER IF NOT EXISTS review_pr_updated AFTER UPDATE OF entry ON prs
+    WHEN json_valid(NEW.entry)
+    BEGIN
+        UPDATE review_runs SET state=CASE
+            WHEN id IS NOT json_extract(NEW.entry,'$.run_id') THEN 'cancelled'
+            WHEN json_extract(NEW.entry,'$.status') IN ('reviewed','awaiting_ci','posted') THEN 'completed'
+            WHEN json_extract(NEW.entry,'$.status')='failed' THEN 'failed'
+            ELSE 'cancelled' END
+        WHERE account=NEW.account AND key=NEW.key AND state='active'
+          AND (id IS NOT json_extract(NEW.entry,'$.run_id')
+               OR json_extract(NEW.entry,'$.status') NOT IN ('reviewing','queued','retry')
+               OR json_extract(NEW.entry,'$.aborted')=1);
+    END;
+CREATE TRIGGER IF NOT EXISTS review_run_removed AFTER DELETE ON review_runs
+    BEGIN DELETE FROM review_tasks WHERE run_id=OLD.id;
+        DELETE FROM review_evidence WHERE run_id=OLD.id;
+    END;
+CREATE TRIGGER IF NOT EXISTS review_pr_removed AFTER DELETE ON prs
+    BEGIN DELETE FROM review_runs WHERE account=OLD.account AND key=OLD.key; END;
+CREATE TABLE IF NOT EXISTS review_effects (
+    id TEXT PRIMARY KEY, account TEXT NOT NULL, key TEXT NOT NULL, head TEXT NOT NULL,
+    scope TEXT NOT NULL, intent TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
+    checks INTEGER NOT NULL DEFAULT 0, check_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(account, key, head, scope));
+CREATE UNIQUE INDEX IF NOT EXISTS pending_review_effect ON review_effects(account, key, head)
+    WHERE state IN ('sending', 'attention');
 CREATE TABLE IF NOT EXISTS queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, kind TEXT NOT NULL, line TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS queue_by_account ON queue (account, kind);
@@ -44,6 +116,9 @@ CREATE INDEX IF NOT EXISTS recent_prs ON prs(
         coalesce(json_extract(entry, '$.queued_at'),0),
         coalesce(json_extract(entry, '$.direct_at'),0)) END DESC, account, key)
     WHERE CASE WHEN json_valid(entry) THEN json_extract(entry, '$.title') END <> '';
+CREATE TRIGGER IF NOT EXISTS view_run_request AFTER UPDATE OF requests ON review_runs
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
 CREATE TRIGGER IF NOT EXISTS view_config_insert AFTER INSERT ON kv WHEN new.key='config'
     BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
     ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
@@ -59,6 +134,7 @@ CREATE TRIGGER IF NOT EXISTS view_config_delete AFTER DELETE ON kv WHEN old.key=
 pub mod kind {
     /// `repo#n` to review (`!`: again if it failed, `!!`: from scratch); kept while the PR is open.
     pub const TRACK: &str = "track";
+    pub const LINKED: &str = "linked";
     /// `repo#n sha` to approve, `withdraw repo#n` to dismiss Nod's approvals.
     pub const APPROVE: &str = "approve";
     /// Poll now instead of at the next round.
@@ -254,6 +330,17 @@ pub fn write_prs(
     removed: &[&str],
 ) -> Result<()> {
     let tx = c.transaction()?;
+    write_prs_in(&tx, account, changed, removed)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn write_prs_in(
+    tx: &rusqlite::Transaction<'_>,
+    account: &str,
+    changed: &[(&str, &str)],
+    removed: &[&str],
+) -> Result<()> {
     {
         let mut up = tx.prepare(
             "INSERT INTO prs (account, key, entry) VALUES (?1, ?2, ?3)
@@ -273,7 +360,6 @@ pub fn write_prs(
             [],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 

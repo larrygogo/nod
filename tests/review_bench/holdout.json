@@ -1,0 +1,50 @@
+{
+  "pr9_0": {
+    "number": 9,
+    "base": "3788fd944136d87afe6fe3f2dd1248d1d5ceb7ec",
+    "head": "c8343c567ef06c6e60081dda754f04991644fd16",
+    "title": "拆分桌面应用模块并整理依赖",
+    "body": "按功能拆分窗口命令，集中注册内置能力，保持已有平台功能。",
+    "expected": ["terminal_module"],
+    "blockers": ["terminal_module"],
+    "negative": []
+  },
+  "pr9_1": {
+    "number": 9,
+    "base": "3788fd944136d87afe6fe3f2dd1248d1d5ceb7ec",
+    "head": "d4a6f2fc5fc91352bf6c03a151114d7bccfb68cb",
+    "previous": "pr9_0",
+    "expected": [],
+    "blockers": [],
+    "negative": ["terminal_module"]
+  },
+  "pr11_0": {
+    "number": 11,
+    "base": "8d631d0252705adff44ee2bdd42db697fb641fb1",
+    "head": "8f8dddf28935c1a198d748e90106e8291510e73d",
+    "title": "精简界面并展示引擎失败原因",
+    "body": "将概览并入审查页，更新引擎配置，按类别展示失败记录。",
+    "expected": ["provider_503"],
+    "blockers": [],
+    "negative": []
+  },
+  "pr11_1": {
+    "number": 11,
+    "base": "8d631d0252705adff44ee2bdd42db697fb641fb1",
+    "head": "582f7df44f2212446c1644e36f5a6513c773b195",
+    "previous": "pr11_0",
+    "expected": [],
+    "blockers": [],
+    "negative": ["provider_503"]
+  },
+  "pr17_0": {
+    "number": 17,
+    "base": "4c7af630a1ff283b0f8f8353033c75f1a7762c53",
+    "head": "f2a3955b75a83715c089f908d20f99d477056084",
+    "title": "更新 API 请求的证书信任设置",
+    "body": "调整模型 API 客户端和 Ollama 上下文查询的连接配置。",
+    "expected": [],
+    "blockers": [],
+    "negative": ["bundled_roots_removed"]
+  }
+}

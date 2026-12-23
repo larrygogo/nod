@@ -88,6 +88,53 @@ impl Drop for Busy<'_> {
 }
 
 impl Daemon {
+    fn poll_linked(&self) -> Result<()> {
+        use crate::db;
+        let mut conn = db::connect(&self.db)?;
+        for (id, raw) in db::pending(&conn, &self.account, db::kind::LINKED)? {
+            let request: crate::engine::linked::Request = serde_json::from_str(&raw)?;
+            let accepted = if request.release {
+                self.engine.release_linked(&request).map(|()| vec![])
+            } else {
+                self.engine.start_linked(&request)
+            };
+            if let Ok(prs) = &accepted {
+                for pr in prs {
+                    let _ = self.tx.send(pr.clone());
+                }
+            }
+            let tx = conn.transaction()?;
+            db::set(
+                &tx,
+                &format!("linked/{}", request.id),
+                if accepted.is_ok() {
+                    "accepted"
+                } else {
+                    "changed"
+                },
+            )?;
+            tx.execute("DELETE FROM queue WHERE id=?1", [id])?;
+            tx.commit()?;
+        }
+        let mut active = HashSet::new();
+        for key in self.store().keys() {
+            let Some(g) = self.store().get(&key).and_then(|e| e.linked) else {
+                continue;
+            };
+            if g.active() && active.insert(g.id.clone()) {
+                match self.engine.advance_linked(&g) {
+                    Ok(prs) => {
+                        for pr in prs {
+                            let _ = self.tx.send(pr);
+                        }
+                    }
+                    Err(err) => warn!("linked review paused: {err:#}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn for_account(account: &str, engine: Engine) -> Arc<Daemon> {
         Self::with_db(account, engine, crate::db::path())
     }
@@ -135,15 +182,22 @@ impl Daemon {
     }
 
     pub fn enqueue(&self, pr: Pr) {
-        self.enqueue_if(pr, |_| true);
+        self.enqueue_if(pr, false, |_| true);
     }
 
     /// A PR found by the poll. What it saw may be seconds old (it reads every PR from the code host first): a review
     /// of this very commit that finished meanwhile is not started again.
     pub(crate) fn enqueue_new(&self, pr: Pr) -> bool {
+        self.enqueue_polled(pr, true)
+    }
+
+    fn enqueue_polled(&self, pr: Pr, automatic: bool) -> bool {
         let key = pr.key();
-        self.enqueue_if(pr.clone(), |e| {
+        self.enqueue_if(pr.clone(), automatic, |e| {
             let same = e.matches_pr(&pr);
+            if same && e.status == "queued" && e.debounce_until > 0. {
+                return !automatic || now() >= e.debounce_until;
+            }
             !(same
                 && (crate::engine::DONE_FOR_SHA.contains(&e.status.as_str())
                     || e.waiting()
@@ -152,19 +206,30 @@ impl Daemon {
     }
 
     /// Queue `pr` unless `ok` says no, checked under the store's lock so that nothing changes in between.
-    fn enqueue_if(&self, pr: Pr, ok: impl Fn(&crate::record::Entry) -> bool) -> bool {
+    fn enqueue_if(
+        &self,
+        pr: Pr,
+        automatic: bool,
+        ok: impl Fn(&mut crate::record::Entry) -> bool,
+    ) -> bool {
         let key = pr.key();
         // A receipt for the old head must be recorded before the new head is
         // queued. Otherwise it can overwrite the new entry's status and verdict.
         let lock = self.store().pr_lock(&key);
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (queued, superseded) = self.store().with(&key, |e| {
-            if !ok(e) {
-                return (false, None);
+        let (queued, superseded, defer) = self.store().with(&key, |e| {
+            if e.linked.is_some() || !ok(e) {
+                return (false, None, false);
             }
+            // Coalesce pushes to an active PR without occupying a worker.
+            // An explicit review and the first head start immediately.
+            let defer = automatic
+                && !e.sha.is_empty()
+                && e.sha != pr.head
+                && matches!(e.status.as_str(), "queued" | "reviewing");
             // A review of an older commit still running would be thrown away when it ends: stop it now.
             let superseded = (e.status == "reviewing" && !e.matches_pr(&pr))
-                .then(|| self.store().run_key(&key, &e.sha));
+                .then(|| self.store().run_key_for(&key, &e.sha, &e.run_id));
             if !e.matches_pr(&pr) || e.status == "stale" {
                 e.reset_for_rereview();
                 e.reviewed_at = 0.0;
@@ -174,10 +239,11 @@ impl Daemon {
             e.status = "queued".into();
             e.retry_at = 0.0;
             e.queued_at = now();
+            e.debounce_until = if defer { e.queued_at + 60. } else { 0. };
             e.title = pr.title.clone();
             e.url = pr.url.clone();
             e.author = pr.author.clone();
-            (true, superseded)
+            (true, superseded, defer)
         });
         drop(guard);
         if !queued {
@@ -187,6 +253,10 @@ impl Daemon {
         if superseded.is_some_and(|old| crate::util::abort(&old)) {
             info!("{key}: stopped the review of the previous commit");
         }
+        if defer {
+            info!("{key}: waiting for a stable head after a new push");
+            return true;
+        }
         self.engine.refresh(&key, None, true); // notify first, then review
         let _ = self.tx.send(pr);
         true
@@ -195,6 +265,16 @@ impl Daemon {
     pub fn work_one(&self, pr: &Pr) {
         let key = pr.key();
         let _busy = self.hold(&key);
+        if let Some(g) = self.store().get(&key).and_then(|e| e.linked) {
+            if g.state != "reviewing"
+                || !g
+                    .plan
+                    .members
+                    .contains(&crate::record::linked::LinkedMember::from(pr))
+            {
+                return;
+            }
+        }
         if !self.engine.start_review(pr, true) {
             return;
         }
@@ -212,6 +292,11 @@ impl Daemon {
             let _ = self.tx.send(pr.clone());
         }
         self.engine.refresh(&key, None, true);
+        if self.store().get(&key).is_some_and(|e| e.linked.is_some()) {
+            if let Ok(c) = crate::db::connect(&self.db) {
+                let _ = crate::db::push(&c, &self.account, crate::db::kind::WAKE, &[String::new()]);
+            }
+        }
     }
 
     pub fn start_worker(self: &Arc<Self>) {
@@ -241,6 +326,20 @@ impl Daemon {
     fn process_approvals(&self) -> Result<()> {
         let conn = crate::db::connect(&self.db)?;
         for (id, line) in crate::db::pending(&conn, &self.account, crate::db::kind::APPROVE)? {
+            if let Some(args) = line.strip_prefix("delivery ") {
+                let mut args = args.split_whitespace();
+                if let (Some(key), Some(effect), Some(action @ ("resume" | "handled")), None) =
+                    (args.next(), args.next(), args.next(), args.next())
+                {
+                    if self.store().get(key).is_some() {
+                        self.engine
+                            .resolve_delivery(id, key, effect, action == "resume")?;
+                        continue;
+                    }
+                }
+                conn.execute("DELETE FROM queue WHERE id=?1", [id])?;
+                continue;
+            }
             if let Some(original) = line.strip_prefix("inflight ") {
                 if let Some(key) = original
                     .trim_start_matches("withdraw ")
@@ -307,6 +406,8 @@ impl Daemon {
 
     pub fn poll_once(&self) -> Result<()> {
         self.take_approvals();
+        self.poll_linked()?;
+        self.engine.recover_deliveries()?;
         for key in self.store().keys() {
             let (due, pending) = self.store().with(&key, |e| {
                 // The worker holds the PR through posting. After a restart the saved verdict has
@@ -330,6 +431,7 @@ impl Daemon {
             }
         }
         let mut todo = self.engine.collect_todo()?;
+        let mut immediate = HashSet::new();
         let mut conn = crate::db::connect(&self.db)?;
         let tracked = crate::db::pending(&conn, &self.account, crate::db::kind::TRACK)?;
         let text = tracked
@@ -375,7 +477,12 @@ impl Daemon {
                     continue; // merged or closed: stop tracking
                 }
                 let mut e = self.store().get(&pr.key()).unwrap_or_default();
-                let busy = ["queued", "reviewing"].contains(&e.status.as_str());
+                if e.linked.is_some() {
+                    keep.push(line.to_owned());
+                    continue;
+                }
+                let delayed = e.status == "queued" && e.debounce_until > 0.;
+                let busy = !delayed && ["queued", "reviewing"].contains(&e.status.as_str());
                 if (force || pick.is_some()) && (pr.draft || (busy && e.sha == pr.head)) {
                     keep.push(original.to_string());
                     continue;
@@ -404,10 +511,14 @@ impl Daemon {
                     self.store().with(&pr.key(), |e| e.reset_for_retry());
                     e.reset_for_retry();
                 }
+                if again || force {
+                    immediate.insert(pr.key());
+                }
                 if !pr.draft
-                    && !(e.matches_pr(&pr)
+                    && (!(e.matches_pr(&pr)
                         && e.status != "stale"
                         && (e.status != "retry" || e.waiting()))
+                        || (delayed && (again || force)))
                 {
                     todo.push(pr);
                 }
@@ -429,7 +540,12 @@ impl Daemon {
         for pr in todo {
             if seen.insert(pr.key()) {
                 let (key, short) = (pr.key(), pr.head[..8.min(pr.head.len())].to_string());
-                if self.enqueue_new(pr) {
+                let queued = if immediate.contains(&key) {
+                    self.enqueue_polled(pr, false)
+                } else {
+                    self.enqueue_new(pr)
+                };
+                if queued {
                     info!("{key}: new review task @{short}");
                 } else {
                     info!("{key}: @{short} was reviewed meanwhile; not again");
@@ -483,8 +599,20 @@ impl Daemon {
             let Some(e) = self.store().get(&key) else {
                 continue;
             };
+            if e.status == "queued" && e.debounce_until > 0. {
+                continue; // collect_todo fetches the current head after restart.
+            }
             if !["queued", "reviewing", "retry"].contains(&e.status.as_str()) || e.waiting() {
                 continue; // a waiting retry keeps its time; the poll picks it up then
+            }
+            if e.linked.is_some() {
+                self.store().with(&key, |item| {
+                    if item.status == "reviewing" {
+                        item.attempts = item.attempts.saturating_sub(1);
+                    }
+                    item.status = "retry".into();
+                });
+                continue;
             }
             if e.status == "reviewing" {
                 // The review was cut off by the restart (quitting Nod, saving settings), not by the engine: it does
@@ -521,7 +649,8 @@ impl Daemon {
         let lang = self.engine.cfg.language.clone();
         let key = value["key"].as_str().unwrap_or_default().to_string();
         info!("button {} on {key}", value["action"]);
-        if value["action"] != "approve" {
+        let action = value["action"].as_str().unwrap_or_default();
+        if !matches!(action, "approve" | "feedback" | "review_again") {
             return Ok(None);
         }
         let e = self
@@ -536,6 +665,117 @@ impl Daemon {
             return Err(anyhow!(t(&lang, "direct.not_you")));
         }
         let sha = value["sha"].as_str().unwrap_or_default().to_string();
+        if action != "approve" {
+            let (repo, number) = parse_key(&key)?;
+            let run = value["run"].as_str().unwrap_or_default();
+            let stale = || {
+                anyhow!(if lang == "en" {
+                    "This card is no longer current."
+                } else {
+                    "此卡片已过期。"
+                })
+            };
+            let current = |e: &crate::record::Entry| {
+                e.status == "posted"
+                    && !e.direct_busy
+                    && !e.aborted
+                    && !run.is_empty()
+                    && e.run_id == run
+                    && e.verdict_sha == sha
+                    && e.sha == sha
+                    && e.verdict.as_ref().is_some_and(|v| v.meta.feishu_feedback)
+                    && e.last_pr_status.as_ref().is_none_or(|s| {
+                        (s.head.is_empty() || s.head == sha)
+                            && (s.state.is_empty() || s.state == "open")
+                    })
+                    && !ids.message_id.is_empty()
+                    && self
+                        .engine
+                        .notifier
+                        .sent_message(&e.channels, &ids.message_id)
+            };
+            if !current(&e)
+                || !self
+                    .engine
+                    .cfg
+                    .review
+                    .quality_for(&repo)
+                    .is_some_and(|q| q.account == self.account && q.feishu_feedback)
+            {
+                return Err(stale());
+            }
+            if action == "review_again" {
+                if e.linked.is_some() || !self.engine.allowed(&repo) {
+                    return Err(stale());
+                }
+                let pr = self.engine.forge.fetch_pr(&repo, number)?;
+                if pr.head != sha
+                    || pr.key() != key
+                    || pr.state != "open"
+                    || pr.draft
+                    || !pr.base.eq(&e.base_ref)
+                {
+                    return Err(stale());
+                }
+                if !self.enqueue_if(pr, false, |entry| {
+                    if !current(entry) {
+                        return false;
+                    }
+                    entry.reset_for_rereview();
+                    true
+                }) {
+                    return Err(stale());
+                }
+                return Ok(None);
+            }
+            let label = value["label"].as_str().unwrap_or_default();
+            let issue = value["issue"].as_str().unwrap_or_default();
+            if !matches!(label, "false_positive" | "fixed")
+                || issue.is_empty()
+                || !e.verdict.as_ref().is_some_and(|v| {
+                    crate::notify::feishu::feedback_targets(v)
+                        .iter()
+                        .any(|f| f.identity() == issue)
+                })
+            {
+                return Err(stale());
+            }
+            // Same button on the same card is one event, even if the
+            // transport delivers it twice. No card action can approve a hint.
+            let actor = crate::review_task::digest(serde_json::to_vec(&(
+                &ids.open_id,
+                &ids.union_id,
+                &ids.user_id,
+            ))?);
+            let id = crate::review_task::digest(serde_json::to_vec(&(
+                &self.account,
+                &ids.message_id,
+                run,
+                issue,
+                label,
+                &actor,
+            ))?);
+            let request = crate::feedback::FeedbackRequest {
+                account: self.account.clone(),
+                key,
+                head: sha,
+                run: run.into(),
+                issue: issue.into(),
+                prev: String::new(),
+                event: id[..32].into(),
+                action: label.into(),
+                note: String::new(),
+            };
+            let mut db = crate::db::connect(&self.db)?;
+            crate::feedback::record_from(
+                &mut db,
+                &request,
+                now(),
+                &format!("feishu:{}", &actor[..16]),
+            )
+            .map_err(|_| stale())?;
+            return Ok(None);
+        }
         let start = self.store().with(&key, |e| {
             if e.direct_busy {
                 return false; // double click: ignore
@@ -549,7 +789,8 @@ impl Daemon {
             let k = key.clone();
             thread::spawn(move || me.engine.direct_approve(&k, &sha));
         }
-        let e = self.store().get(&key).unwrap_or_default();
+        let mut e = self.store().get(&key).unwrap_or_default();
+        self.engine.prepare_notification(&mut e);
         Ok(self
             .engine
             .notifier
@@ -737,11 +978,12 @@ pub fn workspace(cfg: &Config, account: &str, forge: Arc<dyn Forge>) -> Workspac
 /// Background accounts retry on startup. A one-off review reports the error to its caller
 /// immediately and never publishes a heartbeat on behalf of the background process.
 pub fn build_engine(
-    cfg: Config,
+    mut cfg: Config,
     acc: &ForgeAccount,
     store: Store,
     retry_login: bool,
 ) -> Result<Engine> {
+    cfg.review.quality.retain(|q| q.account == acc.id);
     let forge: Arc<dyn Forge> = crate::forge::make(acc, &cfg)?;
     // The network may be down when the app starts (boot, resume, flaky link): keep trying instead of exiting.
     let mut delay = 10;

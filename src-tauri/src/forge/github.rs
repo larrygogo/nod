@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::github_auth::{Hosts, Session, SIGNIN_REQUIRED};
 use super::http::{basic, enc};
 use super::registry::Builtin;
-use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Remote};
+use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Rejection, Remote, ReviewReceipt};
 use crate::plugins::form::{f, p, Plugin, L};
 use crate::util::now;
 
@@ -23,6 +23,45 @@ pub struct Gh {
 
 /// What a `rate limit` error says first, so the daemon and the window can tell it from a real failure.
 pub const RATE_LIMITED: &str = "GitHub rate limit";
+
+fn review_rejection(text: &str) -> Rejection {
+    let data: Value = serde_json::from_str(text).unwrap_or_default();
+    let classify = |v: &Value| {
+        let message = v
+            .as_str()
+            .or_else(|| v["message"].as_str())
+            .unwrap_or_default();
+        if matches!(
+            message,
+            "Can not approve your own pull request" | "Cannot approve your own pull request"
+        ) {
+            Rejection::Approval
+        } else if matches!(
+            message,
+            "Pull request review thread line must be part of the diff"
+                | "Line must be part of the diff"
+                | "Position is invalid"
+        ) || (v["code"] == "invalid"
+            && matches!(
+                v["field"].as_str(),
+                Some("line" | "position" | "comments.line" | "comments.position")
+            ))
+        {
+            Rejection::InlineLocation
+        } else {
+            Rejection::Other
+        }
+    };
+    let Some(errors) = data["errors"].as_array().filter(|a| !a.is_empty()) else {
+        return classify(&data);
+    };
+    let kind = classify(&errors[0]);
+    if errors.iter().all(|e| classify(e) == kind) {
+        kind
+    } else {
+        Rejection::Other
+    }
+}
 
 /// How often the full "review requested from me" search runs anyway; between those, a changed notification inbox
 /// (a review request among the changes) is what starts one. The search API is the most tightly limited part of
@@ -167,15 +206,22 @@ impl Gh {
         etag: Option<&str>,
     ) -> Result<ureq::Response> {
         let shared = self.shared();
+        let refused = |message: String| {
+            if method == "POST" && url.ends_with("/reviews") {
+                anyhow!(Rejection::RetryLater).context(message)
+            } else {
+                anyhow!(message)
+            }
+        };
         let until = shared.paused.lock().unwrap_or_else(|e| e.into_inner()).0;
         if now() < until {
-            bail!(
+            return Err(refused(format!(
                 "{RATE_LIMITED}: paused until {} (GitHub asked Nod to slow down)",
                 crate::util::clock(until)
-            );
+            )));
         }
         for attempt in 0..2 {
-            let token = self.token()?;
+            let token = self.token().map_err(|e| refused(format!("{e:#}")))?;
             let mut req = ureq::request(method, url)
                 .timeout(Duration::from_secs(120))
                 .set("Accept", "application/vnd.github+json")
@@ -195,11 +241,11 @@ impl Gh {
                     return Ok(resp);
                 }
                 Err(ureq::Error::Status(401, _)) if self.pat.is_some() => {
-                    bail!("GitHub rejected the personal access token (HTTP 401); check it on the GitHub plugin page")
+                    return Err(refused("GitHub rejected the personal access token (HTTP 401); check it on the GitHub plugin page".into()));
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => self.session.invalidate(),
                 Err(ureq::Error::Status(401, _)) => {
-                    bail!("{SIGNIN_REQUIRED}: GitHub no longer accepts the sign-in; sign in again in Nod")
+                    return Err(refused(format!("{SIGNIN_REQUIRED}: GitHub no longer accepts the sign-in; sign in again in Nod")));
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let header = |n: &str| resp.header(n).map(str::to_string);
@@ -209,6 +255,13 @@ impl Gh {
                         header("X-RateLimit-Reset"),
                     );
                     let text = resp.into_string().unwrap_or_default();
+                    if method == "POST" && url.ends_with("/reviews") && code == 422 {
+                        return Err(anyhow!(review_rejection(&text)).context(format!(
+                            "POST {}: HTTP 422: {}",
+                            path_of(url),
+                            crate::util::truncate(text.trim(), 300)
+                        )));
+                    }
                     if code == 429 || (code == 403 && text.to_lowercase().contains("rate limit")) {
                         let at = now();
                         let mut p = shared.paused.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,12 +277,12 @@ impl Gh {
                             .ok()
                             .and_then(|v| v["message"].as_str().map(str::to_string))
                             .unwrap_or(text);
-                        bail!(
+                        return Err(refused(format!(
                             "{RATE_LIMITED}: paused until {} ({method} {}: HTTP {code}: {})",
                             crate::util::clock(at + secs),
                             path_of(url),
                             crate::util::truncate(said.trim(), 160)
-                        )
+                        )));
                     }
                     let hint = if text.contains("OAuth App access restrictions") {
                         " (this organization restricts third-party apps: request access for Nod under GitHub → Settings → Applications → Authorized OAuth Apps → Nod, and an owner approves it)"
@@ -238,11 +291,16 @@ impl Gh {
                     } else {
                         ""
                     };
-                    bail!(
+                    let message = format!(
                         "{method} {}: HTTP {code}: {}{hint}",
                         path_of(url),
                         crate::util::truncate(text.trim(), 300)
-                    )
+                    );
+                    return Err(if matches!(code, 400 | 403 | 404 | 409 | 413) {
+                        refused(message)
+                    } else {
+                        anyhow!(message)
+                    });
                 }
                 Err(e) => bail!("{method} {}: {e}", path_of(url)),
             }
@@ -723,10 +781,49 @@ impl Forge for Gh {
             &format!("repos/{}/pulls/{}/reviews", pr.repo, pr.number),
             Some(review),
         )?;
+        anyhow::ensure!(
+            v["commit_id"].as_str().is_none_or(|head| head == pr.head),
+            "GitHub returned a different review commit"
+        );
+        if let Some(state) = v["state"].as_str() {
+            anyhow::ensure!(
+                matches!(
+                    (state, review["event"].as_str()),
+                    ("APPROVED", Some("APPROVE")) | ("COMMENTED", Some("COMMENT"))
+                ),
+                "GitHub returned an unexpected review state"
+            );
+        }
         let id = v["id"]
             .as_u64()
+            .filter(|id| *id != 0)
             .ok_or_else(|| anyhow!("GitHub did not return a review id"))?;
         Ok((s(&v, "html_url"), id))
+    }
+
+    fn review_endpoint(&self) -> Option<&str> {
+        Some(&self.hosts().api)
+    }
+
+    fn lookup_review(&self, pr: &Pr, me: &str, marker: &str) -> Result<Option<ReviewReceipt>> {
+        let path = self.url(&format!("repos/{}/pulls/{}/reviews?", pr.repo, pr.number));
+        let mut next = Some(format!("{path}per_page=100"));
+        let mut found = None;
+        for _ in 0..50 {
+            let Some(url) = next.take() else { break };
+            anyhow::ensure!(url.starts_with(&path), "unexpected review pagination URL");
+            let page = self.page(&url)?;
+            next = page.link;
+            ReviewReceipt::match_page(
+                &mut found,
+                page.v.as_array().context("invalid GitHub review list")?,
+                pr,
+                me,
+                marker,
+            )?;
+        }
+        anyhow::ensure!(next.is_none(), "incomplete GitHub review history");
+        Ok(found)
     }
 
     fn list_reviews(&self, pr: &Pr) -> Result<Vec<(u64, String)>> {
@@ -1191,6 +1288,122 @@ mod tests {
         assert!(writes[1..]
             .iter()
             .all(|r| r.method == "PATCH" && r.path.ends_with("/10")));
+    }
+
+    #[test]
+    fn delivery_lookup_checks_actor_commit_and_marker_across_pages() {
+        let marker = "<!-- nod-review v1 id=abc -->";
+        let row = |login: &str, head: &str, id: u64| {
+            json!({
+                "id":id,"user":{"login":login},"commit_id":head,"state":"APPROVED",
+                "body":format!("ok\r\n\r\n{marker}"),"html_url":format!("https://github.com/o/r/pull/3#pullrequestreview-{id}")
+            })
+        };
+        let f = fake::serve_with(vec![
+            (
+                "GET /repos/o/r/pulls/3/reviews?per_page=100",
+                200,
+                json!([row("copycat", "f00d", 1)]).to_string(),
+                vec![(
+                    "Link",
+                    "<{base}/repos/o/r/pulls/3/reviews?page=2>; rel=\"next\"",
+                )],
+            ),
+            (
+                "GET /repos/o/r/pulls/3/reviews?page=2",
+                200,
+                json!([row("me", "old", 2)]).to_string(),
+                vec![(
+                    "Link",
+                    "<{base}/repos/o/r/pulls/3/reviews?page=3>; rel=\"next\"",
+                )],
+            ),
+            (
+                "GET /repos/o/r/pulls/3/reviews?page=3",
+                200,
+                json!([row("Me", "f00d", 3)]).to_string(),
+                vec![],
+            ),
+        ]);
+        let g = gh(&f, "delivery-three-pages");
+        let found = g.lookup_review(&pr(), "me", marker).unwrap().unwrap();
+        assert_eq!(found.id, 3);
+        assert_eq!(found.event, "APPROVE");
+        assert_eq!(f.seen.lock().unwrap().len(), 3);
+        assert!(g
+            .lookup_review(&pr(), "me", "other marker")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delivery_lookup_rejects_incomplete_or_ambiguous_history() {
+        let row = json!({"id":1,"user":{"login":"me"},"commit_id":"f00d","state":"COMMENTED",
+            "body":"ok\nmarker","html_url":"https://example.invalid/1"});
+        for (i, data, headers) in [
+            (1, json!([row, row]), vec![]),
+            (
+                2,
+                json!([row]),
+                vec![(
+                    "Link",
+                    "<{base}/repos/o/r/pulls/3/reviews?page=2>; rel=\"next\"",
+                )],
+            ),
+            (
+                3,
+                json!([row]),
+                vec![(
+                    "Link",
+                    "<{base}/repos/o/r/pulls/4/reviews?page=2>; rel=\"next\"",
+                )],
+            ),
+        ] {
+            let f = fake::serve_with(vec![(
+                "GET /repos/o/r/pulls/3/reviews?per_page=100",
+                200,
+                data.to_string(),
+                headers,
+            )]);
+            let g = gh(&f, &format!("delivery-bad-{i}"));
+            assert!(g.lookup_review(&pr(), "me", "marker").is_err());
+            if i == 3 {
+                assert_eq!(f.seen.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_classifies_only_known_validation_errors() {
+        for (i, error, kind) in [
+            (
+                1,
+                json!({"errors":[{"field":"line","code":"invalid"}]}),
+                Rejection::InlineLocation,
+            ),
+            (
+                2,
+                json!({"errors":["Can not approve your own pull request"]}),
+                Rejection::Approval,
+            ),
+            (3, json!({"message":"Validation failed"}), Rejection::Other),
+            (
+                4,
+                json!({"errors":["Position is invalid", "unknown"]}),
+                Rejection::Other,
+            ),
+        ] {
+            let f = fake::serve(vec![(
+                "POST /repos/o/r/pulls/3/reviews",
+                422,
+                error.to_string(),
+            )]);
+            let g = gh(&f, &format!("delivery-422-{i}"));
+            let err = g
+                .post_review(&pr(), &json!({"event":"APPROVE"}))
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<Rejection>(), Some(&kind));
+        }
     }
 
     #[test]

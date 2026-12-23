@@ -76,7 +76,7 @@ pub fn tools(lang: &str) -> &'static str {
 }
 
 /// The command line (without the prompt, which goes to stdin).
-pub fn args(cfg: &Config, exe: &str, wt: &Path, schema: &Path, out: &Path) -> Vec<String> {
+pub fn args(cfg: &Config, exe: &str, wt: &Path, schema: Option<&Path>, out: &Path) -> Vec<String> {
     let mut a: Vec<String> = vec![
         exe.into(),
         "exec".into(),
@@ -88,17 +88,28 @@ pub fn args(cfg: &Config, exe: &str, wt: &Path, schema: &Path, out: &Path) -> Ve
         "never".into(),
         "--cd".into(),
         wt.to_string_lossy().into(),
-        "--output-schema".into(),
-        schema.to_string_lossy().into(),
         "--output-last-message".into(),
         out.to_string_lossy().into(),
     ];
+    if let Some(schema) = schema {
+        a.push("--output-schema".into());
+        a.push(schema.to_string_lossy().into());
+    }
     if !cfg.review.codex.model.is_empty() {
         a.push("--model".into());
         a.push(cfg.review.codex.model.clone());
     }
     a.push("-".into());
     a
+}
+
+pub(super) fn env() -> std::collections::HashMap<String, String> {
+    safe_env(&[
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_HOME",
+        "OPENAI_BASE_URL",
+    ])
 }
 
 impl Engine for Codex {
@@ -119,20 +130,15 @@ impl Engine for Codex {
         let out = ctx.join("verdict.json");
         fs::write(&schema, SCHEMA)?;
         let _ = fs::remove_file(&out);
-        let input = super::coverage::FileReview::prepare(ctx, cfg.language == "en")?;
+        let input = super::coverage::FileReview::prepare_for(ctx, cfg)?;
         let prompt = format!(
             "{}\n\n{}",
             build_prompt(cfg, pr, ctx, discussion, platform, tools(&cfg.language)),
             json_only(&cfg.language)
         );
-        let a = args(cfg, &exe, wt, &schema, &out);
+        let a = args(cfg, &exe, wt, Some(&schema), &out);
         let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-        let env = safe_env(&[
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "CODEX_HOME",
-            "OPENAI_BASE_URL",
-        ]);
+        let env = env();
         let start = Instant::now();
         let key = pr.tracking_key();
         let o = run_raw(
@@ -140,7 +146,8 @@ impl Engine for Codex {
             RunOpts {
                 cwd: Some(wt),
                 stdin: Some(&prompt),
-                timeout: Duration::from_secs_f64(cfg.review.timeout_min * 60.0),
+                timeout: cfg
+                    .reserve_request(Duration::from_secs_f64(cfg.review.timeout_min * 60.0))?,
                 env: Some(&env),
                 track: Some(&key),
             },
@@ -170,7 +177,7 @@ impl Engine for Codex {
         v.meta.duration_s = start.elapsed().as_secs();
         v.meta.model = cfg.review.codex.model.clone();
         v.meta.engine = "codex".into();
-        input.verify(&mut v)?;
+        input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
 }
@@ -187,7 +194,7 @@ mod tests {
             &cfg,
             "codex",
             Path::new("/w"),
-            Path::new("/c/s.json"),
+            Some(Path::new("/c/s.json")),
             Path::new("/c/o.json"),
         );
         let s = a.join(" ");

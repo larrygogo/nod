@@ -5,6 +5,21 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Linked review for two or three PRs on one account. Preview revisions, compare field types and rollout order locally, and review the group again after changes. Automatic delivery is limited to comments.
+- Optional versioned acceptance criteria, repository standards and six built-in checks with local observation, formal and required modes. Reviewers can record feedback, approve time-limited hints and opt into Feishu feedback buttons per repository.
+- Choose Single agent, Smart or Multi-agent per repository. An enabled API lead can plan scoped reviews, request follow-ups and summarize evidence. Task details show model calls and progress. Two independent full reviews are available in all modes.
+- Optional caller checks for Rust, Go, Python and JS/TS. Targeted rechecks can now examine removed guards or use an independent model. All new checks are opt-in.
+- Resume interrupted reviews against the original deadline and request budget. The review detail shows usage. Set `review.max_requests` to limit model API requests, CLI launches and plugin review calls per run. The default is unlimited.
+- In Plugins, use **Test** beside a model to send it a short request with your current settings. The row shows the elapsed time and any error, even for models with zero weight. No PR is needed.
+- Track delivery receipts and recover partial or uncertain reviews. Review details show pending actions.
+
+### Fixed
+
+- Stream Chat Completions reviews and rechecks to reduce gateway timeouts during long reasoning. Nod still accepts JSON replies and falls back when an endpoint rejects streaming.
+- Keep failed and incomplete reviews in the offline benchmark and separate holdout cases from tuning data.
+
 ## [0.1.14] - 2026-12-21
 
 ### Added

@@ -9,6 +9,18 @@ In Nod, go to *Plugins → Code hosts → Add account*, pick the platform, enter
 Gitea), and click *Self-test*. Connect as many accounts as you like, e.g. your company's Gitee and your personal
 GitHub.
 
+## Recovering submitted reviews
+
+On GitHub, Gitea and Forgejo, Nod adds a random marker in an HTML comment to the review body. Before sending a review, Nod saves a local delivery record. If the reply is lost, Nod checks the account, pull request, commit, marker and review state. Reviewing the same revision again does not automatically repeat a confirmed submission of the same kind. Early comments while CI runs and the final decision have separate records.
+
+If Nod reports unconfirmed delivery, check the review history on the host. Some instances remove markers, omit commit IDs or restrict access to reviews. Nod stops resending when it cannot verify the outcome. For recognized GitHub line errors, Nod moves inline findings into the review body. When GitHub explicitly rejects approval, an automatic review can fall back to a comment. Nod records the comment as the outcome.
+
+GitLab and Gitee accept approvals, inline comments and summaries in separate requests. Nod saves a receipt for each one. If the host accepts the approval and explicitly rejects the summary, Nod retries only the summary after restart. After a timeout or server error, Nod looks for a matching comment by the same account with the original commit and hidden marker. An empty list leaves the request unconfirmed. It never triggers a resend by itself.
+
+If the review history shows “Approved, some comments or the summary are unconfirmed”, the approval is already in effect. Check the host for missing comments. Nod stops completing the original review if the commit, target branch, merge base or review text changes. On GitLab, Nod only attempts to withdraw approvals it can identify as its own. Gitee requires a repository administrator to reset approvals.
+
+When automatic checks stop, open the PR in Reviews and check the commit ID. **Recheck and resume** checks receipts and eligibility again and may submit a known missing comment or approval. If you have already handled the issue on the host, choose **Mark as handled**. This stops retries for that delivery, keeps existing receipts and leaves the host unchanged. Unconfirmed requests remain unconfirmed.
+
 ## GitLab.com and self-managed GitLab
 
 1. Create a [personal access token](https://docs.gitlab.com/user/profile/personal_access_tokens/) with the **api** scope and an expiration date. This scope lets Nod fetch code, comment and approve merge requests as you.

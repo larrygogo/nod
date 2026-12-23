@@ -6,6 +6,8 @@ import { isApproved, isOpen, needsYou } from "../derive";
 /** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
  *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
 export function needWhy(r: Row): { text: string; hint: string } {
+  if (r.disputed) return { text: t("ov.disputed"), hint: t("ov.disputed_hint") };
+  if (r.manual_review) return { text: t("ov.manual_review"), hint: t("ov.disputed_hint") };
   if (r.status === "failed") return { text: t("ov.need_failed"), hint: t("ov.need_failed_hint") };
   if (r.earlier_approved) return { text: t("ov.need_stale"), hint: t("ov.need_stale_hint") + " " + r.reasons.join("；") };
   return {
@@ -16,6 +18,10 @@ export function needWhy(r: Row): { text: string; hint: string } {
 
 /** Nod's review result. The PR's own state (merged, closed) is shown apart, by prState. */
 export function statusLabel(r: Row): string {
+  if (r.disputed) return t("ov.disputed");
+  if (r.manual_review) return t("ov.manual_review");
+  if (r.linked && r.status === "reviewed" && r.linked.state === "reviewing") return t("link.waiting_peers");
+  if (r.linked && r.status === "stale") return t("link.held");
   if (r.status === "retry" && r.wait_until > 0) return t(r.wait_signin ? "st.waiting_signin" : "st.waiting");
   // approved by you after Nod held back: say so, or its reasons below read like Nod approved despite them
   const k = (r.status === "posted" || r.status === "closed") && r.direct ? "st.direct_approved"
@@ -36,7 +42,7 @@ export function tone(r: Row): string {
   if (isApproved(r)) return "good";
   // Once a PR is merged or closed it no longer needs attention: demote warning/error accents to calm neutral/merged.
   if (!isOpen(r)) return r.pr_state === "merged" ? "merged" : "muted";
-  if (r.status === "failed") return "bad";
+  if (r.status === "failed") return r.disputed || r.manual_review ? "warn" : "bad";
   if (r.status === "retry" && r.wait_until > 0) return "warn";
   if (["queued", "reviewing", "awaiting_ci", "retry"].includes(r.status)) return "busy";
   if (r.event === "COMMENT") return "warn";
@@ -83,17 +89,18 @@ export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => voi
   const needs = needsYou(r);
   const loud = needs || tn === "warn" || tn === "bad";
   // in progress (reviewing, waiting for CI, queued) says which, in words: a turning ring alone does not tell them apart
-  const right = !loud ? (tn === "busy" ? { text: rowStatusLabel(r), tone: "busy" } : null)
+  const right = !loud ? (tn === "busy" || tn === "good" || doneUnapproved ? { text: rowStatusLabel(r), tone: tn } : null)
     : r.earlier_approved && needs ? { text: needWhy(r).text, tone: "warn" }
     : f && f.tone && r.status !== "failed" ? { text: f.short, tone: f.tone }
     : { text: rowStatusLabel(r), tone: tn === "bad" ? "bad" : "warn" };
   const tip = [needs ? needWhy(r).hint : rowStatusLabel(r), f?.text, pr && !doneUnapproved ? pr.text : ""].filter(Boolean).join(" · ");
   return (
-    <button class={`review-row${selected ? " selected" : ""}${doneUnapproved ? " settled" : ""}`} onClick={onClick} title={tip}>
+    <button class={`review-row${selected ? " selected" : ""}${doneUnapproved ? " settled" : ""}`} aria-current={selected}
+      onClick={onClick} title={`${r.title} · ${r.author} · ${ago(r.at)} · ${tip}`}>
       <span class={`state-dot ${needs && tn === "good" ? "warn" : tn}`} aria-label={rowStatusLabel(r)} />
       <span class="grow">
         <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis"><Key k={r.key} /> · {r.author}{pr && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
+        <span class="row-sub ellipsis"><Key k={r.key} /> · {r.author}{pr && !doneUnapproved && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
       </span>
       <span class="row-right">
         {right ? <span class={`state-label ${right.tone}`}>{right.text}</span> : <span class="row-time">{ago(r.at)}</span>}

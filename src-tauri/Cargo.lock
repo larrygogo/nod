@@ -2559,6 +2559,7 @@ dependencies = [
  "ts-rs",
  "tungstenite",
  "ureq",
+ "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
 ]

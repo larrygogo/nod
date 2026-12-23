@@ -9,6 +9,7 @@
 //! counts a file as seen when the diffs delivered cover all of it ([`covered`]). Reading the current file is not
 //! seeing the change.
 
+use super::coverage::pages;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -291,30 +292,14 @@ pub fn result_max(budget: usize) -> usize {
     (budget / 5).clamp(2 * 1024, RESULT_MAX)
 }
 
-/// The changed files whose whole diff is covered by `ranges` ((path, start, end) in bytes, from `get_diff`).
+/// Count only complete patches delivered within this attempt.
 pub fn covered(files: &[FileDiff], ranges: &[(String, usize, usize)]) -> BTreeSet<String> {
-    let mut by: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
-    for (p, s, e) in ranges {
-        by.entry(p.as_str()).or_default().push((*s, *e));
-    }
-    let mut out = BTreeSet::new();
-    for f in files {
-        let Some(r) = by.get_mut(f.path.as_str()) else {
-            continue;
-        };
-        r.sort();
-        let mut reach = 0;
-        for &(s, e) in r.iter() {
-            if s > reach {
-                break;
-            }
-            reach = reach.max(e);
-        }
-        if reach >= f.text.len() {
-            out.insert(f.path.clone());
-        }
-    }
-    out
+    let delivered = super::coverage::Intervals::from_ranges(ranges);
+    files
+        .iter()
+        .filter(|f| !f.text.is_empty() && delivered.gaps(&f.path, f.text.len()).is_empty())
+        .map(|f| f.path.clone())
+        .collect()
 }
 
 /// Cut `s` to at most `max` bytes at a character boundary, saying so.
@@ -329,33 +314,6 @@ fn cap(mut s: String, max: usize) -> String {
     s.truncate(end);
     s.push_str("\n[output cut: too long. Ask for a narrower range.]");
     s
-}
-
-/// The pages of one diff, each at most `size` bytes: cut at line ends, and a longer line is cut into pieces of its
-/// own (at character boundaries), so no page is ever shortened on the way to the model.
-fn pages(text: &str, size: usize) -> Vec<&str> {
-    let mut out = vec![];
-    let mut start = 0;
-    let mut end = 0;
-    for l in text.split_inclusive('\n') {
-        if end > start && end - start + l.len() > size {
-            out.push(&text[start..end]);
-            start = end;
-        }
-        end += l.len();
-        while end - start > size {
-            let mut cut = start + size;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.push(&text[start..cut]);
-            start = cut;
-        }
-    }
-    if end > start || out.is_empty() {
-        out.push(&text[start..end]);
-    }
-    out
 }
 
 fn binary(head: &[u8]) -> bool {

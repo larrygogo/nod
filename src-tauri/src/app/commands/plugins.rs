@@ -1,4 +1,4 @@
-//! Plugin checks: the tools on this machine, each plugin's self-test, engines' model lists, a test notification.
+//! Plugin checks, model lists, manual model calls and test notifications.
 
 use crate::{doctor, osnotify};
 use serde_json::Value;
@@ -32,11 +32,28 @@ pub(crate) async fn engine_models(
     engine: String,
     clear: Option<Vec<String>>,
 ) -> Result<crate::reviewer::models::Listed, String> {
-    let mut c = from_window(cfg, &clear.unwrap_or_default())?;
-    crate::vault::hydrate(&mut c);
+    // from_window has already restored only the keys allowed for this
+    // destination. Do not refill a cleared or moved key for discovery.
+    let c = from_window(cfg, &clear.unwrap_or_default())?;
     tauri::async_runtime::spawn_blocking(move || crate::reviewer::models::refresh(&c, &engine))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Test only the selected row, using the same unsaved settings and secret bindings as a plugin check.
+#[tauri::command]
+pub(crate) async fn test_model(
+    cfg: Value,
+    engine: String,
+    model: String,
+    clear: Option<Vec<String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = from_window(cfg, &clear.unwrap_or_default())?;
+        crate::reviewer::probe::test_model(&c, &engine, &model).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Check one plugin: a code-host account (`account` = its id in `cfg.forges`, or the implicit GitHub account) or a

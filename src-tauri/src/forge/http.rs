@@ -5,6 +5,18 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
+/// Keep the actual status separate from untrusted text in an error response.
+#[derive(Debug)]
+pub(crate) struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 /// Where the token goes.
 enum Auth {
     /// A request header (name, value), e.g. Gitea's `Authorization: token …`.
@@ -66,10 +78,10 @@ impl Api {
             Ok(resp) => Ok(resp),
             Err(ureq::Error::Status(code, resp)) => {
                 let body = resp.into_string().unwrap_or_default();
-                Err(anyhow!(
+                Err(anyhow!(HttpStatus(code)).context(format!(
                     "{method} {path}: HTTP {code}: {}",
                     crate::util::truncate(&self.redact(body.trim()), 300)
-                ))
+                )))
             }
             // transport errors quote the URL, which carries a query-parameter token: never show it
             Err(e) => Err(anyhow!("{method} {path}: {}", self.redact(&e.to_string()))),
@@ -213,7 +225,13 @@ pub mod fake {
         let url = format!("http://{}", listener.local_addr().unwrap());
         // a route listed more than once answers in that order, then keeps giving its last answer
         let mut routes: HashMap<String, Vec<(u16, String, String)>> = HashMap::new();
-        for (k, s, b, h) in routes_in {
+        for (k, s, b, mut h) in routes_in {
+            if !h
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                h.push(("Content-Type", "application/json"));
+            }
             let extra: String = h
                 .iter()
                 .map(|(n, v)| format!("{n}: {}\r\n", v.replace("{base}", &url)))
@@ -273,7 +291,7 @@ pub mod fake {
                 };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    "HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{resp}",
                     resp.len()
                 );
             }

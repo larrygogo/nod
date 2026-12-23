@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from score import CASES, report
+from score import SUITES, report
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +28,7 @@ def build_driver():
     raise RuntimeError("Nod benchmark binary missing")
 
 
-def prepare(directory, case):
+def prepare(directory, case, cases):
     remote = directory / "source.git"
     if not remote.exists():
         git("init", "--quiet", "--bare", "-b", "main", str(remote))
@@ -38,7 +38,7 @@ def prepare(directory, case):
     git("update-ref", "refs/heads/main", base, cwd=remote)
     git("update-ref", f"refs/pull/{number}/head", head, cwd=remote)
     # Reuse the initial PR description after fixes. Only the snapshot reaches the reviewer.
-    initial = CASES[case["previous"]] if "previous" in case else case
+    initial = cases[case["previous"]] if "previous" in case else case
     first = initial["head"]
     title = initial.get("title") or git("show", "-s", "--format=%s", first)
     body = initial.get("body") or git("show", "-s", "--format=%b", first).split("Co-Authored-By:")[0]
@@ -95,22 +95,29 @@ def measure(driver, directory, debug=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--debug", action="store_true", help="Include structured review diagnostics in each live result")
-    parser.add_argument("--pr", type=int, action="append",
-                        choices=sorted({c["number"] for c in CASES.values()}))
+    parser.add_argument("--suite", choices=SUITES, default="dev")
+    parser.add_argument("--pr", type=int, action="append")
     parser.add_argument("--live", type=Path, metavar="NEW_JSON",
                         help="Use the configured API model and save observations")
     args = parser.parse_args()
-    selected = {k: c for k, c in CASES.items() if not args.pr or c["number"] in args.pr}
+    cases = SUITES[args.suite]
+    if set(args.pr or []) - {c["number"] for c in cases.values()}:
+        parser.error("PR outside the selected suite")
+    selected = {k: c for k, c in cases.items() if not args.pr or c["number"] in args.pr}
     for name, case in selected.items():
         if git("merge-base", case["base"], case["head"]) != case["base"]:
             raise ValueError(f"Bad base for {name}")
-    print(f"Verified {len(selected)} snapshots", flush=True)
+    print(f"Verified {len(selected)} {args.suite} snapshots", flush=True)
     if not args.live:
         return
     if args.live.exists():
         parser.error("Choose a new output file")
     driver = build_driver()
-    run = {"memory": "private" if os.name == "nt" else "rss", "selected": list(selected), "results": {}}
+    run = {"suite": args.suite, "memory": "private" if os.name == "nt" else "rss",
+           "selected": list(selected), "results": {}}
+    # Freeze the denominator even if the first driver process exits without a result.
+    with args.live.open("x", encoding="utf-8") as output:
+        json.dump(run, output, indent=2)
     with tempfile.TemporaryDirectory(prefix="nod-review-") as temp:
         for name, case in selected.items():
             prior = case.get("previous")
@@ -118,7 +125,7 @@ def main():
                 continue
             directory = Path(temp) / str(case["number"])
             directory.mkdir(exist_ok=True)
-            prepare(directory, case)
+            prepare(directory, case, cases)
             print(f"Reviewing {name}", flush=True)
             run["results"][name] = measure(driver, directory, args.debug)
             args.live.write_text(json.dumps(run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

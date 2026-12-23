@@ -124,6 +124,9 @@ pub fn review_snapshot() -> Result<()> {
     ensure!(entry.sha == pr.head && round.sha == pr.head);
     let record = json!({
         "head": round.sha, "status": entry.status, "event": entry.event,
+        "complete": !round.unable && !entry.coverage_blocked && round.error.is_none(),
+        "partial_usage": round.partial_usage, "merge_base": round.merge_base,
+        "cost_usd": entry.verdict.as_ref().and_then(|v| v.meta.cost_usd),
         "seconds": seconds, "model": round.model, "since": round.since,
         "findings": round.findings, "summary": round.summary, "resolved": round.resolved,
         "input_tokens": round.input_tokens, "output_tokens": round.output_tokens,

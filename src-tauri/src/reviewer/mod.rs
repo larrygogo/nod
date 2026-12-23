@@ -9,15 +9,22 @@ pub mod api;
 pub mod api_anthropic;
 pub mod api_google;
 pub mod api_responses;
+mod api_stream;
 pub mod api_tools;
+mod callers;
 pub mod claude;
 pub mod codex;
 mod coverage;
+pub(crate) mod independent;
 pub(crate) use crate::review::CoverageFailure;
+pub(crate) use coverage::load as load_patch;
+pub(crate) use coverage::patch_manifest;
+pub(crate) use coverage::MANIFEST;
 pub mod draw;
 pub mod external;
 pub mod kimi;
 pub mod models;
+pub mod probe;
 mod recheck;
 pub mod registry;
 
@@ -475,7 +482,7 @@ pub fn with_failover(
     started: &dyn Fn(&str, &str),
     run: impl Fn(&Pick) -> Result<Verdict>,
 ) -> Result<Verdict> {
-    crate::util::clear_aborted(key);
+    let _scope = crate::util::track_in_process(key);
     if order.is_empty() {
         bail!("no review engine is switched on");
     }
@@ -483,8 +490,15 @@ pub fn with_failover(
     let mut coverage_failed = false;
     for (i, p) in order.iter().enumerate() {
         let name = &p.engine;
+        if crate::util::stop_requested(key) {
+            bail!("the review was stopped");
+        }
         started(name, &p.model);
+        if crate::util::stop_requested(key) {
+            bail!("the review was stopped");
+        }
         let err = match run(p) {
+            Ok(_) if crate::util::stop_requested(key) => bail!("the review was stopped"),
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
@@ -506,7 +520,7 @@ pub fn with_failover(
         } else {
             format!("{label}: {err:#}")
         });
-        if crate::util::take_aborted(key) {
+        if crate::util::stop_requested(key) {
             break;
         }
         if let Some(next) = order.get(i + 1) {
@@ -717,23 +731,72 @@ impl Reviewer for Router {
             coverage::mark_opaque(&mut verdict, opaque, cfg.language == "en");
             return Ok(verdict);
         }
-        let plan = cfg
-            .review
-            .targeted_recheck
-            .then(|| recheck::Plan::select(files, ctx, wt));
-        let order = draw::review_order(cfg, &pr.repo, &self.me);
+        let audit = callers::Audit::prepare(cfg, wt, &files, &pr.tracking_key());
+        let followup = cfg.review.followup();
+        let independent = followup == crate::config::Followup::OtherTargeted;
+        let dual = followup == crate::config::Followup::DualFull;
+        let plan = (!dual && followup != crate::config::Followup::Off)
+            .then(|| recheck::Plan::build(files, ctx, wt, cfg));
+        let mut order = draw::review_order(cfg, &pr.repo, &self.me);
+        if !order.is_empty() {
+            order.retain(|p| cfg.compatible_route(p));
+            if order.is_empty() {
+                bail!(crate::i18n::t(&cfg.language, "api.native_gemini"));
+            }
+        }
         with_failover(&pr.tracking_key(), &order, failed, started, |p| {
-            let c = registry::with_exact_model(cfg, &p.engine, &p.model);
+            // A previous attempt (possibly a sibling) may have rejected
+            // this protocol since the draw. Do not charge another request.
+            if !cfg.compatible_route(p) {
+                bail!(crate::i18n::t(&cfg.language, "api.native_gemini"));
+            }
+            let mut c = registry::with_exact_model(cfg, &p.engine, &p.model);
+            if independent || dual || !audit.windows.is_empty() {
+                c.inputs = Some(audit.inputs());
+            }
+            if let Some(task) = &c.task {
+                task.select_engine(&p.engine, &p.model)?;
+                c.review.timeout_min = c
+                    .review
+                    .timeout_min
+                    .min(task.remaining()?.as_secs_f64() / 60.);
+            }
             let engine = engine_named(&c, &p.engine)?;
             let start = std::time::Instant::now();
             let mut v = engine.ask(&c, pr, wt, ctx, discussion, self.platform)?;
+            if dual {
+                v.meta.actual_models = independent::ids(&c)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+            }
+            audit.finish(&c, &mut v);
             if let Some(plan) = &plan {
-                if crate::util::was_aborted(&pr.tracking_key()) {
+                if crate::util::stop_requested(&pr.tracking_key()) {
                     bail!("the review was stopped");
                 }
                 plan.run(&c, pr, ctx, start, &mut v, |limited, dir| {
+                    if independent {
+                        return independent::Verifier {
+                            primary: &c,
+                            pick: p,
+                            order: &order,
+                            pr,
+                            wt,
+                            discussion,
+                            platform: self.platform,
+                        }
+                        .ask(limited, dir);
+                    }
                     engine.ask(limited, pr, wt, dir, discussion, self.platform)
                 })?;
+            }
+            v.meta.required_policy = cfg.review.required_policy(&pr.repo, &self.me);
+            if cfg.review.required_checks(&pr.repo, &self.me)
+                && v.partial()
+                && !v.meta.has_coverage_gap()
+            {
+                v.meta.required_gaps.push(v.unable_reason.clone());
             }
             Ok(v)
         })
@@ -1243,6 +1306,18 @@ codex: broke"
         )
         .is_err());
         assert_eq!(*ran.borrow(), ["claude"]);
+        // A successful result delivered after cancellation is also stale.
+        assert!(with_failover(
+            "late-verdict",
+            &order(&["claude", "codex"]),
+            &mut vec![],
+            &|_, _| {},
+            |_| {
+                assert!(crate::util::abort("late-verdict"));
+                Ok(crate::review::tests::clean())
+            }
+        )
+        .is_err());
         // the next review of that PR is not held back by the old stop
         ran.borrow_mut().clear();
         assert!(with_failover(
