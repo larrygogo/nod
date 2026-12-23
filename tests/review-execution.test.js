@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { failureReasons, needsYou } from "../ui/derive";
-import { byAgent, byModel, checkRows, displaySummary, failedStage, failureKind, hasProcess, liveTasks, reviewHistory } from "../ui/review-execution";
+import { byAgent, byModel, checkRows, displaySummary, failedStage, failureKind, hasProcess, liveTasks, needsSecondModel, reviewHistory } from "../ui/review-execution";
 
 test("disputed evidence needs attention without inventing an engine outage", () => {
   const current = { status: "failed", pr_state: "open", engine: "api", disputed: true, at: 12, rounds: [] };
@@ -110,6 +110,12 @@ test("a failed review says why in plain words", () => {
     ["the API review did not finish within 25 minutes", "rv.fail_timeout"],
     ["something new", undefined],
   ]) expect(failureKind(error)).toBe(kind);
+});
+
+test("a missing second model is told apart from other manual checks", () => {
+  expect(needsSecondModel("双模型审查缺少第二个模型，本次只完成了一路审查。")).toBe(true);
+  expect(needsSecondModel("Dual-model review needs a second model. Only one full review ran.")).toBe(true);
+  expect(needsSecondModel("剩余时间不足，已跳过讨论复查。")).toBe(false);
 });
 
 test("checks list the unfinished one first and fold earlier attempts and the parent", () => {

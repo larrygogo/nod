@@ -10,7 +10,7 @@ import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { FindingFeedback } from "../components/finding-feedback";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
-import { checkRows, displaySummary, failedStage, failureKind, hasProcess, reviewHistory, taskKey } from "../review-execution";
+import { checkRows, displaySummary, failedStage, failureKind, hasProcess, needsSecondModel, reviewHistory, taskKey } from "../review-execution";
 import { ExecutionDetails, ReviewProgress, UnfinishedChecks, failureExplanation, taskName } from "../components/review-execution";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
@@ -725,7 +725,13 @@ export function Detail({ r }: { r: Row }) {
                 <Button small onClick={() => show("tasks", taskKey(issue.failed))}>{t("rv.inspect_task")}</Button>
                 {issue.failed.engine && issue.failed.state === "failed" && !r.native_gemini_required?.length && checkEngine}
               </div>
-            </> : r.manual_review ? <p class="run-failure">{r.error}</p> : r.retry_at > 0 ? <>
+            </> : r.manual_review ? <>
+              <p class="run-failure">{r.error}</p>
+              {needsSecondModel(r.error) && <div class="row-buttons">
+                <Button small onClick={() => go("plugins")}>{t("rv.enable_model")}</Button>
+                <Button small kind="quiet" onClick={() => go("settings")}>{t("rv.change_policy")}</Button>
+              </div>}
+            </> : r.retry_at > 0 ? <>
               <p>{failureExplanation(r.error)}</p>
               <p>{t("rv.resumes", { at: clock(r.retry_at) })}</p>
               <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>

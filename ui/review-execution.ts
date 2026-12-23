@@ -78,6 +78,10 @@ export function failureKind(error: string) {
   if (/PR target moved/i.test(error)) return "rv.fail_moved";
 }
 
+/** The policy asks for two models but only one could review. */
+export const needsSecondModel = (error: string) =>
+  /双模型审查缺少第二个模型|双模型全量审查需要两个|Dual-model review needs a second model|Two distinct enabled models/.test(error);
+
 export const unfinished = (job: ExecutionTask) => job.state !== "succeeded";
 export function failedStage(run: ExecutionView | null) {
   if (!run) return;

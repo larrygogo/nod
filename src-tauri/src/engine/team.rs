@@ -91,7 +91,11 @@ impl Pass<'_> {
         force_team: bool,
     ) -> Result<Verdict> {
         let mode = self.cfg.review.mode_for(&self.pr.repo, &self.engine.me);
-        let dual = self.cfg.review.followup() == Followup::DualFull;
+        let wanted = self.cfg.review.followup() == Followup::DualFull;
+        let order = self.order();
+        let pair = wanted.then(|| independent_pair(self.cfg, &order)).flatten();
+        // With no second model, still review once. The result stays local.
+        let dual = pair.is_some();
         let single = |errs: &mut Vec<Failed>| {
             self.engine.reviewer.ask(
                 self.cfg,
@@ -103,7 +107,7 @@ impl Pass<'_> {
                 started,
             )
         };
-        if mode == ReviewMode::Single && !dual {
+        if mode == ReviewMode::Single && !wanted {
             return single(failed);
         }
         let mut files = reviewer::load_patch(self.ctx).map_err(review::CoverageFailure::from)?;
@@ -142,8 +146,6 @@ impl Pass<'_> {
         let mut v = if !multi && !dual {
             single(failed)?
         } else {
-            let order = self.order();
-            let pair = dual.then(|| independent_pair(self.cfg, &order)).flatten();
             let session = Session {
                 reserved,
                 pass: self,
@@ -174,6 +176,17 @@ impl Pass<'_> {
                 .into(),
             });
         }
+        if wanted && !dual {
+            v.require_manual(
+                if en {
+                    "Dual-model review needs a second model. Only one full review ran. Enable another model or change the recheck policy, then review again."
+                } else {
+                    "双模型审查缺少第二个模型，本次只完成了一路审查。请启用另一个不同的模型，或更换复核策略，然后重新审查。"
+                }
+                .into(),
+            );
+            v.resolved.clear();
+        }
         Ok(v)
     }
 }
@@ -193,18 +206,6 @@ impl Session<'_> {
         let start = Instant::now();
         let cfg = self.pass.cfg;
         let limits = &cfg.review.orchestration;
-        if self.dual && self.lanes().is_none() {
-            let mut v = Verdict::default();
-            v.require_manual(
-                if self.en {
-                    "Two distinct enabled models with reported IDs are required."
-                } else {
-                    "双模型全量审查需要两个已启用且能返回实际身份的不同模型。"
-                }
-                .into(),
-            );
-            return Ok(v);
-        }
         ensure!(!self.order.is_empty(), "no enabled reviewers");
         let mut lead_usage = vec![];
         let mut fallback = None;

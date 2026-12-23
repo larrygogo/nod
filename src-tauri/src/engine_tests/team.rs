@@ -929,6 +929,29 @@ fn dual_single_runs_two_full_reviews_and_checks_actual_model_aliases() {
     }
 }
 
+#[test]
+fn dual_with_one_model_reviews_once_and_never_publishes() {
+    for (mode, replies) in [
+        (ReviewMode::Single, vec![good()]),
+        (ReviewMode::Multi, vec![plan(), good(), good(), summary()]),
+    ] {
+        let (f, engine, _dir) = setup();
+        let want = replies.len();
+        let s = serve(replies.into_iter().map(|v| ("model-a", v)).collect());
+        let mut en = configured(&f, &engine, &s);
+        en.cfg.review.orchestration.mode = mode;
+        en.cfg.review.orchestration.followup = Some(Followup::DualFull);
+        en.review_one(&f.pr());
+        assert_eq!(generations(&s).len(), want);
+        assert!(f.w().posts.is_empty());
+        let entry = e(&en);
+        assert_eq!(entry.status, "failed");
+        assert!(entry.coverage_blocked);
+        assert!(entry.error.unwrap().contains("needs a second model"));
+        assert!(!entry.verdict.unwrap().summary.is_empty());
+    }
+}
+
 const CHAT: &str = "POST /v1/chat/completions";
 
 fn reply(model: &str, v: Value) -> (&'static str, u16, String) {
