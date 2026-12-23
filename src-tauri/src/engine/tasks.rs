@@ -697,7 +697,7 @@ impl Run {
 /// Missing or inconsistent execution records are a completion failure and
 /// must never fall through to the outage approval rule.
 pub(super) fn block(err: anyhow::Error) -> anyhow::Error {
-    if err.is::<Hold>() {
+    if err.is::<Hold>() || err.is::<crate::reviewer::TransientService>() {
         err
     } else {
         Hold(format!("{err:#}")).into()

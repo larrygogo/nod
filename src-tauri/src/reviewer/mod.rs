@@ -429,6 +429,19 @@ pub struct Failed {
     pub error: String,
 }
 
+/// A temporary model-service outage. This marker survives the team task
+/// journal and lets the review lifecycle retry it without treating it as a
+/// coverage or checkpoint failure.
+#[derive(Debug)]
+pub(crate) struct TransientService(pub String);
+
+impl std::fmt::Display for TransientService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TransientService {}
+
 pub trait Reviewer: Send + Sync {
     fn current_merge_base(&self, pr: &Pr) -> Result<String>;
     /// Returns (checkout, context dir with diff/commit files). `since` = the commit the last review looked at.
@@ -801,7 +814,7 @@ impl Reviewer for Router {
             Ok(v)
         })
         .map_err(|err| {
-            if opaque.is_empty() {
+            if opaque.is_empty() || err.is::<TransientService>() {
                 err
             } else {
                 let reason = coverage::opaque_reason(&opaque, cfg.language == "en");

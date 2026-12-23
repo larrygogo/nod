@@ -30,6 +30,14 @@ function taskState(j: ExecutionTask) {
 }
 const phaseLabel = (j: ExecutionTask) => t(isDiscussion(j) ? "run.discussion" : "run.base");
 const modelLabel = (model: string) => model || t("run.unknown");
+export function failureExplanation(error: string) {
+  const code = error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+  if (code === "503") return t("rv.http_503");
+  if (code && code.startsWith("5")) return t("rv.http_5xx", { code });
+  if (code === "429") return t("rv.http_429");
+  if (code) return t("rv.http_error", { code });
+  return t("rv.failure_generic");
+}
 const agentLabel = (agent: string, name?: (id: string) => string) => agent === "__auto__"
   ? t("run.agent_auto") : name?.(agent) ?? agent;
 const times = (n: number) => t("run.times", { n });
@@ -120,7 +128,7 @@ function TaskGroup({ title, jobs, focus, agentName }: { title: string; jobs: Exe
           <span class="job-calls">{times(j.requests)}</span>{taskState(j)}<Icon name="chevron" size={13} />
         </summary>
         <div class="job-extra small muted">
-          {phaseLabel(j)} · {attempt(j)}{j.engine && <> · {j.engine}</>}
+          {phaseLabel(j)} · {attempt(j)}{j.engine && <> · {agentLabel(j.engine, agentName)}</>}
           {j.state === "partial" && <p>{t("run.incomplete")}</p>}
         </div>
       </details>)}
@@ -128,7 +136,7 @@ function TaskGroup({ title, jobs, focus, agentName }: { title: string; jobs: Exe
   </section>;
 }
 
-function ModelUsage({ run }: { run: ExecutionView }) {
+function ModelUsage({ run, agentName }: { run: ExecutionView; agentName?: (id: string) => string }) {
   const groups = byModel(run);
   const total = requests([...run.phases, ...run.tasks]);
   if (!total) return <p class="muted">{t("run.empty")}</p>;
@@ -147,7 +155,7 @@ function ModelUsage({ run }: { run: ExecutionView }) {
             </span>
           </summary>
           <div class="job-extra">{tasks.map((j) => <div key={taskKey(j)} class="review-section-title small">
-            <span>{j.task.includes("/") && <>{phaseLabel(j)} · </>}{taskName(j)} · {attempt(j)}{j.engine && <> · {j.engine}</>}</span>
+            <span>{j.task.includes("/") && <>{phaseLabel(j)} · </>}{taskName(j)} · {attempt(j)}{j.engine && <> · {agentLabel(j.engine, agentName)}</>}</span>
             <span>{times(j.requests)}</span>
           </div>)}</div>
         </details>;
@@ -194,12 +202,33 @@ export function ExecutionDetails({ run, focus, agentName }: { run: ExecutionView
       .find(el => el.dataset.task === focus)?.scrollIntoView({ block: "nearest" });
   }, [focus]);
   const all = [...run.tasks, ...run.phases];
+  const currentTasks = latestTasks(run.tasks);
+  const completed = currentTasks.filter((job) => job.state === "succeeded").length;
+  const taskTotal = currentTasks.length;
+  const incomplete = Math.max(0, taskTotal - completed);
+  const summaryKey = taskTotal === 0 ? "run.execution_empty"
+    : completed === taskTotal ? (run.active ? "run.execution_finalizing" : "run.execution_done")
+      : run.active ? "run.execution_progress" : "run.execution_partial";
   const newFirst = (xs: ExecutionTask[]) => [...xs].reverse().sort((a, b) =>
     Number(b.state === "running") - Number(a.state === "running"));
   return <div ref={pane}>
+    <section class="review-box execution-overview">
+      <div class="execution-overview-head">
+        <span class="execution-overview-icon"><Icon name="info" size={18} /></span>
+        <div>
+          <h3>{t("run.execution_title")}</h3>
+          <p>{t(summaryKey, { n: taskTotal, done: completed, failed: incomplete, calls: run.requests })}</p>
+        </div>
+      </div>
+      <div class="execution-stats" aria-label={t("run.execution_title")}>
+        <div><b>{taskTotal}</b><span>{t("run.stat_checks")}</span></div>
+        <div><b>{run.requests}</b><span>{t("run.stat_calls")}</span></div>
+        <div><b>{run.phases.length}</b><span>{t("run.stat_flow")}</span></div>
+      </div>
+    </section>
     <div class="review-section-title run-switch">
       <div class="title-line">
-        {t("rv.requests", { n: run.limit ? `${run.requests}/${run.limit}` : run.requests })} · {t("run.rows", { n: run.attempts })}
+        {t("run.breakdown_title")}
         <InfoTip text={t("rv.request_help", { attempts: run.attempts, interrupted: run.interrupted })} />
       </div>
       <div class="segmented">
@@ -208,8 +237,8 @@ export function ExecutionDetails({ run, focus, agentName }: { run: ExecutionView
       </div>
     </div>
     {run.requests !== requests(all) && <p class="small muted run-help">{t("run.recorded", { n: requests(all) })}</p>}
-    {view === "model" ? <ModelUsage run={run} /> : view === "agent" ? <AgentUsage run={run} agentName={agentName} /> : <>
-      <p class="muted small">{t("run.counts", { n: run.tasks.length, p: run.phases.length })}</p>
+        {view === "model" ? <ModelUsage run={run} agentName={agentName} /> : view === "agent" ? <AgentUsage run={run} agentName={agentName} /> : <>
+      <p class="muted small">{t("run.counts", { n: taskTotal, p: run.phases.length })}</p>
       <TaskGroup title={t("run.discussion")} jobs={newFirst(run.tasks.filter(isDiscussion))} focus={focus} agentName={agentName} />
       <TaskGroup title={t("run.base")} jobs={run.tasks.filter(j => !isDiscussion(j))} focus={focus} agentName={agentName} />
       <TaskGroup title={t("run.phases")} jobs={newFirst(run.phases)} />

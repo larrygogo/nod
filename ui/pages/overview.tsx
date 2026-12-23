@@ -48,7 +48,18 @@ export function OverviewPane() {
     const title = forge ? t("ov.broken_forge", { x }) : covered ? t("ov.broken_covered", { x }) : t("ov.broken_engine", { x });
     return [{ k, tone: (covered ? "warn" : "bad") as "bad" | "warn", title, detail: [bad.detail, bad.fix].filter(Boolean).join(t("ov.broken_sep")) }];
   });
-  const brokenTone = broken.some((b) => b.tone === "bad") ? "bad" : "warn";
+  // The worker banner already names the sign-in problem and points to Plugins. Keep the overview from repeating
+  // the same GitHub account warning as a second banner, while retaining unrelated engine warnings.
+  const visibleBroken = s.state === "error" && s.action === "plugins"
+    ? broken.filter((b) => !b.k.startsWith("forge:"))
+    : broken;
+  const visibleBrokenTone = visibleBroken.some((b) => b.tone === "bad") ? "bad" : "warn";
+  const forgeIssue = broken.find((b) => b.k.startsWith("forge:"));
+  const firstRunIssue = !ov.rows.length
+    ? s.state === "error"
+      ? { k: forgeIssue?.k ?? (s.action === "settings" || s.action === "plugins" ? s.action : "plugins"), tone: "bad" as const, title: stateLabel(s), detail: forgeIssue?.detail ?? "" }
+      : broken[0] ?? null
+    : null;
   const channels = activeChannels(draft);
   const activeForges = accounts(draft).filter((a) => a.enabled);
   const chainItem = (key: string, icon: string, name: string, h?: string) => (
@@ -59,7 +70,7 @@ export function OverviewPane() {
   return (
     <div class="home scroll">
       {/* Paused needs no banner: the title bar's dot says so and its button resumes. */}
-      {s.state === "error" && (
+      {ov.rows.length === 0 ? null : s.state === "error" && (
         <div class="banner bad">
           <Icon name="alert" />
           <div class="grow">
@@ -71,20 +82,22 @@ export function OverviewPane() {
         </div>
       )}
 
-      {broken.length > 0 && (
-        <div class={`banner ${brokenTone}`}>
+      {ov.rows.length === 0 ? null : visibleBroken.length > 0 && (
+        <div class={`banner ${visibleBrokenTone}`}>
           <Icon name="alert" />
           <div class="grow">
-            <div class="banner-title">{broken.map((b) => b.title).join(t("ov.broken_join"))}</div>
-            <div class="small">{broken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
+            <div class="banner-title">{visibleBroken.map((b) => b.title).join(t("ov.broken_join"))}</div>
+            <div class="small">{visibleBroken.map((b) => b.detail).join(t("ov.broken_join"))}</div>
           </div>
-          <Button kind="primary" small onClick={() => go("plugins", `__plugin:${broken[0].k}`)}>{t("ov.broken_go")}</Button>
+          <Button kind="primary" small onClick={() => go("plugins", `__plugin:${visibleBroken[0].k}`)}>{t("ov.broken_go")}</Button>
         </div>
       )}
 
       {ov.legacy.length > 0 && <Note>{t("ov.legacy")} {ov.legacy.join("；")}</Note>}
 
-      <Digest />
+      {ov.rows.length === 0
+        ? <FirstRun issue={firstRunIssue} onFix={(key) => key === "settings" ? go("settings") : go("plugins", key === "plugins" ? undefined : `__plugin:${key}`)} onStart={() => go("reviews", "__hand__")} />
+        : <Digest />}
 
       <EngineComparison />
 
@@ -92,6 +105,7 @@ export function OverviewPane() {
           Titled like the blocks above, so the row of marks reads as "the plugins in use" without hovering. */}
       <section class="block chain-block">
       <header class="block-head"><div class="block-title-row"><h2 class="block-title">{t("ov.chain_title")}</h2></div></header>
+      <p class="block-sub">{t("ov.chain_sub")}</p>
       <button class="chain" onClick={() => go("plugins")} aria-label={t("nav.plugins")}>
         {/* three stages; each arrow opens the stage after it, so a wrapped line never ends on a lone arrow */}
         <span class="chain-stage"><span class="chain-group">
@@ -116,6 +130,39 @@ export function OverviewPane() {
   );
 }
 
+function FirstRun({ issue, onFix, onStart }: { issue: { k: string; tone: "bad" | "warn"; title: string; detail: string } | null; onFix: (key: string) => void; onStart: () => void }) {
+  return (
+    <section class="first-run">
+      <div class="first-run-main">
+        <div class="first-run-icon"><Icon name="pr" size={28} /></div>
+        <div class="first-run-eyebrow">{t("ov.first_run_label")}</div>
+        <h1>{t("ov.first_run_title")}</h1>
+        <p class="first-run-copy">{t("ov.first_run_sub")}</p>
+        <div class="first-run-actions">
+          <Button kind="primary" icon="pr-add" onClick={onStart}>{t("ov.first_run_action")}</Button>
+          <span class="first-run-example mono">{t("ov.first_run_example")}</span>
+        </div>
+      </div>
+      {issue ? (
+        <div class={`first-run-issue ${issue.tone}`}>
+          <Icon name="alert" size={18} />
+          <div class="grow">
+            <strong>{t("ov.first_run_fix_label")}</strong>
+            <div>{issue.title}</div>
+            {issue.detail && <p>{issue.detail}</p>}
+          </div>
+          <Button small kind="quiet" onClick={() => onFix(issue.k)}>{t("ov.first_run_fix")}</Button>
+        </div>
+      ) : (
+        <div class="first-run-next">
+          <Icon name="check-circle" size={18} />
+          <span>{t("ov.first_run_ready")}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** What waits on you, large, with each one as a chip that opens it; and the last seven days drawn. Reviews in progress
  *  are not repeated here: the list on the left shows them turning. */
 function Digest() {
@@ -127,6 +174,7 @@ function Digest() {
     <section class="digest empty">
       <Icon name="pr" size={28} />
       <div class="digest-lead">{t("ov.lead_new")}</div>
+      <p class="digest-empty-sub">{t("ov.lead_new_sub")}</p>
       <Button kind="primary" icon="pr-add" onClick={() => go("reviews", "__hand__")}>{t("ov.first_review")}</Button>
     </section>
   );

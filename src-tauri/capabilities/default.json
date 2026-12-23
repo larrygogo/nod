@@ -2,6 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The main window may call the app's own commands, listen to its events, match the title bar to its theme, and act as its own title bar (move, minimize, maximize, close).",
+  "remote": { "urls": ["http://localhost:1430"] },
   "windows": ["main"],
   "permissions": [
     "core:default",

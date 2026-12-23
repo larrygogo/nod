@@ -10,8 +10,8 @@ import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { FindingFeedback } from "../components/finding-feedback";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
-import { displaySummary, failedStage, isDiscussion, reviewHistory, taskKey } from "../review-execution";
-import { ExecutionDetails, ReviewProgress, taskName } from "../components/review-execution";
+import { displaySummary, failedStage, reviewHistory, taskKey } from "../review-execution";
+import { ExecutionDetails, ReviewProgress, failureExplanation, taskName } from "../components/review-execution";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
 
@@ -49,6 +49,18 @@ function NoRows({ q, filter, anything, onClear, onAll }: { q: string; filter: Fi
 const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved", commented: "rv.f.commented", active: "rv.f.active",
   failed: "rv.f.failed", needs: "rv.f.needs" } as const)[f]);
 
+// Several recent failures with the same temporary service response are one incident, not several unrelated PR bugs.
+// Keep this notice deliberately human-readable. The provider route and HTTP response remain in the review details.
+function sharedServiceFailure(rows: Row[]) {
+  const now = Date.now() / 1000;
+  const affected = rows.filter((r) => {
+    if (now - r.at > 7 * 86400) return false;
+    const errors = [r.error, ...r.rounds.map((x) => x.error)].filter(Boolean).join("\n");
+    return /\bHTTP\s+503\b/i.test(errors);
+  });
+  return affected.length >= 2 ? affected.length : 0;
+}
+
 export function ReviewsPage() {
   const { ov, review, go, catalog, refresh } = useStore();
   const [q, setQ] = useState("");
@@ -84,6 +96,7 @@ export function ReviewsPage() {
       && (!needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle))));
   }, [ov.rows, q, engineFilter]);
   const rows = useMemo(() => candidates.filter(match[filter]), [candidates, filter]);
+  const serviceFailureCount = useMemo(() => sharedServiceFailure(ov.rows), [ov.rows]);
   const id = (r: Row) => `${r.account}/${r.key}`;
   // nothing picked: the right side is home (what waits on you, the week, the engines), not the first review
   const picked = ov.rows.find((r) => id(r) === review) ?? null;
@@ -154,6 +167,14 @@ export function ReviewsPage() {
           {!quickFilters.some((f) => f === filter) && (
             <div class="filter-bar"><Icon name="filter" size={14} /><span class="grow">{filterName(filter)}</span>
               <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setFilter("all")}><Icon name="x" size={14} /></button></div>
+          )}
+          {serviceFailureCount > 0 && (
+            <div class="filter-bar incident-bar">
+              <Icon name="alert" size={14} />
+              <span class="grow"><b>{t("rv.shared_failure_title", { n: serviceFailureCount })}</b><span class="small">{t("rv.shared_failure_body")}</span></span>
+              {filter !== "failed" && <Button small kind="quiet" onClick={() => setFilter("failed")}>{t("rv.shared_failure_action")}</Button>}
+              <Button small kind="quiet" onClick={() => go("plugins")}>{t("rv.shared_failure_settings")}</Button>
+            </div>
           )}
           {engineFilter && (
             <div class="filter-bar info"><Tile icon={catalog.find((p) => p.id === engineFilter)?.icon ?? "plugin"} size={15} />
@@ -568,8 +589,13 @@ export function Detail({ r }: { r: Row }) {
     } catch (e) { toast(errText(e), "bad"); }
   };
   const pname = (id: string) => catalog.find((p) => p.id === id)?.name ?? id;
+  const humanPname = (id: string) => {
+    const name = pname(id);
+    return id.startsWith("api:") && name === id ? t("rv.ai_service") : name;
+  };
   // which engine and model ran a round (an approval given without a review has neither)
-  const who = (x: Round) => [x.engine ? pname(x.engine) : x.summary ? pname(r.engine) : "", x.model].filter(Boolean).join(" · ");
+  // Provider internals and model ids remain available in the execution details. The result header stays human-readable.
+  const who = (x: Round) => x.engine ? humanPname(x.engine) : x.summary ? humanPname(r.engine) : "";
   // how much of the round's input came from the prompt cache, when the engine said; the token counts on hover
   const cache = (x: Round) => { const c = cacheLabel(x.input_tokens, x.cached_tokens); return c && <> · <span title={c.tip}>{c.text}</span></>; };
   const { pending, current: latest, earlier, previous, groups } = reviewHistory(r);
@@ -676,9 +702,9 @@ export function Detail({ r }: { r: Row }) {
         <Note>{t(r.commented ? "rv.closed_commented" : r.earlier_approved ? "rv.not_posted_earlier" : "rv.not_posted", { sha: r.sha })}</Note>
       )}
       {r.action_msg && !r.direct_busy && <Note tone="warn">{r.action_msg}</Note>}
-      {activeTab === "tasks" && execution && <ExecutionDetails run={execution} focus={focus} agentName={pname} />}
+      {activeTab === "tasks" && execution && <ExecutionDetails run={execution} focus={focus} agentName={humanPname} />}
       {activeTab === "summary" && <>
-        {pending ? <ReviewProgress r={r} engine={r.running_engine ? pname(r.running_engine) : ""}
+        {pending ? <ReviewProgress r={r} engine={r.running_engine ? humanPname(r.running_engine) : ""}
           deadline={execution ? clock(execution.deadline) : ""} inspect={(task) => show("tasks", task)} />
           : <div class="review-box run-status">
             <div class="run-title">
@@ -707,9 +733,10 @@ export function Detail({ r }: { r: Row }) {
           <Note tone={r.manual_review ? "warn" : "bad"}>
             {r.manual_review && <b>{t("ov.disputed_hint")}</b>}
             {issue ? <>
-              <b>{t("rv.failed_at", { phase: t(isDiscussion(issue.failed) ? "run.discussion" : "run.base"), task: taskName(issue.failed) })}</b>
+              <b>{t("rv.failed_at", { task: taskName(issue.failed) })}</b>
               {latest?.has_summary && <p>{t("rv.kept", { done: issue.completed, total: issue.total })}</p>}
-              <p class="run-failure">{r.error}</p>
+              <p class="run-failure"><b>{t("rv.failure_reason")}</b>{failureExplanation(r.error)}</p>
+              <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
               <div class="row-buttons">
                 <Button small onClick={() => show("tasks", taskKey(issue.failed))}>{t("rv.inspect_task")}</Button>
                 {issue.failed.engine && issue.failed.state === "failed" && !r.native_gemini_required?.length && checkEngine}
@@ -722,7 +749,7 @@ export function Detail({ r }: { r: Row }) {
           </Note>
         ))}
         {!pending && r.native_gemini_required?.map(id => <Note key={id} tone="warn">
-          <p>{t("rv.protocol", { engine: pname(id) })}</p>
+          <p>{t("rv.protocol", { engine: humanPname(id) })}</p>
           <Button small onClick={() => go("plugins", `__plugin:engine:${id}`)}>{t("rv.native_settings")}</Button>
         </Note>)}
         {!pending && (r.summary || r.findings.length > 0) && <CurrentFindings findings={r.findings} />}
@@ -769,7 +796,7 @@ export function Detail({ r }: { r: Row }) {
                   {x.summary && <p class="summary">{summaryText(x.summary)}</p>}
                   {x.execution && <details class="round-execution">
                     <summary>{t("run.round_assignments")} · {t("run.rows", { n: x.execution.attempts })}<Icon name="chevron" size={13} /></summary>
-                    <div class="round-execution-body"><ExecutionDetails run={x.execution} agentName={pname} /></div>
+                    <div class="round-execution-body"><ExecutionDetails run={x.execution} agentName={humanPname} /></div>
                   </details>}
                   {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} /> : <>
                     {fresh.length > 0 && <FindingList findings={fresh} />}

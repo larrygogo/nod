@@ -51,6 +51,15 @@
 .run-symbol.good { color: var(--good); background: var(--good-bg); }
 .run-symbol .spinner { width: 19px; height: 19px; }
 .run-status .summary { margin-top: 13px; font-size: 13px; white-space: pre-wrap; }
+.execution-overview { padding: 16px 18px; margin-bottom: 18px; }
+.execution-overview-head { display: flex; align-items: flex-start; gap: 11px; }
+.execution-overview-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: var(--r-md); color: var(--accent-fg); background: var(--accent-bg); }
+.execution-overview h3 { margin: 1px 0 4px; font-size: 15px; font-weight: var(--w-semibold); }
+.execution-overview p { margin: 0; color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.execution-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--border); }
+.execution-stats > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.execution-stats b { font-size: 16px; font-weight: var(--w-semibold); }
+.execution-stats span { color: var(--text-2); font-size: 11px; }
 .phase-track { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px; }
 .phase-track > span { gap: 6px; font-size: 12px; }
 .phase-track > span:not(:last-child) { flex: 1; }
@@ -119,6 +128,8 @@ button.last-review > .icon:first-child, .run-row > .icon:last-child { color: var
   .detail > header h2 { font-size: 17px; }
   .run-title { flex-wrap: wrap; }
   .run-status { padding: 14px; }
+  .execution-overview { padding: 14px; }
+  .execution-stats { gap: 8px; }
   .run-time { width: 100%; flex-direction: row; padding-left: 46px; gap: 10px; }
   .run-row { padding: 12px; }
   .phase-track { gap: 6px; }
