@@ -70,9 +70,40 @@ fn command_file(path: &str) -> bool {
     ) || (!name.contains('.') && path.split('/').any(|p| p == "scripts" || p == "bin"))
 }
 
+// Variable lists declare nothing callable. `.envrc` and `.env.sh` are scripts.
+fn env_file(name: &str) -> bool {
+    let kind = name
+        .strip_prefix(".env")
+        .or_else(|| name.strip_prefix("env."))
+        .map(|s| s.trim_start_matches('.'));
+    name == ".env"
+        || name.ends_with(".env")
+        || (!name.starts_with(".envrc")
+            && kind.is_some_and(|s| {
+                s.split('.').all(|part| {
+                    matches!(
+                        part,
+                        "example"
+                            | "sample"
+                            | "template"
+                            | "dist"
+                            | "defaults"
+                            | "local"
+                            | "dev"
+                            | "development"
+                            | "test"
+                            | "staging"
+                            | "prod"
+                            | "production"
+                    )
+                })
+            }))
+}
+
 fn declarative(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.ends_with(".toml.example")
+    env_file(&name)
+        || name.ends_with(".toml.example")
         || name == "dockerfile"
         || name.starts_with("dockerfile-")
         || name.starts_with("dockerfile.")
@@ -757,12 +788,19 @@ impl Audit {
             } else {
                 " · 待核对 "
             });
-            msg.push_str(&gaps.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+            let mut list = gaps.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
             if gaps.len() > 5 {
-                msg.push_str(&format!(" … ({})", gaps.len()));
+                list.push_str(&format!(" … ({})", gaps.len()));
             }
+            msg.push_str(&list);
             if mode == Callers::Required {
-                v.require_manual(msg.clone());
+                v.require_manual(if en {
+                    format!(
+                        "Nod could not check what else uses this code. Check it by hand: {list}"
+                    )
+                } else {
+                    format!("无法自动确认哪些代码受这些改动影响，请人工核对：{list}")
+                });
             }
         }
         v.meta.checks.push(msg);
@@ -839,6 +877,40 @@ mod tests {
         );
         assert!(declarative("conf/keys.toml.example"));
         assert!(!declarative("unknown.example"));
+        for path in [
+            ".env",
+            "app/.env.example",
+            ".env.production.local",
+            "env.sample",
+            "ci/prod.env",
+        ] {
+            assert!(declarative(path), "{path}");
+        }
+        for path in [
+            ".envrc",
+            ".env.sh",
+            ".environment",
+            "env.run",
+            ".env.example.py",
+        ] {
+            assert!(!declarative(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_env_template_does_not_hold_a_required_check_but_an_unknown_file_does() {
+        let (repo, cfg) = repo();
+        for (path, held) in [(".env.example", false), ("unknown.example", true)] {
+            let patch = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1,2 @@\n A=1\n+# note\n"
+            );
+            fs::write(repo.path().join(path), "A=1\n# note\n").unwrap();
+            let audit = Audit::prepare(&cfg, repo.path(), &split_diff(&patch), "o/r#1");
+            let mut v = clean();
+            audit.finish(&cfg, &mut v);
+            assert_eq!(v.partial(), held, "{path}");
+            assert_eq!(v.unable_reason.contains(path), held);
+        }
     }
 
     #[test]
