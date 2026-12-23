@@ -55,7 +55,13 @@ fn generated() -> String {
         out.push_str(&d);
         out.push('\n');
     }
-    out
+    let mut normalized = out
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    normalized.push('\n');
+    normalized
 }
 
 fn file() -> PathBuf {
