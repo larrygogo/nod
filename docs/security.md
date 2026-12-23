@@ -53,6 +53,12 @@ away from the language model and from the code under review.
 - A detected coverage gap blocks approval on engine failure for that head and target branch across retries and restarts. A complete review clears the hold. On a final coverage failure Nod checks for earlier automatic approvals and attempts to dismiss them when the same PR revision is still open. Dry runs never dismiss reviews. Manual approvals are preserved.
 - Nod builds the diff from the fetched PR head and target branch. Before publishing an automatic approval or review comment it fetches both refs again, even if the host still reports the same target SHA. A changed head, target branch or merge base invalidates the verdict. If checkout never established a merge base, even an always-approve rule cannot authorize automatic approval. The target can still move between the last check and the host's write.
 
+- Recovery never relaxes approval. A review paused by a model outage keeps its approval hold until a complete review
+  clears it, so an always-approve rule cannot approve it. A replacement model must differ from the other full review.
+  A pass that already reported an issue is never handed to another model. Changed inputs discard every saved result
+  and start a new run, at most three times an hour for one commit. A discussion update reuses a task only when its
+  latest result, for the same assignment and model, neither reported nor closed an issue.
+
 - An incremental review requires the same merge base and a previous head reachable from the new commit.
   When either condition fails, Nod reviews the full PR diff. Older records without a target checkpoint can supply
   findings for revalidation. A known target branch or merge base mismatch excludes that history.

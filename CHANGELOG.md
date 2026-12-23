@@ -18,6 +18,10 @@ project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Stream Chat Completions reviews and rechecks to reduce gateway timeouts during long reasoning. Nod still accepts JSON replies and falls back when an endpoint rejects streaming.
+- Keep finished tasks when a model service fails during a multi-agent or dual-model review. Nod moves the affected full review to another enabled model, or pauses and resumes the unfinished tasks before the deadline. Outages do not use up attempts.
+- Start a new review when Nod, its settings or the PR content changed during a review. After three new starts for one commit within an hour, Nod asks for a manual check.
+- When new comments arrive, recheck only the tasks that reported or closed an issue.
+- Ask once more after a malformed or contradictory task reply. Keep issues found outside a task's assigned files when they include evidence.
 - Keep failed and incomplete reviews in the offline benchmark and separate holdout cases from tuning data.
 
 ## [0.1.14] - 2026-12-21

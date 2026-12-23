@@ -165,7 +165,7 @@ fn failed_dependency_never_dispatches_its_child_or_a_summary() {
 }
 
 #[test]
-fn first_review_discards_discussion_resolutions_but_holds_out_of_scope_findings() {
+fn first_review_discards_discussion_resolutions_and_keeps_findings_in_other_files() {
     for outside in [false, true] {
         let (f, engine, dir) = setup();
         let mut block = good();
@@ -176,28 +176,20 @@ fn first_review_discards_discussion_resolutions_but_holds_out_of_scope_findings(
         block["resolved"] =
             json!([{"issue_id":"comment-45","status":"fixed","evidence":"old reply"}]);
         let mut replies = vec![("model-a", plan()), ("model-a", block), ("model-a", good())];
-        if !outside {
-            let mut last = summary();
-            last["refs"] = json!(["i1"]);
-            replies.push(("model-a", last));
-        }
+        let mut last = summary();
+        last["refs"] = json!(["i1"]);
+        replies.push(("model-a", last));
         let s = serve(replies);
         let mut en = configured(&f, &engine, &s);
         en.cfg.review.orchestration.parallel_per_pr = 1;
         en.review_one(&f.pr());
         let entry = e(&en);
-        assert_eq!(entry.coverage_blocked, outside, "{:?}", entry.error);
+        assert!(!entry.coverage_blocked, "{:?}", entry.error);
         let v = entry.verdict.unwrap();
         assert!(v.resolved.is_empty() && !v.approve_recommended);
-        if outside {
-            assert!(f.w().posts.is_empty() && v.findings.is_empty());
-            assert!(v.unable_reason.contains("outside assigned files · 1"));
-            assert_eq!(requests(dir.path()), 3);
-        } else {
-            assert_eq!(f.w().posts, ["COMMENT"]);
-            assert_eq!(v.findings[0].path, "a.py");
-            assert_eq!(requests(dir.path()), 4);
-        }
+        assert_eq!(f.w().posts, ["COMMENT"]);
+        assert_eq!(v.findings[0].path, if outside { "b.py" } else { "a.py" });
+        assert_eq!(requests(dir.path()), 4);
     }
 }
 
@@ -599,28 +591,25 @@ fn discussion_reuses_only_the_validated_plan_and_counts_it_once() {
         ("model-a", good()),
         ("model-a", last.clone()),
         ("model-a", block),
-        ("model-a", good()),
         ("model-a", last),
     ]);
     let mut en = configured(&f, &engine, &s);
     en.cfg.review.orchestration.parallel_per_pr = 1;
-    en.cfg.review.max_requests = 7;
+    en.cfg.review.max_requests = 6;
     f.w().discussions = vec!["before-thread".into(), "after-thread".into()];
     en.review_one(&f.pr());
     let entry = e(&en);
     assert_eq!(entry.event.as_deref(), Some("COMMENT"), "{:?}", entry.error);
     let v = entry.verdict.unwrap();
     assert!(!v.partial());
-    assert_eq!(v.meta.input_tokens, Some(70));
+    assert_eq!(v.meta.input_tokens, Some(60));
     assert!(v.meta.checks.iter().any(|x| x.contains("Reused")));
-    assert_eq!(requests(dir.path()), 7);
+    // The clean partition is not reviewed again.
+    assert_eq!(requests(dir.path()), 6);
     let seen = generations(&s);
-    assert_eq!(seen.len(), 7);
-    for i in [4, 5] {
-        assert!(seen[i].body.contains("after-thread"));
-        assert!(!seen[i].body.contains("before-thread"));
-    }
-    assert!(seen[4].body.contains("check first") && seen[5].body.contains("check other"));
+    assert_eq!(seen.len(), 6);
+    assert!(seen[4].body.contains("after-thread") && !seen[4].body.contains("before-thread"));
+    assert!(seen[4].body.contains("check first"));
     assert_eq!(f.w().posts, ["COMMENT"]);
 }
 
@@ -937,5 +926,166 @@ fn dual_single_runs_two_full_reviews_and_checks_actual_model_aliases() {
                 *m
             );
         }
+    }
+}
+
+const CHAT: &str = "POST /v1/chat/completions";
+
+fn reply(model: &str, v: Value) -> (&'static str, u16, String) {
+    let body = json!({"model":model,"choices":[{"message":{"role":"assistant","content":v.to_string()}}],
+        "usage":{"prompt_tokens":10,"completion_tokens":5}});
+    (CHAT, 200, body.to_string())
+}
+
+fn down() -> (&'static str, u16, String) {
+    (CHAT, 503, "down".into())
+}
+
+/// Two full reviews on separate services, with a third service to fall back on.
+fn three_services(f: &Fake, engine: &Engine, s: [&fake::Fake; 3]) -> Engine {
+    let mut en = configured(f, engine, s[0]);
+    one_file(f);
+    en.cfg.review.orchestration.followup = Some(Followup::DualFull);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    for (id, server) in [("b", s[1]), ("c", s[2])] {
+        en.cfg.review.apis.push(crate::config::ApiEngine {
+            id: id.into(),
+            model: format!("model-{id}"),
+            base_url: format!("{}/v1", server.url),
+            ..en.cfg.review.api.clone()
+        });
+    }
+    en.cfg.review.engines = Some(vec!["api".into(), "api:b".into(), "api:c".into()]);
+    // Always draw a, b, c. The run ID seeds the draw.
+    en.cfg.engine_first = "api".into();
+    en.cfg.model_first = "model-a".into();
+    for (engine, model, weight) in [("api:b", "model-b", u32::MAX / 2), ("api:c", "model-c", 1)] {
+        let model = model.into();
+        let pool = vec![PoolModel { model, weight }];
+        en.cfg.review.pool.insert(engine.into(), pool);
+    }
+    en
+}
+
+#[test]
+fn an_outage_moves_one_lane_to_another_model_and_a_pause_keeps_its_findings() {
+    for lead_down in [false, true] {
+        let (f, engine, dir) = setup();
+        let mut block = good();
+        block["findings"] = json!([finding("medium", true, 1)]);
+        block["approve_recommended"] = json!(false);
+        let mut last = summary();
+        last["refs"] = json!(["i1"]);
+        let mut first = vec![reply("model-a", good())];
+        if lead_down {
+            first.push(down());
+        }
+        first.push(reply("model-a", last));
+        let a = fake::serve(first);
+        let b = fake::serve(vec![down()]);
+        let c = fake::serve(vec![reply("model-c", block), down()]);
+        let en = three_services(&f, &engine, [&a, &b, &c]);
+        en.review_one(&f.pr());
+        if lead_down {
+            let entry = e(&en);
+            assert_eq!(entry.status, "retry", "{:?}", entry.error);
+            assert_eq!(entry.attempts, 0);
+            assert!(entry.coverage_blocked && entry.waiting() && f.w().posts.is_empty());
+            let asked = generations(&b).len();
+            en.review_one(&f.pr());
+            assert_eq!(generations(&b).len(), asked, "stays on the working model");
+        }
+        let entry = e(&en);
+        assert_eq!(f.w().posts, ["COMMENT"], "{:?}", entry.error);
+        let v = entry.verdict.unwrap();
+        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.meta.actual_models, ["model-a", "model-c"]);
+        assert_eq!(generations(&a).len(), if lead_down { 3 } else { 2 });
+        assert!(requests(dir.path()) > 0);
+    }
+}
+
+#[test]
+fn a_lane_with_findings_waits_instead_of_moving_to_a_model_that_may_miss_them() {
+    let (f, engine, _dir) = setup();
+    let mut block = good();
+    block["findings"] = json!([finding("high", true, 1)]);
+    block["approve_recommended"] = json!(false);
+    let a = fake::serve(vec![
+        reply("model-a", plan()),
+        reply("model-a", block),
+        down(),
+    ]);
+    let b = fake::serve(vec![reply("model-b", good())]);
+    let c = fake::serve(vec![reply("model-c", good())]);
+    let en = three_services(&f, &engine, [&a, &b, &c]);
+    let ctx = f.w().context.clone().unwrap();
+    std::fs::write(ctx.join("diff.patch"),"diff --git a/a.py b/a.py\n@@ -0,0 +1 @@\n+privateAlpha\ndiff --git a/b.py b/b.py\n@@ -0,0 +1 @@\n+privateBeta\n").unwrap();
+    std::fs::write(ctx.join("changed-files.z"), "a.py\0b.py\0").unwrap();
+    en.review_one(&f.pr());
+    assert_eq!(e(&en).status, "retry", "{:?}", e(&en).error);
+    assert!(generations(&c).is_empty() && f.w().posts.is_empty());
+}
+
+#[test]
+fn an_outage_without_another_model_resumes_only_the_unfinished_task() {
+    let (f, engine, dir) = setup();
+    let mut replies = vec![reply("model-a", plan()), reply("model-a", good())];
+    replies.extend(vec![down(); 4]);
+    replies.extend([reply("model-a", good()), reply("model-a", summary())]);
+    let s = fake::serve(replies);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.cfg.review.max_attempts = 1;
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.status, "retry", "{:?}", entry.error);
+    assert_eq!(entry.attempts, 0);
+    assert!(entry.waiting() && f.w().posts.is_empty());
+    let run = entry.run_id;
+    en.review_one(&f.pr());
+    assert_eq!(f.w().posts, ["APPROVE"], "{:?}", e(&en).error);
+    assert_eq!(e(&en).run_id, run);
+    assert_eq!(requests(dir.path()), 8);
+}
+
+#[test]
+fn an_outage_near_the_deadline_is_held_and_never_approved() {
+    let (f, engine, _dir) = setup();
+    let s = fake::serve(vec![
+        reply("model-a", plan()),
+        reply("model-a", good()),
+        down(),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.cfg.review.timeout_min = 1.5;
+    en.cfg.approve.always = vec![AlwaysRule {
+        author: "alice".into(),
+        ..Default::default()
+    }];
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.status, "failed");
+    assert!(entry.coverage_blocked && f.w().posts.is_empty());
+}
+
+#[test]
+fn one_contradictory_answer_is_asked_again_once() {
+    for fixed in [true, false] {
+        let (f, engine, dir) = setup();
+        let mut twice = good();
+        twice["findings"] = json!([finding("medium", true, 1), finding("medium", true, 1)]);
+        twice["approve_recommended"] = json!(false);
+        let mut replies = vec![("model-a", plan()), ("model-a", twice.clone())];
+        replies.push(("model-a", if fixed { good() } else { twice }));
+        replies.extend([("model-a", good()), ("model-a", summary())]);
+        let s = serve(replies);
+        let mut en = configured(&f, &engine, &s);
+        en.cfg.review.orchestration.parallel_per_pr = 1;
+        en.review_one(&f.pr());
+        assert_eq!(f.w().posts.len(), usize::from(fixed), "{:?}", e(&en).error);
+        assert_eq!(e(&en).coverage_blocked, !fixed);
+        assert_eq!(requests(dir.path()), if fixed { 5 } else { 4 });
     }
 }

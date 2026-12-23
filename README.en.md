@@ -119,13 +119,17 @@ Each review has 25 minutes by default. The initial pass, targeted recheck, discu
 
 Set a request limit under **Settings → Reviewing → Resources and concurrency**. Review details show request usage and task attempts. Each model API request (including retries), CLI launch or review plugin call counts once. Nod cannot count calls made inside a CLI or plugin. Check your provider's bill for actual charges.
 
-Multi-agent tasks take turns across PRs. When summaries and ordinary tasks are both waiting, the scheduler alternates between the two. A queued task is waiting for a slot. This time counts toward the review deadline. If the discussion changes and less than 15 seconds or half the duration of the first pass remains, Nod keeps the initial findings locally for manual review. Findings retained after a timeout cannot trigger posting, approval or resolution of earlier issues.
+Multi-agent tasks take turns across PRs. When summaries and ordinary tasks are both waiting, the scheduler alternates between the two. A queued task is waiting for a slot. This time counts toward the review deadline. When the discussion changes, Nod reuses tasks that found nothing and repeats only those that reported or closed an issue. If less than 15 seconds or half the time those tasks first took remains, Nod keeps the initial findings locally for manual review. Findings retained after a timeout cannot trigger posting, approval or resolution of earlier issues.
 
 When a push supersedes a queued or running review, Nod stops the obsolete work and waits for the latest head to remain stable for 60 seconds. The next poll checks the head before dispatch. First reviews and explicit review requests can start immediately.
 
 After a restart, Nod checks the revision, patch, discussion and effective review policy for this repository before reusing a verified result. Changes to appearance, parallelism or unrelated repository rules preserve completed work. Interrupted requests still count. If time or requests run out before the review finishes, Nod holds automatic approval. Choose **Review again** to start a new run.
 
 An interrupted first response or repeated HTTP 502, 503 or 504 errors after the short retries can trigger one more attempt for an API task. If time permits, Nod discards any incomplete response, waits 12 seconds and resends the current request. This happens at most once per conversation and counts against the same request limit and deadline.
+
+If the model service is still down during a multi-agent or dual-model review, Nod keeps the finished tasks. A dual-model review moves the whole affected pass to another enabled model, and the two passes always use different models. When no other model is available, or the pass has already reported an issue, Nod pauses for one to five minutes and then resumes the unfinished tasks. Waiting does not use up attempts but counts toward the deadline. If too little time remains, Nod keeps the results and holds automatic approval.
+
+If Nod's version, the review policy or the PR content changes during a review, the old results are discarded and Nod starts a new review. After three new starts for one commit within an hour, Nod stops and asks for a manual check. Linked reviews, and reviews during which dry run was switched on or off, still need **Review again**.
 
 When Git only reports a binary change, Nod lists files that need human review and saves findings about the remaining code locally. It withholds automatic approval and excludes the incomplete round from incremental review. PRs containing only opaque changes go directly to manual review without a model call.
 

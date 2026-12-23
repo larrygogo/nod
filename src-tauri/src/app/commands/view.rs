@@ -37,6 +37,8 @@ pub(crate) struct Row {
     pub(crate) running_model: String,
     /// A retry waits for the engine's quota until this time (unix seconds); 0 = not waiting for quota.
     pub(crate) wait_until: f64,
+    /// An interrupted review continues by itself at this time (unix seconds); 0 = no such pause.
+    pub(crate) retry_at: f64,
     /// While waiting: the engine cannot run (signed out, not installed) rather than out of quota.
     pub(crate) wait_signin: bool,
     /// The commit this record is about (short), and in full (what "Approve" in the window approves).
@@ -270,6 +272,11 @@ pub(crate) fn project_row(
         review_url: e.review_url.clone(),
         error: e.error.clone(),
         wait_until: if e.waits > 0 && e.status == "retry" {
+            e.retry_at
+        } else {
+            0.0
+        },
+        retry_at: if e.waits == 0 && e.waiting() && e.error.is_some() {
             e.retry_at
         } else {
             0.0
@@ -598,6 +605,26 @@ mod tests {
         assert!(project(&e).manual_review);
         e.verdict.as_mut().unwrap().meta.task_failed = true;
         assert!(!project(&e).manual_review);
+    }
+
+    #[test]
+    fn a_paused_review_shows_when_it_continues_and_a_quota_wait_stays_apart() {
+        let mut e = Entry {
+            status: "retry".into(),
+            retry_at: crate::util::now() + 90.,
+            error: Some("HTTP 503".into()),
+            ..Default::default()
+        };
+        let project = |e: &Entry| {
+            let r = row("en", &("github".into(), "github".into()), "a/b#1", e);
+            (r.retry_at, r.wait_until)
+        };
+        assert_eq!(project(&e), (e.retry_at, 0.));
+        e.waits = 1;
+        assert_eq!(project(&e), (0., e.retry_at));
+        e.waits = 0;
+        e.status = "failed".into();
+        assert_eq!(project(&e), (0., 0.));
     }
 
     #[test]

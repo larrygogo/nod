@@ -767,6 +767,9 @@ pub(crate) fn lead(
                 anyhow!("HTTP {code}")
             }
         }
+        ureq::Error::Status(code @ (429 | 502..=504 | 529), _) => {
+            super::TransientService(format!("HTTP {code}")).into()
+        }
         ureq::Error::Status(code, _) => anyhow!("HTTP {code}"),
         _ if start.elapsed() >= timeout => {
             let seconds = timeout.as_secs_f64();
@@ -776,11 +779,15 @@ pub(crate) fn lead(
                 anyhow!("请求超时（{seconds:.1} 秒）")
             }
         }
-        _ => anyhow!(if en {
-            "Request failed or unreadable response"
-        } else {
-            "请求失败或响应无法解析"
-        }),
+        _ => super::TransientService(
+            if en {
+                "Request failed or unreadable response"
+            } else {
+                "请求失败或响应无法解析"
+            }
+            .into(),
+        )
+        .into(),
     })?;
     let choice = &response["choices"][0];
     if choice["finish_reason"] == "length" || choice["message"]["tool_calls"].is_array() {

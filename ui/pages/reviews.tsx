@@ -732,7 +732,7 @@ export function Detail({ r }: { r: Row }) {
         {/* a new review is running: the last one's failure is history (it stays in the rounds below), not news */}
         {r.disputed && <Note tone="warn"><b>{t("ov.disputed_hint")}</b><p>{r.error}</p></Note>}
         {!r.disputed && r.error && !["queued", "reviewing"].includes(r.status) && (waiting ? <p class="muted small" style={{ wordBreak: "break-word" }}>{r.error}</p> : (
-          <Note tone={r.manual_review ? "warn" : "bad"}>
+          <Note tone={r.manual_review || r.retry_at > 0 ? "warn" : "bad"}>
             {r.manual_review && <b>{t("ov.disputed_hint")}</b>}
             {issue ? <>
               <b>{t("rv.failed_at", { task: taskName(issue.failed) })}</b>
@@ -743,7 +743,11 @@ export function Detail({ r }: { r: Row }) {
                 <Button small onClick={() => show("tasks", taskKey(issue.failed))}>{t("rv.inspect_task")}</Button>
                 {issue.failed.engine && issue.failed.state === "failed" && !r.native_gemini_required?.length && checkEngine}
               </div>
-            </> : r.manual_review ? <p class="run-failure">{r.error}</p> : <>
+            </> : r.manual_review ? <p class="run-failure">{r.error}</p> : r.retry_at > 0 ? <>
+              <p>{failureExplanation(r.error)}</p>
+              <p>{t("rv.resumes", { at: clock(r.retry_at) })}</p>
+              <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
+            </> : <>
               <p>{t("rv.failed_note")}</p>
               <details class="err-detail"><summary>{t("rv.error_detail")}</summary><p class="mono small">{r.error}</p></details>
               {checkEngine}

@@ -39,7 +39,8 @@ struct Session<'a> {
     pass: &'a Pass<'a>,
     files: Vec<FileDiff>,
     order: Vec<Pick>,
-    pair: Option<[Pick; 2]>,
+    /// The current route of each full-review lane. A lane changes as a whole.
+    pair: Mutex<Option<[Pick; 2]>>,
     multi: bool,
     reserved: usize,
     dual: bool,
@@ -148,7 +149,7 @@ impl Pass<'_> {
                 pass: self,
                 files,
                 order,
-                pair,
+                pair: Mutex::new(pair),
                 multi,
                 dual,
                 en,
@@ -192,7 +193,7 @@ impl Session<'_> {
         let start = Instant::now();
         let cfg = self.pass.cfg;
         let limits = &cfg.review.orchestration;
-        if self.dual && self.pair.is_none() {
+        if self.dual && self.lanes().is_none() {
             let mut v = Verdict::default();
             v.require_manual(
                 if self.en {
@@ -213,6 +214,7 @@ impl Session<'_> {
         let mut plan = if self.multi && self.files.len() > 1 {
             match self.decide(&Plan::default(), None, 0, started, &mut lead_usage) {
                 Ok(p) => p,
+                Err(err) if err.is::<reviewer::TransientService>() => return Err(err),
                 Err(err) => {
                     journal_hold = err.is::<super::tasks::Hold>();
                     fallback = Some((true, err));
@@ -236,6 +238,7 @@ impl Session<'_> {
             let next = self.decide(&plan, Some(&evidence), rounds, started, &mut lead_usage);
             plan = match next {
                 Ok(v) => v,
+                Err(err) if err.is::<reviewer::TransientService>() => return Err(err),
                 Err(err) => {
                     journal_hold = err.is::<super::tasks::Hold>();
                     fallback = Some((false, err));

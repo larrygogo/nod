@@ -24,6 +24,18 @@ impl std::fmt::Display for Hold {
 }
 impl std::error::Error for Hold {}
 
+/// Saved work belongs to different inputs. It can never be reused, but a new
+/// run on the current inputs is safe.
+#[derive(Debug)]
+pub(super) struct Stale(pub String);
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Stale {}
+
 /// Detect a truncated result or one copied from a different task. The
 /// original generation is part of this key even when a new worker reads it.
 fn checkpoint_key(
@@ -88,6 +100,8 @@ pub(super) struct Run {
     actor: String,
     reviewer: String,
     until: Instant,
+    /// The whole time budget in seconds, to tell how long this run has been going.
+    budget: f64,
     lang: String,
 }
 
@@ -239,6 +253,7 @@ impl Engine {
                 until: Instant::now()
                     .checked_add(left)
                     .context("invalid run deadline")?,
+                budget: cfg.timeout_min * 60.,
                 lang: self.lang().to_string(),
             };
             Ok(Some((run, e.attempts)))
@@ -267,6 +282,117 @@ impl Run {
 
     fn hold(&self, code: &str) -> Hold {
         Hold(crate::i18n::t(&self.lang, code))
+    }
+
+    fn stale(&self) -> Stale {
+        Stale(crate::i18n::t(&self.lang, "review.snapshot_changed"))
+    }
+
+    /// How long to wait before trying an unavailable model service again.
+    /// None when this run's deadline leaves no room for another try.
+    pub(super) fn outage_pause(&self) -> Option<f64> {
+        let left = self.time_left().ok()?.as_secs_f64();
+        let pause = ((self.budget - left) / 2.).clamp(super::RETRY_PAUSE_S, 300.);
+        (left > pause + 60.).then_some(pause)
+    }
+
+    /// Changed inputs start a new run by themselves, at most three times an
+    /// hour for one commit. A PR that keeps changing needs a person.
+    pub(super) fn may_restart(&self) -> Result<bool> {
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row(
+            "SELECT count(*)<3 FROM review_runs old JOIN review_runs r
+             ON old.account=r.account AND old.key=r.key AND old.head=r.head
+             WHERE r.id=?1 AND old.state='cancelled' AND old.started>?2",
+            params![self.id, now() - 3600.],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The input a base child had, given the same assignment.
+    pub(super) fn base_discussion(&self) -> Result<Option<String>> {
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT input_hash FROM review_tasks WHERE run_id=?1 AND task_id='base'
+                 AND state='succeeded' ORDER BY attempt DESC LIMIT 1",
+                [&self.id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The order and input hash of a child's latest success.
+    pub(super) fn latest_input(&self, task: &str) -> Result<Option<(i64, String)>> {
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT rowid,input_hash FROM review_tasks WHERE run_id=?1 AND task_id=?2
+                 AND state='succeeded' ORDER BY attempt DESC LIMIT 1",
+                [&self.id, task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// A clean child has nothing that a new comment could confirm or refute.
+    /// Its usage is already part of the base total.
+    pub(super) fn clean_base_child(&self, name: &str, input: &str) -> Result<Option<Verdict>> {
+        let task = format!("base/{name}");
+        // Only the latest result counts. An earlier model may have missed what
+        // its replacement reported.
+        let hash = digest(input);
+        if self.latest_input(&task)?.is_none_or(|(_, h)| h != hash) {
+            return Ok(None);
+        }
+        let saved = self.saved_verdict(&task, Some(&hash))?;
+        let clean = |v: &Verdict| v.findings.is_empty() && v.resolved.is_empty();
+        Ok(saved.filter(clean).map(|mut v| {
+            let m = &mut v.meta;
+            for n in [
+                &mut m.input_tokens,
+                &mut m.output_tokens,
+                &mut m.cached_tokens,
+                &mut m.turns,
+            ] {
+                *n = n.map(|_| 0);
+            }
+            m.cost_usd = m.cost_usd.map(|_| 0.);
+            v
+        }))
+    }
+
+    /// The time the discussion pass repeats: children with findings and the
+    /// final lead. None when the first pass had no children.
+    pub(super) fn recheck_work(&self, parallel: usize) -> Result<Option<Duration>> {
+        let tasks: Vec<(String, f64)> = {
+            let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rows = conn.prepare(
+                "SELECT task_id,max(finished-started) FROM review_tasks WHERE run_id=?1
+                 AND task_id GLOB 'base/*' AND state='succeeded' GROUP BY task_id",
+            )?;
+            let rows = rows.query_map([&self.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        let (mut longest, mut total, mut lead) = (0f64, 0f64, 0f64);
+        for (task, secs) in tasks {
+            if task == "base/plan" {
+                continue;
+            } else if task.starts_with("base/lead_") {
+                lead += secs;
+            } else if self
+                .saved_verdict(&task, None)?
+                .is_none_or(|v| !v.findings.is_empty() || !v.resolved.is_empty())
+            {
+                longest = longest.max(secs);
+                total += secs;
+            }
+        }
+        let secs = longest.max(total / parallel.max(1) as f64) + lead;
+        Ok(Some(Duration::try_from_secs_f64(secs.max(0.))?))
     }
 
     pub fn time_left(&self) -> Result<Duration> {
@@ -427,7 +553,7 @@ impl Run {
             WHERE id=?1 AND generation=?2 AND state='active' AND (snapshot IS NULL OR snapshot=?3)",
                 params![self.id, self.generation, snapshot, manifest, base]
             )? == 1,
-            self.hold("review.snapshot_changed")
+            self.stale()
         );
         let prior = conn
             .query_row(
@@ -438,12 +564,15 @@ impl Run {
             )
             .optional()?;
         if let Some((task, input)) = prior {
-            let discussion = discussion.ok_or_else(|| self.hold("review.snapshot_changed"))?;
+            // Unreadable comments are an outage, not a change.
+            let discussion = discussion.ok_or_else(|| {
+                crate::reviewer::TransientService(crate::i18n::t(
+                    &self.lang,
+                    "review.discussion_unavailable",
+                ))
+            })?;
             if task == "discussion" {
-                ensure!(
-                    input == digest(discussion),
-                    self.hold("review.snapshot_changed")
-                );
+                ensure!(input == digest(discussion), self.stale());
                 return Ok(Phase::Discussion);
             }
             if input != digest(discussion) {
@@ -697,7 +826,7 @@ impl Run {
 /// Missing or inconsistent execution records are a completion failure and
 /// must never fall through to the outage approval rule.
 pub(super) fn block(err: anyhow::Error) -> anyhow::Error {
-    if err.is::<Hold>() || err.is::<crate::reviewer::TransientService>() {
+    if err.is::<Hold>() || err.is::<Stale>() || err.is::<crate::reviewer::TransientService>() {
         err
     } else {
         Hold(format!("{err:#}")).into()
@@ -845,6 +974,8 @@ impl Ticket {
         let state = match result {
             Ok(v) if v.partial() => "partial",
             Ok(_) => "succeeded",
+            // The service never reviewed anything. Keep the attempt.
+            Err(e) if e.is::<crate::reviewer::TransientService>() => "waiting",
             Err(e)
                 if !e.is::<Hold>()
                     && !e.is::<crate::review::CoverageFailure>()

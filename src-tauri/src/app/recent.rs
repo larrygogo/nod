@@ -79,6 +79,7 @@ pub(crate) fn tray_items_say_what_the_window_says() {
         review_url: None,
         error: None,
         wait_until: 0.0,
+        retry_at: 0.0,
         running_engine: String::new(),
         running_model: String::new(),
         wait_signin: false,

@@ -1,5 +1,6 @@
 //! Restart and budget tests using the real PR store, task journal and delivery path.
 use super::*;
+use rusqlite::params;
 
 fn configured(en: &Engine, max_requests: u32) -> Engine {
     with_cfg(en, |cfg| {
@@ -114,9 +115,11 @@ fn resume_ignores_presentation_and_scheduling_but_not_evidence_policy() {
         if changed {
             c.orchestration.callers = crate::config::Callers::Required;
         }
+        let first = e(&en).run_id;
         let d = resume(&en, &f, dir.path());
-        assert_eq!(e(&d.engine).coverage_blocked, changed);
+        // Nothing saved under the old policy may be published.
         assert_eq!(f.w().posts.is_empty(), changed);
+        assert_eq!(e(&d.engine).run_id != first, changed);
         assert_eq!(budget(&db).2, 1);
         assert_eq!(f.w().asked.len(), 1);
     }
@@ -172,13 +175,45 @@ fn changed_patch_or_identity_invalidates_checkpoint_even_for_trusted_author() {
             )
             .unwrap();
         }
+        let old = e(&en).run_id;
         let d = resume(&en, &f, dir.path());
-        assert_eq!(e(&d.engine).status, "failed");
-        assert!(e(&d.engine).coverage_blocked);
-        assert_eq!(budget(&db).4, "failed");
+        // The old result is gone. A new run starts without a click.
+        assert!(!["failed", "posted"].contains(&e(&d.engine).status.as_str()));
+        assert_eq!(e(&d.engine).error, None);
+        assert_eq!(budget(&db).4, "cancelled");
         assert_eq!(f.w().asked.len(), 1);
         assert!(f.w().posts.is_empty());
+        d.engine.review_one(&f.pr());
+        assert_eq!(e(&d.engine).status, "posted");
+        assert_ne!(e(&d.engine).run_id, old);
+        assert_eq!(f.w().asked.len(), 2);
     }
+}
+
+#[test]
+fn a_pr_that_keeps_changing_is_held_after_three_new_starts() {
+    let (f, engine, dir) = setup();
+    let en = configured(&engine, 9);
+    let db = stop_before_commit(&f, &en, dir.path());
+    let run = e(&en).run_id;
+    for i in 0..3 {
+        db.execute(
+            "INSERT INTO review_runs(id,account,key,head,branch,dry_run,generation,state,started,
+             deadline,attempt_limit,request_limit)
+             SELECT ?1,account,key,head,branch,dry_run,1,'cancelled',started,deadline,1,0
+             FROM review_runs WHERE id=?2",
+            params![format!("old{i}"), run],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("review-context/diff.patch"),
+        "diff --git a/a.py b/a.py\n@@ -0,0 +1 @@\n+y\n",
+    )
+    .unwrap();
+    let d = resume(&en, &f, dir.path());
+    assert_eq!(e(&d.engine).status, "failed");
+    assert!(e(&d.engine).coverage_blocked && f.w().posts.is_empty());
 }
 
 #[test]

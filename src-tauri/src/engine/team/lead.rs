@@ -326,6 +326,7 @@ impl Session<'_> {
             let mut previous: Option<Meta> = None;
             let mut tried = None;
             let mut errors = vec![];
+            let mut outage = true;
             for attempt in 0..2 {
                 self.active()?;
                 let Some(pick) = candidate(cfg, &candidates, tried) else {
@@ -356,6 +357,7 @@ impl Session<'_> {
                 ) {
                     Ok(answer) => answer,
                     Err(err) => {
+                        outage &= err.is::<reviewer::TransientService>();
                         errors.push(format!("{label} · {err}"));
                         continue;
                     }
@@ -377,7 +379,15 @@ impl Session<'_> {
                     "分工格式或证据引用未通过校验"
                 };
                 errors.push(format!("{label} · {reason}"));
+                outage = false;
                 previous = Some(answer.meta);
+            }
+            // Without a lead this review can only be held. Finished children
+            // are kept, so waiting for the service costs nothing twice.
+            let needed = !cases.is_empty()
+                || pass.cfg.review.mode_for(&pass.pr.repo, &pass.engine.me) == ReviewMode::Multi;
+            if outage && !errors.is_empty() && needed && pass.run.outage_pause().is_some() {
+                return Err(reviewer::TransientService(errors.join("\n")).into());
             }
             // Keep reported usage even if both replies failed validation.
             // Never checkpoint, display or forward either invalid reply.

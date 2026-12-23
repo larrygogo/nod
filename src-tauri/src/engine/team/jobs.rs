@@ -1,7 +1,6 @@
 use super::*;
 use crate::config::PoolModel;
-use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 
 fn incomplete(reason: String, blocked: bool) -> Verdict {
@@ -84,76 +83,277 @@ fn failure_reason(err: &anyhow::Error, lang: &str) -> String {
     message.into()
 }
 
-/// A gateway/server outage is usually shared by many PRs and should put the
-/// review back into the normal retry lifecycle. It must not be converted into
-/// a completed-but-incomplete verdict, which would permanently block the PR.
-fn is_transient_service_error(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}").to_ascii_lowercase();
-    [
-        "http 502",
-        "http 503",
-        "http 504",
-        "status 502",
-        "status 503",
-        "status 504",
-    ]
-    .iter()
-    .any(|code| text.contains(code))
+/// What the host can do about a task that ended without a verdict.
+#[derive(Clone, Copy, PartialEq)]
+enum Remedy {
+    /// The service should work again soon. Another model or a pause helps.
+    Wait,
+    /// This route cannot answer. Only another model helps.
+    Switch,
+    /// Limits, coverage and a stopped review. No model can fix these.
+    None,
 }
 
-/// Candidate routes for one full-review lane. The lane keeps its selected
-/// route first, then may try another eligible route whose reported model
-/// identity differs from the other lane. This preserves the meaning of a
-/// dual review while allowing a temporary outage on one provider to recover
-/// without rerunning the whole PR.
-fn dual_candidates(cfg: &Config, order: &[Pick], pair: &[Pick; 2], lane: usize) -> Vec<Pick> {
-    let other = &pair[1 - lane];
-    let Some(other_id) = reviewer::independent::identity(cfg, &other.model) else {
-        return vec![pair[lane].clone()];
-    };
-    let allowed = |p: &Pick| {
-        cfg.compatible_route(p)
-            && reviewer::independent::eligible(cfg, p)
-            && reviewer::independent::identity(cfg, &p.model).is_some_and(|id| id != other_id)
-    };
-    let mut out = Vec::new();
-    if allowed(&pair[lane]) {
-        out.push(pair[lane].clone());
+struct Broken {
+    remedy: Remedy,
+    reason: String,
+}
+
+/// The reviewer answered, but its verdict does not add up.
+#[derive(Debug)]
+struct InvalidReply(String);
+impl std::fmt::Display for InvalidReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    for p in order {
-        if allowed(p) && !out.contains(p) {
-            out.push(p.clone());
-        }
+}
+impl std::error::Error for InvalidReply {}
+
+fn invalid_reply(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    err.is::<InvalidReply>()
+        || (!err.is::<review::CoverageFailure>()
+            && [
+                "malformed ",
+                "no JSON verdict",
+                "the verdict is not valid JSON",
+            ]
+            .iter()
+            .any(|s| text.starts_with(s)))
+}
+
+fn remedy(err: &anyhow::Error, deadline: f64) -> Remedy {
+    if err.is::<super::super::tasks::Hold>() || err.is::<review::CoverageFailure>() {
+        return Remedy::None;
     }
-    if out.is_empty() {
-        // Preserve the pre-existing lane error when no compatible fallback is
-        // available. The caller will report it as an incomplete check.
-        out.push(pair[lane].clone());
+    let text = format!("{err:#}");
+    if text.contains("the review was stopped") {
+        return Remedy::None;
     }
-    out
+    let outage = text.contains("cannot reach the API: ")
+        || [502, 503, 504, 529]
+            .iter()
+            .any(|code| text.contains(&format!("the API returned HTTP {code}")));
+    match reviewer::classify(&text, crate::util::now()) {
+        _ if outage => Remedy::Wait,
+        // A limit that lifts after this run ends is not worth waiting for.
+        reviewer::Trouble::Quota { until } if until.is_none_or(|at| at < deadline) => Remedy::Wait,
+        _ => Remedy::Switch,
+    }
+}
+
+fn lane_of(job: &Job) -> usize {
+    usize::from(job.role == Role::Second)
+}
+
+fn child_name(index: usize, job: &Job) -> String {
+    format!("{}_{index}", job.role.name())
+}
+
+fn child_input(job: &Job, first: bool, discussion: &str, pick: &Pick) -> Result<String> {
+    Ok(serde_json::to_string(&(
+        1,
+        job,
+        first,
+        discussion,
+        &pick.engine,
+        &pick.model,
+    ))?)
+}
+
+/// The next route for one full-review lane. It must differ from the model of
+/// the other lane, or the two reviews would not be independent.
+fn next_route(
+    cfg: &Config,
+    order: &[Pick],
+    pair: &[Pick; 2],
+    lane: usize,
+    tried: &[Pick],
+) -> Option<Pick> {
+    let id = |p: &Pick| reviewer::independent::identity(cfg, &p.model);
+    let other = id(&pair[1 - lane])?;
+    order
+        .iter()
+        .find(|p| {
+            **p != pair[lane]
+                && !tried.contains(p)
+                && cfg.compatible_route(p)
+                && reviewer::independent::eligible(cfg, p)
+                && id(p).is_some_and(|x| x != other)
+        })
+        .cloned()
 }
 
 impl Session<'_> {
+    pub(super) fn lanes(&self) -> Option<[Pick; 2]> {
+        self.pair.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(super) fn dispatch(
         &self,
         plan: &Plan,
         done: &mut Vec<Verdict>,
         started: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<()> {
+        let mut slots: Vec<_> = done.drain(..).map(Some).collect();
+        slots.resize_with(plan.jobs.len(), || None);
+        self.restore_lanes(plan)
+            .map_err(super::super::tasks::block)?;
+        let mut tried = vec![];
+        loop {
+            let broken = self.fill(plan, &mut slots, started)?;
+            if broken.is_empty() {
+                break;
+            }
+            // One lane is one model reviewing the whole patch. Move all of its
+            // tasks to the next route. The other lane keeps its results.
+            let moved = broken.iter().find_map(|(i, b)| {
+                let lane = lane_of(&plan.jobs[*i]);
+                self.next_lane(plan, &slots, lane, b.remedy, &tried)
+                    .map(|next| (lane, next, &b.reason))
+            });
+            if let Some((lane, next, reason)) = moved {
+                crate::warn!(
+                    "{}: {reason}; moving this review to {} {}",
+                    self.pass.pr.tracking_key(),
+                    next.engine,
+                    next.model
+                );
+                for (job, slot) in plan.jobs.iter().zip(&mut slots) {
+                    if lane_of(job) == lane {
+                        *slot = None;
+                    }
+                }
+                let mut pair = self.pair.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pair) = pair.as_mut() {
+                    tried.push(std::mem::replace(&mut pair[lane], next));
+                }
+                continue;
+            }
+            let outage = broken.iter().find(|(_, b)| b.remedy == Remedy::Wait);
+            if let Some((i, b)) = outage.filter(|_| self.pass.run.outage_pause().is_some()) {
+                let task = plan.jobs[*i].display(self.en);
+                return Err(reviewer::TransientService(format!("{task} · {}", b.reason)).into());
+            }
+            // Nothing more to try in time. Keep what the other tasks found.
+            for (i, b) in broken {
+                slots[i] = Some(incomplete(b.reason, false));
+            }
+        }
+        done.extend(slots.into_iter().flatten());
+        if let Some(v) = done.first_mut().filter(|_| !tried.is_empty()) {
+            // The replaced results are not part of the total.
+            v.meta.partial_usage = true;
+        }
+        Ok(())
+    }
+
+    /// After a pause or in the discussion pass, continue on the route that
+    /// last answered. Going back could lose what the replacement reported.
+    fn restore_lanes(&self, plan: &Plan) -> Result<()> {
+        let Some(mut pair) = self.lanes() else {
+            return Ok(());
+        };
+        let run = self.pass.run;
+        let first = plan.jobs.iter().position(|j| j.role.base());
+        let now = digest(self.pass.discussion);
+        let mut phases = vec![(self.pass.phase, Some(now))];
+        if self.pass.phase == Phase::Discussion {
+            phases.push((Phase::Base, run.base_discussion()?));
+        }
+        for (lane, route) in pair.iter_mut().enumerate() {
+            for (phase, discussion) in &phases {
+                let Some(discussion) = discussion else {
+                    continue;
+                };
+                let mut latest: Option<(i64, Pick)> = None;
+                for (i, job) in plan.jobs.iter().enumerate() {
+                    if lane_of(job) != lane {
+                        continue;
+                    }
+                    let task = format!("{}/{}", phase.id(), child_name(i, job));
+                    let Some((row, hash)) = run.latest_input(&task)? else {
+                        continue;
+                    };
+                    for p in &self.order {
+                        if digest(child_input(job, Some(i) == first, discussion, p)?) == hash
+                            && latest.as_ref().is_none_or(|(r, _)| *r < row)
+                        {
+                            latest = Some((row, p.clone()));
+                        }
+                    }
+                }
+                if let Some((_, p)) = latest {
+                    *route = p;
+                    break;
+                }
+            }
+        }
+        let id = |p: &Pick| reviewer::independent::identity(self.pass.cfg, &p.model);
+        if id(&pair[0]).is_some() && id(&pair[0]) != id(&pair[1]) {
+            *self.pair.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+        }
+        Ok(())
+    }
+
+    fn next_lane(
+        &self,
+        plan: &Plan,
+        slots: &[Option<Verdict>],
+        lane: usize,
+        remedy: Remedy,
+        tried: &[Pick],
+    ) -> Option<Pick> {
+        if remedy == Remedy::None {
+            return None;
+        }
+        let pair = self.lanes()?;
+        let mut again = remedy == Remedy::Switch;
+        for (_, slot) in plan
+            .jobs
+            .iter()
+            .zip(slots)
+            .filter(|(j, _)| lane_of(j) == lane)
+        {
+            if let Some(v) = slot {
+                // Another model may miss a reported problem. Never drop it.
+                if !v.findings.is_empty() {
+                    return None;
+                }
+                again = true;
+            }
+        }
+        // Finished and failed tasks need another attempt on the new route.
+        if again && tried.len() + 1 >= self.pass.cfg.review.max_attempts as usize {
+            return None;
+        }
+        next_route(self.pass.cfg, &self.order, &pair, lane, tried)
+    }
+
+    /// Run the open tasks. After a failure that another model or a pause may
+    /// fix, start no more. Return once the running tasks have saved their results.
+    fn fill(
+        &self,
+        plan: &Plan,
+        slots: &mut [Option<Verdict>],
+        started: &(dyn Fn(&str, &str) + Sync),
+    ) -> Result<Vec<(usize, Broken)>> {
         let limit = if self.multi {
             self.pass.cfg.review.orchestration.parallel_per_pr
         } else {
             1
         };
-        let mut slots: Vec<_> = done.drain(..).map(Some).collect();
-        slots.resize_with(plan.jobs.len(), || None);
         let first = plan.jobs.iter().position(|j| j.role.base()).unwrap();
         // Refill one slot as soon as a result arrives. Waiting for a whole
         // batch lets a long full review stall every remaining partition.
-        std::thread::scope(|scope| -> Result<()> {
+        std::thread::scope(|scope| -> Result<Vec<(usize, Broken)>> {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut running = HashSet::new();
+            let mut broken = vec![];
             while slots.iter().any(Option::is_none) {
+                if !broken.is_empty() && running.is_empty() {
+                    break;
+                }
                 if let Err(err) = self.active() {
                     if !err.is::<super::super::tasks::Hold>() {
                         return Err(err);
@@ -209,6 +409,9 @@ impl Session<'_> {
                     _ => 1,
                 });
                 ready.truncate(limit.saturating_sub(running.len()));
+                if !broken.is_empty() {
+                    ready.clear();
+                }
                 for i in ready {
                     running.insert(i);
                     let tx = tx.clone();
@@ -224,14 +427,10 @@ impl Session<'_> {
                     running.remove(&i);
                     slots[i] = Some(match result {
                         Ok(Ok(v)) => v,
-                        Ok(Err(err)) => {
-                            if is_transient_service_error(&err) {
-                                // Do not turn a temporary provider outage into
-                                // a manual/partial verdict. The outer engine
-                                // will schedule the whole review for retry.
-                                return Err(reviewer::TransientService(format!("{err:#}")).into());
-                            }
-                            incomplete(failure_reason(&err, &self.pass.cfg.language), false)
+                        Ok(Err(b)) if b.remedy == Remedy::None => incomplete(b.reason, false),
+                        Ok(Err(b)) => {
+                            broken.push((i, b));
+                            continue;
                         }
                         Err(_) => {
                             let reason = if self.en {
@@ -244,20 +443,19 @@ impl Session<'_> {
                     });
                 }
             }
-            Ok(())
-        })?;
-        done.extend(slots.into_iter().flatten());
-        Ok(())
+            Ok(broken)
+        })
     }
 
-    fn pick(&self, index: usize, job: &Job) -> &Pick {
-        if let Some(pair) = &self.pair {
-            return &pair[usize::from(job.role == Role::Second)];
+    fn pick(&self, index: usize, job: &Job) -> Pick {
+        if let Some(pair) = self.lanes() {
+            return pair[lane_of(job)].clone();
         }
         // Keep the checkpoint key stable even if another task rejects a
         // route mid-review. The router skips it at dispatch.
         preferred(self.pass.cfg, job.role.name(), &self.order)
             .unwrap_or(&self.order[index % self.order.len()])
+            .clone()
     }
 
     fn job(
@@ -266,47 +464,42 @@ impl Session<'_> {
         job: &Job,
         first: bool,
         started: &dyn Fn(&str, &str),
-    ) -> Result<Verdict> {
+    ) -> std::result::Result<Verdict, Broken> {
         let pass = self.pass;
         let pick = self.pick(index, job);
-        let name = format!("{}_{index}", job.role.name());
-        let input = serde_json::to_string(&(
-            1,
-            job,
-            first,
-            digest(pass.discussion),
-            &pick.engine,
-            &pick.model,
-        ))?;
-        let mut failed = vec![];
-        let ask = |limited: &Config| -> Result<Verdict> {
+        let name = child_name(index, job);
+        let input = |discussion: &str| child_input(job, first, discussion, &pick);
+        let reuse = || -> Result<Option<Verdict>> {
+            if pass.phase != Phase::Discussion {
+                return Ok(None);
+            }
+            match pass.run.base_discussion()? {
+                Some(base) => pass.run.clean_base_child(&name, &input(&base)?),
+                None => Ok(None),
+            }
+        };
+        let host = |err: anyhow::Error| Broken {
+            remedy: Remedy::None,
+            reason: failure_reason(&super::super::tasks::block(err), &pass.cfg.language),
+        };
+        if let Some(v) = reuse().map_err(host)? {
+            return Ok(v);
+        }
+        let input = input(&digest(pass.discussion)).map_err(host)?;
+        let ask = |limited: &Config, failed: &mut Vec<Failed>| -> Result<Verdict> {
             started(&pick.engine, &pick.model);
             let mut cfg = reviewer::registry::with_pick(limited, &pick.engine, &pick.model);
             if self.dual {
-                // Keep this lane independent from the other one, while
-                // allowing a temporary provider outage to fail over to an
-                // eligible route with a different model identity.
-                let lane = usize::from(job.role == Role::Second);
-                let candidates = self
-                    .pair
-                    .as_ref()
-                    .map(|pair| dual_candidates(pass.cfg, &self.order, pair, lane))
-                    .unwrap_or_else(|| vec![pick.clone()]);
-                let mut engines = Vec::new();
-                let mut pool = BTreeMap::new();
-                for candidate in candidates {
-                    if !engines.contains(&candidate.engine) {
-                        engines.push(candidate.engine.clone());
-                    }
-                    pool.entry(candidate.engine)
-                        .or_insert_with(Vec::new)
-                        .push(PoolModel {
-                            model: candidate.model,
-                            weight: 1,
-                        });
-                }
-                cfg.review.engines = Some(engines);
-                cfg.review.pool = pool;
+                // Never let one task fail over alone. Its lane would then mix
+                // two models, or meet the other lane on the same one.
+                cfg.review.engines = Some(vec![pick.engine.clone()]);
+                cfg.review.pool = BTreeMap::from([(
+                    pick.engine.clone(),
+                    vec![PoolModel {
+                        model: pick.model.clone(),
+                        weight: 1,
+                    }],
+                )]);
             }
             let dir = tempfile::Builder::new().prefix("nod-agent-").tempdir()?;
             let ctx = dir.path();
@@ -364,7 +557,7 @@ impl Session<'_> {
                 pass.wt,
                 ctx,
                 pass.discussion,
-                &mut failed,
+                failed,
                 &|_, _| {},
             )?;
             self.active()?;
@@ -374,7 +567,6 @@ impl Session<'_> {
                 .iter()
                 .map(|f| f.identity())
                 .collect::<HashSet<_>>();
-            let prior = v.findings.len();
             // A PR discussion can contain closed threads even on a first
             // review. Follow reconcile's first-review rule. No child can
             // close an ID that belongs to a different assignment.
@@ -390,69 +582,115 @@ impl Session<'_> {
                     f.path = path.to_owned();
                 }
             }
-            v.findings.retain(|f| {
-                scope.contains(f.path.as_str())
-                    || history
-                        .findings
-                        .iter()
-                        .any(|old| old.path == f.path && old.identity() == f.issue_id)
-            });
-            let outside = prior - v.findings.len();
-            let unknown = v
-                .resolved
-                .iter()
-                .filter(|r| !ids.contains(&r.issue_id))
-                .count();
-            if outside > 0 || unknown > 0 {
-                v.resolved.clear();
-                v.require_manual(
-                    if self.en {
-                        format!("Findings outside assigned files · {outside} · Unassigned resolutions · {unknown}")
-                    } else {
-                        format!("超出任务范围 · 其他文件中的问题 {outside} 条 · 未分配的关闭记录 {unknown} 条")
-                    },
-                );
+            // A reviewer following a call can find a real problem in another
+            // file. Keep it like a single review does. The task that owns the
+            // file still has to cover it.
+            let (inside, mut outside): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut v.findings).into_iter().partition(|f| {
+                    scope.contains(f.path.as_str())
+                        || history
+                            .findings
+                            .iter()
+                            .any(|old| old.path == f.path && old.identity() == f.issue_id)
+                });
+            v.findings = inside;
+            let unchecked = outside.len();
+            outside.retain(|f| !review::blocks_approval(f) || !f.verification.trim().is_empty());
+            let unchecked = unchecked - outside.len();
+            if unchecked > 0 {
+                v.require_manual(if self.en {
+                    format!("Findings outside assigned files without evidence · {unchecked}")
+                } else {
+                    format!("其他文件中的问题缺少依据 · {unchecked} 条")
+                });
             }
-            review::reconcile(&mut v, &history.findings, |_| false, self.en)?;
+            for f in &mut outside {
+                // Join the open issue it repeats, if any. Otherwise it is new.
+                let mut same = pass
+                    .history
+                    .findings
+                    .iter()
+                    .filter(|old| old.subject() == f.subject());
+                f.issue_id = match (same.next(), same.next()) {
+                    (Some(old), None) => old.identity(),
+                    _ => String::new(),
+                };
+                f.status = "new".into();
+            }
+            // Only the task that was given an issue can close it.
+            v.resolved.retain(|r| ids.contains(&r.issue_id));
+            review::reconcile(&mut v, &history.findings, |_| false, self.en)
+                .map_err(|err| InvalidReply(format!("{err:#}")))?;
             // The parent assigns stable IDs across the union. A child cannot
             // invent an ID that binds an issue to some other task's history.
             for f in &mut v.findings {
                 f.normalize_open_id(&ids);
             }
+            v.findings.append(&mut outside);
             Ok(v)
         };
-        match pass.run.child(
-            pass.phase,
-            &name,
-            &input,
-            pass.cfg,
-            || Permit::acquire(pass, false),
-            ask,
-        ) {
-            Ok(v) => Ok(v),
-            Err(err) => {
-                if is_transient_service_error(&err) {
-                    // Let the outer review lifecycle retry the PR. Turning a
-                    // temporary provider outage into a manual verdict would
-                    // make the failure permanent after this child finishes.
-                    return Err(reviewer::TransientService(format!("{err:#}")).into());
+        let run = |failed: &mut Vec<Failed>| {
+            pass.run.child(
+                pass.phase,
+                &name,
+                &input,
+                pass.cfg,
+                || Permit::acquire(pass, false),
+                |limited| {
+                    ask(limited, failed).map_err(|err| {
+                        // Record a wait, so an outage does not use up attempts.
+                        if remedy(&err, pass.run.deadline) == Remedy::Wait {
+                            reviewer::TransientService(format!("{err:#}")).into()
+                        } else {
+                            err
+                        }
+                    })
+                },
+            )
+        };
+        let mut failed = vec![];
+        let mut result = run(&mut failed);
+        let mut retried = false;
+        if result.as_ref().is_err_and(invalid_reply) && pass.cfg.review.max_attempts > 1 {
+            // One garbled answer should not cost the other tasks their work.
+            let mut again = vec![];
+            retried = true;
+            match run(&mut again) {
+                // The attempts were already used up before a restart.
+                Err(err) if again.is_empty() && err.is::<super::super::tasks::Hold>() => {}
+                second => {
+                    result = second.map(|mut v| {
+                        v.meta.partial_usage = true;
+                        v
+                    });
+                    failed = again;
                 }
-                // Failover joins errors in attempt order. Attribute the last
-                // failure to its own route and preserve host-level holds.
-                let (engine, model, cause) = match failed.last() {
-                    Some(f)
-                        if !err.is::<super::super::tasks::Hold>()
-                            && !err.is::<review::CoverageFailure>()
-                            && err.to_string().ends_with(&f.error) =>
-                    {
-                        (&f.engine, &f.model, anyhow::anyhow!("{}", f.error))
-                    }
-                    _ => (&pick.engine, &pick.model, err),
-                };
-                let reason = failure_reason(&cause, &pass.cfg.language);
-                Ok(incomplete(format!("{engine} · {model} · {reason}"), false))
             }
         }
+        result.map_err(|err| {
+            let remedy = match remedy(&err, pass.run.deadline) {
+                // The second attempt is spent.
+                Remedy::Switch if retried => Remedy::None,
+                other => other,
+            };
+            // Failover joins errors in attempt order. Attribute the last
+            // failure to its own route and preserve host-level holds.
+            let (engine, model, cause) = match failed.last() {
+                Some(f)
+                    if !err.is::<super::super::tasks::Hold>()
+                        && !err.is::<review::CoverageFailure>()
+                        && err.to_string().ends_with(&f.error) =>
+                {
+                    (&f.engine, &f.model, anyhow::anyhow!("{}", f.error))
+                }
+                _ => (&pick.engine, &pick.model, err),
+            };
+            let reason = failure_reason(&cause, &pass.cfg.language);
+            Broken {
+                remedy,
+                reason: format!("{engine} · {model} · {reason}"),
+            }
+        })
     }
 }
 
@@ -470,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_candidates_keep_lanes_on_distinct_model_identities() {
+    fn a_lane_only_moves_to_a_model_the_other_lane_does_not_use() {
         let mut cfg = Config::default();
         cfg.review.engines = Some(vec!["api:a".into(), "api:b".into(), "api:c".into()]);
         cfg.review.apis = vec![api("a", "alpha"), api("b", "beta"), api("c", "gamma")];
@@ -490,12 +728,37 @@ mod tests {
         ];
         let pair = [order[0].clone(), order[1].clone()];
 
-        let first = dual_candidates(&cfg, &order, &pair, 0);
-        assert_eq!(first, [order[0].clone(), order[2].clone()]);
-        assert!(!first.iter().any(|p| p.model == "beta"));
+        for lane in 0..2 {
+            assert_eq!(
+                next_route(&cfg, &order, &pair, lane, &[]),
+                Some(order[2].clone())
+            );
+            assert_eq!(next_route(&cfg, &order, &pair, lane, &order[2..]), None);
+        }
+        // Once one lane has moved, the other cannot follow it.
+        let moved = [order[2].clone(), order[1].clone()];
+        assert_eq!(
+            next_route(&cfg, &order, &moved, 1, &[]),
+            Some(order[0].clone())
+        );
+        assert_eq!(next_route(&cfg, &order, &moved, 1, &order[..1]), None);
+    }
 
-        let second = dual_candidates(&cfg, &order, &pair, 1);
-        assert_eq!(second, [order[1].clone(), order[2].clone()]);
-        assert!(!second.iter().any(|p| p.model == "alpha"));
+    #[test]
+    fn only_service_trouble_is_worth_waiting_for() {
+        for (text, wait) in [
+            ("the API returned HTTP 503: down", true),
+            ("cannot reach the API: Dns Failed", true),
+            ("the API returned HTTP 429: too many requests", true),
+            ("the API returned HTTP 400: see http 503 in the docs", false),
+            ("the API returned HTTP 401: bad key", false),
+        ] {
+            let got = remedy(&anyhow::anyhow!("{text}"), f64::MAX);
+            assert_eq!(got == Remedy::Wait, wait, "{text}");
+        }
+        let path = review::CoverageFailure("missing the API returned HTTP 503.md".into());
+        assert!(remedy(&path.into(), f64::MAX) == Remedy::None);
+        let later = anyhow::anyhow!("rate limit, try again in 2 hours");
+        assert!(remedy(&later, crate::util::now() + 60.) == Remedy::Switch);
     }
 }

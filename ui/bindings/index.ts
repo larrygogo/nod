@@ -41,6 +41,10 @@ running_engine: string, running_model: string,
  */
 wait_until: number,
 /**
+ * An interrupted review continues by itself at this time (unix seconds); 0 = no such pause.
+ */
+retry_at: number,
+/**
  * While waiting: the engine cannot run (signed out, not installed) rather than out of quota.
  */
 wait_signin: boolean,

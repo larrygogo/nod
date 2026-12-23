@@ -914,9 +914,11 @@ impl Engine {
                     if let Ok(latest) = self.forge.discussion(pr) {
                         if latest != disc && !latest.is_empty() {
                             if phase == tasks::Phase::Discussion {
-                                return Err(
-                                    tasks::Hold(t(self.lang(), "review.snapshot_changed")).into()
-                                );
+                                return Err(tasks::Stale(t(
+                                    self.lang(),
+                                    "review.snapshot_changed",
+                                ))
+                                .into());
                             }
                             trace::emit(
                                 pr,
@@ -927,11 +929,14 @@ impl Engine {
                             // Keep the first pass for inspection only. Never
                             // publish it or treat its resolutions as current.
                             let retained = run.initial_findings_notice();
-                            // A discussion pass replays all assignments. Allow for
-                            // reuse of planning and a faster second pass, but don't
-                            // launch the team with only a fraction of its budget.
-                            let minimum =
-                                std::time::Duration::from_secs((v.meta.duration_s / 2).max(15));
+                            // Clean assignments are reused. Allow for a faster second
+                            // pass over the others, but don't launch it with only a
+                            // fraction of the time it needs.
+                            let work = run
+                                .recheck_work(cfg.review.orchestration.parallel_per_pr)
+                                .map_err(tasks::block)?
+                                .unwrap_or(std::time::Duration::from_secs(v.meta.duration_s));
+                            let minimum = (work / 2).max(std::time::Duration::from_secs(15));
                             let recheck = run.time_left().and_then(|left| {
                                 if left < minimum {
                                     let reason = if self.lang() == "en" {
@@ -1115,11 +1120,54 @@ impl Engine {
                     info!("{key}: PR head changed during checkout, waiting for fresh metadata");
                     return;
                 }
-                error!("{key}: review failed: {err:#}");
                 let text = format!("{err:#}");
+                // The model service is down. Finished tasks are kept, so wait and
+                // resume this run without using up an attempt or adding a round.
+                let pause = err
+                    .is::<crate::reviewer::TransientService>()
+                    .then(|| run.outage_pause())
+                    .flatten();
+                // Saved work for other inputs is discarded with its run. A linked
+                // group still needs a person.
+                let restart = err.is::<tasks::Stale>()
+                    && self.store.get(&key).is_some_and(|e| e.linked.is_none())
+                    && run.may_restart().unwrap_or(false);
+                if pause.is_some() || restart {
+                    let kept = run.commit(&key, |e| {
+                        if !e.matches_pr(pr) || e.aborted {
+                            return;
+                        }
+                        e.status = "retry".into();
+                        if let Some(pause) = pause {
+                            // Never let a later failure approve this unfinished review.
+                            e.coverage_blocked = true;
+                            e.attempts = e.attempts.saturating_sub(1);
+                            // Not a quota or sign-in wait.
+                            e.waits = 0;
+                            e.retry_at = now() + pause;
+                            e.error = Some(truncate(&text, 800));
+                        } else {
+                            e.run_id.clear();
+                            e.attempts = 0;
+                            e.retry_at = 0.;
+                            e.error = None;
+                        }
+                    });
+                    match kept {
+                        Ok(()) if restart => {
+                            info!("{key}: review inputs changed, starting a new review")
+                        }
+                        Ok(()) => warn!("{key}: {text}; resuming the review later"),
+                        Err(err) => error!("{key}: could not persist the retry: {err:#}"),
+                    }
+                    return;
+                }
+                error!("{key}: review failed: {text}");
                 // A coverage error can contain arbitrary changed paths. A file
                 // called quota.rs must not send this PR into unlimited backoff.
-                let hold = err.is::<tasks::Hold>();
+                let hold = err.is::<tasks::Hold>()
+                    || err.is::<tasks::Stale>()
+                    || err.is::<crate::reviewer::TransientService>();
                 let coverage_failure = hold || err.is::<review::CoverageFailure>();
                 let trouble = if coverage_failure {
                     crate::reviewer::Trouble::Other
