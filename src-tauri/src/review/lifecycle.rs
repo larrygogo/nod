@@ -30,6 +30,11 @@ impl Finding {
         if rank(&other) < rank(self) {
             std::mem::swap(self, &mut other);
         }
+        for name in std::mem::take(&mut other.found_by) {
+            if !self.found_by.contains(&name) {
+                self.found_by.push(name);
+            }
+        }
         if self.issue_id.is_empty() && !other.issue_id.is_empty() {
             self.issue_id.clone_from(&other.issue_id);
             self.status.clone_from(&other.status);

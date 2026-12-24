@@ -18,6 +18,16 @@ project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Stream Chat Completions reviews and rechecks to reduce gateway timeouts during long reasoning. Nod still accepts JSON replies and falls back when an endpoint rejects streaming.
+- Simplify review details. History lists every round, including the current one, with its time and issue counts by severity. Failed rounds explain the cause in plain words.
+- Show who checked what on the review itself instead of a separate tab. Each check has a readable name, what it was asked to look at, its files and its conclusion. Every issue names the checks that found it, and history marks multi-agent and two-model reviews. Reviews from before this version lack these details.
+- When a dual-model review has only one usable model, finish one full review and keep the result local instead of stopping at once. The review explains what is missing and links to the settings.
+- Required caller checks no longer hold a review because a `.env` file or template changed. When a check does need a person, the reason now says which files to look at.
+- Keep the page still when a scrollbar appears.
+- Keep finished tasks when a model service fails during a multi-agent or dual-model review. Nod moves the affected full review to another enabled model, or pauses and resumes the unfinished tasks before the deadline. Outages do not use up attempts.
+- Wait out short API rate limits and continue the same task. Parallel tasks using the same address and key wait together, instead of failing, changing models and pausing the whole review.
+- Start a new review when Nod, its settings or the PR content changed during a review. After three new starts for one commit within an hour, Nod asks for a manual check.
+- When new comments arrive, recheck only the tasks that reported or closed an issue.
+- Ask once more after a malformed or contradictory task reply. Keep issues found outside a task's assigned files when they include evidence.
 - Keep failed and incomplete reviews in the offline benchmark and separate holdout cases from tuning data.
 
 ## [0.1.14] - 2026-12-21

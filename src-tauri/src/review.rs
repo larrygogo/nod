@@ -19,6 +19,19 @@ pub const SCHEMA: &str = include_str!("../assets/schema.json");
 const PROMPT_ZH: &str = include_str!("../assets/review.zh-CN.md");
 const PROMPT_EN: &str = include_str!("../assets/review.en.md");
 
+/// What one check of a split review looked at and concluded.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(default)]
+pub(crate) struct TaskNote {
+    /// A short name from the lead. Empty for the fixed checks.
+    pub title: String,
+    pub focus: String,
+    /// How many files it covers, and the first of them.
+    pub count: u32,
+    pub files: Vec<String>,
+    pub result: String,
+}
+
 /// A field the schema does not have (a model adding "suggestion", say) is left out, not a reason to drop the review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Finding {
@@ -41,6 +54,9 @@ pub struct Finding {
     /// one on a line the PR did not change pre-existing: a missing field never lets an issue through.
     #[serde(default = "introduced_unless_told")]
     pub introduced_by_pr: bool,
+    /// The checks of a split review that reported it, by task name. Set by the host, never by a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found_by: Vec<String>,
 }
 
 fn introduced_unless_told() -> bool {
@@ -258,6 +274,7 @@ pub fn validate_verdict(v: &Value) -> Result<Verdict> {
     for f in &mut verdict.findings {
         // "High" and " high" mean high; anything else is still refused
         f.severity = f.severity.trim().to_lowercase();
+        f.found_by.clear();
     }
     for f in &verdict.findings {
         if !SEVERITIES.contains(&f.severity.as_str()) {
@@ -933,6 +950,7 @@ pub mod tests {
             title: "x".into(),
             body: "y".into(),
             introduced_by_pr: introduced,
+            found_by: vec![],
         }
     }
     pub fn clean() -> Verdict {

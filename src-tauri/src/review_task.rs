@@ -37,6 +37,10 @@ pub(crate) trait TaskBudget: std::fmt::Debug + Send + Sync {
         None
     }
     fn remaining(&self) -> Result<Duration>;
+    /// Whether the review still wants an answer. Checked during a wait.
+    fn active(&self) -> Result<()> {
+        self.remaining().map(|_| ())
+    }
     fn select_engine(&self, engine: &str, model: &str) -> Result<()>;
     fn reserve(&self, timeout: Duration) -> Result<Duration>;
     fn record_reads(&self, recheck: bool, reads: &[Read<'_>]) -> Result<()>;

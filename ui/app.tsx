@@ -266,7 +266,7 @@ function StatusPill() {
       <span class="dot" />
       <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : statusPillLabel(s)}</span>
       <button class="status-pill-act" title={act} aria-label={act} onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
-        <Icon name={paused ? "play" : "pause"} size={12} />
+        <Icon name={paused ? "play" : "pause"} size={13} />
       </button>
     </div>
   );

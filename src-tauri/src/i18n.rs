@@ -50,6 +50,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("note.delivery_partial", "批准已生效，部分评论或总结仍待确认。Nod 会核对回执，只补发确定缺失的内容。", "Approval is in effect. Some comments or the summary remain unconfirmed. Nod will check receipts and retry only known missing items."),
     ("note.delivery_handled", "你已将本次投递标为已处理。Nod 已停止补发，平台回执记录保持原样。", "You marked this delivery as handled. Nod stopped retries and kept the existing receipts."),
     ("review.deadline", "本轮审查已超时，已停止自动批准。", "This review reached its deadline. Automatic approval is on hold."),
+    ("review.discussion_unavailable", "暂时读不到 PR 评论。", "The PR comments cannot be read right now."),
     ("review.snapshot_changed", "评审输入或策略已变化，无法安全续审，请重新审查。", "The review inputs or policy changed. Start a new review."),
     ("review.request_limit", "无法为本轮分配更多模型请求，已停止自动批准。", "No more model requests can be reserved for this run. Automatic approval is on hold."),
     ("review.attempt_limit", "本轮任务已达到尝试次数上限，请重新审查。", "This task reached its attempt limit. Start a new review."),

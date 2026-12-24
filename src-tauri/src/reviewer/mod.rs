@@ -651,6 +651,11 @@ fn next_local(now: f64, h: u32, min: u32) -> Option<f64> {
 /// When a quota message says the limit lifts: "…|1736280000" (Claude), "try again in 2 hours 5 minutes" (Codex),
 /// "retry in 23.5s" / "retry after 60 seconds" (Gemini, APIs). Kept within a minute and a day from now.
 fn reset_time(m: &str, now: f64) -> Option<f64> {
+    Some(reset_at(m, now)?.clamp(now + 60.0, now + 86400.0))
+}
+
+/// The same time exactly as stated (`m` in lower case). An API's limit per minute often lifts within seconds.
+fn reset_at(m: &str, now: f64) -> Option<f64> {
     use regex_lite::Regex;
     let at = if let Some(c) = Regex::new(r"\|(\d{10})\b").unwrap().captures(m) {
         c[1].parse::<f64>().ok()?
@@ -693,7 +698,7 @@ fn reset_time(m: &str, now: f64) -> Option<f64> {
         }
         now + secs
     };
-    Some(at.clamp(now + 60.0, now + 86400.0))
+    Some(at)
 }
 
 /// One review engine: turn a prompt and a checkout into a verdict.

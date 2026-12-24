@@ -666,7 +666,10 @@ fn post(
     let url = req.url();
     let mut tries = 0;
     let mut gw_tries = 0;
+    let limit_key = limit_key(&cfg.review.api);
+    let mut limited = (0u32, Duration::ZERO);
     loop {
+        wait_for_limit(cfg, &limit_key, remaining()).map_err(std::io::Error::other)?;
         let remaining_request = cfg
             .reserve_request(remaining())
             .map_err(std::io::Error::other)?;
@@ -692,6 +695,29 @@ fn post(
                 crate::warn!("{url} returned HTTP {code}; trying again");
                 std::thread::sleep(GATEWAY_RETRIES[gw_tries]);
                 gw_tries += 1;
+            }
+            // Too many requests this minute. The conversation is intact, so wait and send the same request again.
+            // A long wait or a used-up quota goes back to the caller, which can change models or pause.
+            Err(ureq::Error::Status(429, res)) => {
+                let header = res
+                    .header("Retry-After")
+                    .and_then(|s| s.trim().parse().ok());
+                let text = res.into_string().unwrap_or_default();
+                let wait = limit_wait(header, &text, limited.0).filter(|wait| {
+                    limited.1 + *wait <= LIMIT_TOTAL && remaining() > *wait + LIMIT_MARGIN
+                });
+                let Some(wait) = wait else {
+                    return Err(ureq::Error::Status(
+                        429,
+                        ureq::Response::new(429, "Too Many Requests", &text)?,
+                    ));
+                };
+                limited = (limited.0 + 1, limited.1 + wait);
+                crate::warn!(
+                    "{url} returned HTTP 429; trying again in {:.0}s",
+                    wait.as_secs_f64().ceil()
+                );
+                hold_requests(&limit_key, wait);
             }
             Ok(res) => {
                 // Some compatible endpoints ignore stream and return a regular JSON reply.
@@ -767,6 +793,9 @@ pub(crate) fn lead(
                 anyhow!("HTTP {code}")
             }
         }
+        ureq::Error::Status(code @ (429 | 502..=504 | 529), _) => {
+            super::TransientService(format!("HTTP {code}")).into()
+        }
         ureq::Error::Status(code, _) => anyhow!("HTTP {code}"),
         _ if start.elapsed() >= timeout => {
             let seconds = timeout.as_secs_f64();
@@ -776,11 +805,15 @@ pub(crate) fn lead(
                 anyhow!("请求超时（{seconds:.1} 秒）")
             }
         }
-        _ => anyhow!(if en {
-            "Request failed or unreadable response"
-        } else {
-            "请求失败或响应无法解析"
-        }),
+        _ => super::TransientService(
+            if en {
+                "Request failed or unreadable response"
+            } else {
+                "请求失败或响应无法解析"
+            }
+            .into(),
+        )
+        .into(),
     })?;
     let choice = &response["choices"][0];
     if choice["finish_reason"] == "length" || choice["message"]["tool_calls"].is_array() {
@@ -898,6 +931,91 @@ const CONNECT_RETRIES: [Duration; 3] = [
 const GATEWAY_RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 #[cfg(test)]
 const GATEWAY_RETRIES: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(40)];
+
+/// The longest single wait and the most one request waits in total for a rate limit to lift.
+const LIMIT_WAIT: Duration = Duration::from_secs(60);
+const LIMIT_TOTAL: Duration = Duration::from_secs(180);
+/// First wait when the limit is hit. It doubles, because tasks that wake together can hit the limit again.
+#[cfg(not(test))]
+const LIMIT_STEP: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const LIMIT_STEP: Duration = Duration::from_millis(20);
+/// Time that must be left for the answer after a wait.
+#[cfg(not(test))]
+const LIMIT_MARGIN: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const LIMIT_MARGIN: Duration = Duration::from_millis(100);
+
+/// How long to wait after an HTTP 429, or None when waiting here does not help.
+fn limit_wait(retry_after: Option<u64>, body: &str, tries: u32) -> Option<Duration> {
+    let step = LIMIT_STEP * 2u32.pow(tries.min(5));
+    let now = crate::util::now();
+    let body = body.to_lowercase();
+    let hint = retry_after
+        .map(Duration::from_secs)
+        .or_else(|| Duration::try_from_secs_f64(super::reset_at(&body, now)? - now).ok());
+    match hint {
+        Some(hint) if hint <= LIMIT_WAIT => Some(hint.max(step).min(LIMIT_WAIT)),
+        Some(_) => None,
+        // No time given. Two short tries, unless the message says the quota is used up.
+        None => {
+            let spent = [
+                "usage limit",
+                "session limit",
+                "quota",
+                "billing",
+                "credit",
+                "balance",
+                "余额",
+                "额度",
+            ];
+            (tries < 2 && !spent.iter().any(|w| body.contains(w))).then_some(step * 3)
+        }
+    }
+}
+
+/// Endpoints with one address and key share a limit, whatever the model. Hold their requests together,
+/// or each parallel task would use up the next minute's requests finding out for itself.
+fn limit_key(a: &crate::config::ApiEngine) -> String {
+    crate::review_task::digest(format!("{}\n{}", a.base_url.trim_end_matches('/'), a.key))
+}
+
+fn held() -> &'static Mutex<HashMap<String, Instant>> {
+    static HELD: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    HELD.get_or_init(Mutex::default)
+}
+
+fn hold_requests(key: &str, wait: Duration) {
+    let until = Instant::now() + wait;
+    let mut held = held().lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.entry(key.to_owned()).or_insert(until);
+    *at = (*at).max(until);
+}
+
+/// Wait until requests with this key may go out again. Never use up the time left for the request itself.
+fn wait_for_limit(cfg: &Config, key: &str, budget: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let until = held()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied();
+        let left = until.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        if left.is_zero() || start.elapsed() + left + LIMIT_MARGIN > budget {
+            return Ok(());
+        }
+        if crate::util::stop_requested("") {
+            bail!("the review was stopped");
+        }
+        if let Some(task) = &cfg.task {
+            task.active()?;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
+}
 
 // Let a relay recover once without restarting sibling tasks.
 #[cfg(not(test))]
@@ -5411,6 +5529,96 @@ approve_recommended: {} unable: {:?}",
     }
 
     #[test]
+    fn a_short_rate_limit_continues_the_same_conversation() {
+        let limited = r#"{"error":{"message":"API key rate limit exceeded (25/25 requests per minute); retry after 50ms"}}"#;
+        let f = fake::serve(vec![
+            (ROUTE, 200, call("c1", "search", json!({"pattern":"run"}))),
+            (ROUTE, 429, limited.into()),
+            (ROUTE, 429, limited.into()),
+            (ROUTE, 200, reply(&verdict(true))),
+        ]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let v = Api
+            .ask(&config(&f.url, 200), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended);
+        let sent = bodies(&f);
+        assert_eq!(sent.len(), 4);
+        assert!(!tool_results(&sent[1]).is_empty());
+        assert!(sent[2..].iter().all(|body| body == &sent[1]));
+    }
+
+    #[test]
+    fn a_long_rate_limit_or_used_up_quota_is_returned_with_its_message() {
+        for text in [
+            "upstream account active session limit reached; retry in 319s",
+            "You've reached your 5-hour usage limit",
+        ] {
+            let f = fake::serve(vec![(ROUTE, 429, text.into())]);
+            let err = post(
+                &config(&f.url, 0),
+                &json!({"model":"m","messages":[]}),
+                Duration::from_secs(900),
+                true,
+            )
+            .unwrap_err();
+            let ureq::Error::Status(429, res) = err else {
+                panic!("{err}")
+            };
+            assert_eq!(res.into_string().unwrap(), text);
+            assert_eq!(bodies(&f).len(), 1);
+        }
+    }
+
+    #[test]
+    fn rate_limit_waits_follow_the_server_and_grow() {
+        let wait = |header, body: &str, tries| limit_wait(header, body, tries);
+        let secs = Duration::from_secs;
+        assert_eq!(wait(Some(7), "retry after 1s", 0), Some(secs(7)));
+        assert_eq!(wait(Some(61), "", 0), None);
+        let hinted = wait(None, "Rate limit exceeded; retry after 5s", 0).unwrap();
+        assert!(hinted > secs(4) && hinted <= secs(5), "{hinted:?}");
+        assert_eq!(wait(Some(0), "", 3), Some(LIMIT_STEP * 8));
+        assert_eq!(wait(None, "too many requests", 1), Some(LIMIT_STEP * 6));
+        assert_eq!(wait(None, "too many requests", 2), None);
+    }
+
+    #[test]
+    fn a_rate_limit_holds_other_models_on_the_same_key_only() {
+        let f = fake::serve(vec![(ROUTE, 200, reply("{}"))]);
+        let cfg = config(&f.url, 0);
+        hold_requests(&limit_key(&cfg.review.api), Duration::from_millis(600));
+        let ask = |cfg: &Config| {
+            let start = Instant::now();
+            post(
+                cfg,
+                &json!({"model":"m","messages":[]}),
+                Duration::from_secs(30),
+                true,
+            )
+            .unwrap();
+            start.elapsed()
+        };
+        let mut other_key = cfg.clone();
+        other_key.review.api.key = "sk-other".into();
+        assert!(ask(&other_key) < Duration::from_millis(400));
+        let mut other_model = cfg.clone();
+        other_model.review.api.model = "another".into();
+        assert!(ask(&other_model) >= Duration::from_millis(100));
+        // Too little time left to wait: send it now.
+        hold_requests(&limit_key(&cfg.review.api), Duration::from_secs(60));
+        let start = Instant::now();
+        post(
+            &cfg,
+            &json!({"model":"m","messages":[]}),
+            Duration::from_secs(30),
+            true,
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn transient_502_is_retried_before_failing() {
         let f = fake::serve(vec![
             (ROUTE, 502, "<html>502 Bad Gateway</html>".into()),
@@ -5495,6 +5703,7 @@ approve_recommended: {} unable: {:?}",
             title: "bug".into(),
             body: "still broken".into(),
             introduced_by_pr: true,
+            found_by: vec![],
         };
         let dup_finding = crate::review::Finding {
             line: 2,

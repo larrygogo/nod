@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::forge::{is_network, is_rate_limited};
 use crate::record::Entry;
+use crate::review::TaskNote;
 use crate::util::now;
 use crate::{config, worker};
 
@@ -451,6 +452,8 @@ pub(crate) struct ExecutionTask {
     pub engine: String,
     pub model: String,
     pub requests: u32,
+    /// None for reviews from before Nod kept it.
+    pub note: Option<TaskNote>,
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -556,10 +559,12 @@ impl Reviews {
             .optional()?;
         if let Some(row) = &mut view {
             // The run was matched against both account and PR above. Never
-            // expose checkpoint contents, prompts or model-generated task names.
+            // expose checkpoint contents or prompts. Notes were checked for secrets when written.
             let mut query = self.conn.prepare(
-                "SELECT task_id,attempt,state,coalesce(engine,''),coalesce(model,''),requests
-                 FROM review_tasks WHERE run_id=?1 ORDER BY rowid",
+                "SELECT t.task_id,t.attempt,t.state,coalesce(t.engine,''),coalesce(t.model,''),t.requests,
+                        n.note,n.result
+                 FROM review_tasks t LEFT JOIN review_notes n ON n.run_id=t.run_id AND n.task_id=t.task_id
+                 WHERE t.run_id=?1 ORDER BY t.rowid",
             )?;
             let tasks = query.query_map([id], |r| {
                 Ok(ExecutionTask {
@@ -569,6 +574,16 @@ impl Reviews {
                     engine: r.get(3)?,
                     model: r.get(4)?,
                     requests: r.get(5)?,
+                    note: r
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|text| serde_json::from_str::<TaskNote>(&text).ok())
+                        .map(|note| {
+                            Ok::<_, rusqlite::Error>(TaskNote {
+                                result: r.get(7)?,
+                                ..note
+                            })
+                        })
+                        .transpose()?,
                 })
             })?;
             for task in tasks {
@@ -632,7 +647,8 @@ mod tests {
              VALUES('id','github','o/r#1','abc','main',0,2,'active',1,30,2,3,2);
              INSERT INTO review_tasks(run_id,task_id,attempt,generation,input_hash,state,started)
              VALUES('id','base',1,1,'a','interrupted',1),('id','base',2,2,'a','running',2),
-                   ('id','base/plan',1,2,'secret','succeeded',3);",
+                   ('id','base/plan',1,2,'secret','succeeded',3);
+             INSERT INTO review_notes VALUES('id','base/plan','{\"title\":\"Login\",\"count\":2}','fine');",
         )
         .unwrap();
         let reviews = Reviews::from_connection(db).unwrap();
@@ -648,6 +664,10 @@ mod tests {
         assert_eq!(x.started, 1.);
         assert_eq!(x.tasks[0].task, "base/plan");
         assert_eq!(x.tasks[0].state, "succeeded");
+        let note = x.tasks[0].note.as_ref().unwrap();
+        assert_eq!((note.title.as_str(), note.count), ("Login", 2));
+        assert_eq!(note.result, "fine");
+        assert!(x.phases[0].note.is_none());
         assert!(x.active);
         assert_eq!(x.deadline, 30.);
         assert!(reviews

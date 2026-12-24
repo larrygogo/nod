@@ -141,6 +141,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 :hover::-webkit-scrollbar-thumb { background-color: var(--scroll); }
 ::-webkit-scrollbar-thumb:hover { background-color: var(--scroll-hover); border-width: 2px; }
 ::-webkit-scrollbar-button { display: none; height: 0; width: 0; }
+/* keep the scrollbar's room, so content does not shift when it appears */
+.page, .split-detail, .scroll, .dialog-body, .setup-scroll { scrollbar-gutter: stable; }
 
 body {
   font: var(--w-regular) 13px/1.55 var(--font);
@@ -717,7 +719,7 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .filter-bar .icon-btn { width: 24px; height: 24px; color: var(--warn); }
 .filter-bar.info { background: var(--accent-bg); color: var(--accent-fg); border-color: color-mix(in srgb, var(--accent) 20%, transparent); }
 .filter-bar.info .icon-btn { color: var(--accent-fg); }
-.filter-bar.incident-bar { align-items: flex-start; background: var(--bad-bg); color: var(--text-1); border-color: color-mix(in srgb, var(--bad) 22%, transparent); }
+.filter-bar.incident-bar { align-items: flex-start; height: auto; min-height: 32px; padding-block: 6px; background: var(--bad-bg); color: var(--text); border-color: color-mix(in srgb, var(--bad) 22%, transparent); }
 .filter-bar.incident-bar > .icon { color: var(--bad); margin-top: 2px; }
 .filter-bar.incident-bar .grow { display: grid; gap: 2px; min-width: 0; }
 .filter-bar.incident-bar .small { color: var(--text-2); line-height: 1.45; }
@@ -943,27 +945,6 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .who-chip:hover, .who-chip[aria-expanded="true"] { background: var(--surface-2); color: var(--text); }
 .who-chip:hover .icon, .who-chip[aria-expanded="true"] .icon, .who-chip:focus-visible .icon { opacity: 1; }
 
-/* Multi-round trend card */
-.trend {
-  margin: 0 0 16px; padding: 14px 16px; border-radius: var(--r-md);
-  background: var(--bg); border: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 10px;
-}
-.trend-bars { display: grid; gap: 6px; height: 70px; }
-.trend-col { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
-.trend-stack { flex: 1; width: 100%; max-width: 18px; display: flex; flex-direction: column-reverse; gap: 2px; }
-.trend-stack .seg { display: block; border-radius: 3px; min-height: 3px; }
-.trend-stack .seg.high, .trend-legend i.high { background: var(--bad-fill); }
-.trend-stack .seg.medium, .trend-legend i.medium { background: var(--warn-fill); }
-.trend-stack .seg.low, .trend-legend i.low { background: color-mix(in srgb, var(--busy) 75%, var(--surface)); }
-.trend-stack .seg.nit, .trend-legend i.nit { background: var(--border-strong); }
-.trend-stack .seg.none { height: 2px; background: var(--border-strong); }
-.trend-n { display: grid; place-items: center; height: 14px; font-size: 10.5px; line-height: 1; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.trend-n.good { color: var(--good); }
-.trend-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-2); }
-.trend-legend span { display: inline-flex; align-items: center; gap: 4px; }
-.trend-legend i { width: 7px; height: 7px; border-radius: 2px; }
-.trend-legend .icon { color: var(--good); }
 
 /* Rounds & findings */
 .detail section { margin: 18px 0; }
@@ -1483,7 +1464,6 @@ details.more-opts > .fields { margin-top: 10px; }
 .reasons-box b { font-weight: var(--w-semibold); margin-right: 4px; }
 .reasons-box.muted { background: var(--surface-2); }
 .reasons-box.muted > .icon { color: var(--text-3); }
-.trend { background: transparent; border: 0; padding: 0; }
 .split .back { display: none; margin: 0 0 10px -6px; }
 .split .back .icon { transform: rotate(180deg); }
 .home-btn { display: none; }
@@ -1548,7 +1528,7 @@ details.more-opts > .fields { margin-top: 10px; }
 
 .split-detail { container-type: inline-size; }
 .paused-bar { padding-right: 4px; }
-.paused-bar .btn { color: var(--warn); }
+.paused-bar .btn, .paused-bar .btn .icon, .status-pill.paused .status-pill-act { color: var(--warn); }
 .reviews-split .back { display: none; }
 @media (max-width: 760px) {
   .split .back { display: inline-flex; }

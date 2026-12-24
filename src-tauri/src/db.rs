@@ -98,6 +98,11 @@ CREATE TRIGGER IF NOT EXISTS review_run_removed AFTER DELETE ON review_runs
     END;
 CREATE TRIGGER IF NOT EXISTS review_pr_removed AFTER DELETE ON prs
     BEGIN DELETE FROM review_runs WHERE account=OLD.account AND key=OLD.key; END;
+CREATE TABLE IF NOT EXISTS review_notes (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL, note TEXT NOT NULL, result TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id,task_id));
+CREATE TRIGGER IF NOT EXISTS review_notes_removed AFTER DELETE ON review_runs
+    BEGIN DELETE FROM review_notes WHERE run_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS review_effects (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, key TEXT NOT NULL, head TEXT NOT NULL,
     scope TEXT NOT NULL, intent TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,

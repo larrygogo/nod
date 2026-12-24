@@ -15,7 +15,21 @@ title: string | null, error: string | null, action: string | null, last_poll: nu
 
 export type DeliveryCheck = { id: string, head: string, event: string, };
 
-export type ExecutionTask = { task: string, attempt: number, state: string, engine: string, model: string, requests: number, };
+export type TaskNote = {
+/**
+ * A short name from the lead. Empty for the fixed checks.
+ */
+title: string, focus: string,
+/**
+ * How many files it covers, and the first of them.
+ */
+count: number, files: Array<string>, result: string, };
+
+export type ExecutionTask = { task: string, attempt: number, state: string, engine: string, model: string, requests: number,
+/**
+ * None for reviews from before Nod kept it.
+ */
+note: TaskNote | null, };
 
 export type ExecutionView = { tasks: Array<ExecutionTask>, phases: Array<ExecutionTask>, started: number, requests: number, limit: number, attempts: number, interrupted: number, deadline: number, active: boolean, };
 
@@ -40,6 +54,10 @@ running_engine: string, running_model: string,
  * A retry waits for the engine's quota until this time (unix seconds); 0 = not waiting for quota.
  */
 wait_until: number,
+/**
+ * An interrupted review continues by itself at this time (unix seconds); 0 = no such pause.
+ */
+retry_at: number,
 /**
  * While waiting: the engine cannot run (signed out, not installed) rather than out of quota.
  */
@@ -102,7 +120,11 @@ export type FeedbackRequest = { account: string, key: string, run: string, head:
 
 export type Lesson = { event: string, key: string, guidance: string, expires: number, };
 
-export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, body?: string, verification?: string, path: string, line: number, introduced_by_pr: boolean, };
+export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, body?: string, verification?: string, path: string, line: number, introduced_by_pr: boolean,
+/**
+ * Task names of the checks that reported it, in a split review.
+ */
+found_by: Array<string>, };
 
 export type RoundView = {
 /**

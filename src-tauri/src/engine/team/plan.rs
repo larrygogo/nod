@@ -111,6 +111,8 @@ pub(super) struct Proposal {
     role: Role,
     files: Vec<String>,
     focus: String,
+    #[serde(default)]
+    title: String,
     depends_on: Vec<String>,
 }
 
@@ -170,6 +172,18 @@ pub(super) struct Job {
     pub files: Vec<usize>,
     pub focus: String,
     pub after: Vec<String>,
+    /// What the window and the summary call this check. Not part of the assignment a reviewer gets.
+    #[serde(skip)]
+    pub title: String,
+}
+
+/// A name is only for reading. An unusable one is dropped and never fails the plan.
+fn short_title(raw: &str) -> String {
+    let title = raw.trim();
+    if title.chars().count() > 40 || title.chars().any(char::is_control) {
+        return String::new();
+    }
+    title.to_owned()
 }
 
 impl Job {
@@ -179,6 +193,7 @@ impl Job {
             ("host_bugs", false) => "全量缺陷审查",
             ("host_second", true) => "Second full review",
             ("host_second", false) => "第二路全量审查",
+            _ if !self.title.is_empty() => &self.title,
             _ => &self.label,
         }
     }
@@ -189,6 +204,7 @@ impl Job {
             role,
             files: (0..n).collect(),
             focus: String::new(),
+            title: String::new(),
             after: vec![],
         }
     }
@@ -340,6 +356,7 @@ impl Plan {
                 role,
                 files,
                 focus: p.focus,
+                title: short_title(&p.title),
                 after: p.depends_on,
             });
         }
