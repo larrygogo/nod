@@ -84,8 +84,8 @@ test("each check has one row: its latest pass and attempt, with every call it to
       task("discussion/module_0", 5, "beta"),
     ],
   };
-  const names = (x) => checkRows(x).map(({ job, tries, count }) => [job.task, job.attempt, tries, count]);
-  expect(names(run)).toEqual([["base/second_1", 1, 1, 4], ["discussion/module_0", 1, 1, 10]]);
+  const names = (x) => checkRows(x).map(({ job, retries }) => [job.task, job.attempt, retries]);
+  expect(names(run)).toEqual([["base/second_1", 1, 0], ["discussion/module_0", 1, 1]]);
   // rows keep their place while the review runs
   expect(names({ ...run, active: true }).map((x) => x[0])).toEqual(["discussion/module_0", "base/second_1"]);
   // planning only shows while it runs or when it failed

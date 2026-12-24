@@ -38,7 +38,8 @@ export function checkRows(run: ExecutionView) {
   if (!run.active) rows.sort((a, b) => Number(broken(b)) - Number(broken(a)));
   return rows.map((job) => {
     const all = jobs.filter((x) => checkName(x) === checkName(job));
-    return { job, tries: all.filter((x) => x.task === job.task).length, count: requests(all) };
+    // The recheck is a task of its own, not a retry of the first pass.
+    return { job, retries: all.length - new Set(all.map((x) => x.task)).size };
   });
 }
 
