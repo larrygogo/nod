@@ -5703,6 +5703,7 @@ approve_recommended: {} unable: {:?}",
             title: "bug".into(),
             body: "still broken".into(),
             introduced_by_pr: true,
+            found_by: vec![],
         };
         let dup_finding = crate::review::Finding {
             line: 2,

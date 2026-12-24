@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { failureReasons, needsYou } from "../ui/derive";
-import { byAgent, byModel, checkRows, displaySummary, failedStage, failureKind, hasProcess, liveTasks, needsSecondModel, reviewHistory } from "../ui/review-execution";
+import { checkRows, disputeNotes, displaySummary, failedStage, failureKind, foundBy, hasProcess, needsSecondModel, reviewHistory, reviewMode } from "../ui/review-execution";
 
 test("disputed evidence needs attention without inventing an engine outage", () => {
   const current = { status: "failed", pr_state: "open", engine: "api", disputed: true, at: 12, rounds: [] };
@@ -24,45 +24,6 @@ test("the failed discussion step stays visible after fallback and omits repaired
 const task = (task, requests, model, state = "succeeded", attempt = 1) =>
   ({ task, requests, model, state, attempt });
 
-test("model totals include direct parent calls, retries and unknown models exactly once", () => {
-  const run = {
-    phases: [task("base", 0, ""), task("discussion", 3, "alpha")],
-    tasks: [
-      task("base/plan", 2, "", "partial"),
-      task("base/module_0", 4, "alpha", "interrupted"),
-      task("base/module_0", 6, "beta", "succeeded", 2),
-    ],
-  };
-  expect(byModel(run).map(x => [x.model, x.count, x.tasks.length])).toEqual([
-    ["alpha", 7, 2], ["beta", 6, 1], ["", 2, 1],
-  ]);
-  expect(byModel({ phases: [task("base", 0, "")], tasks: [] })).toEqual([]);
-});
-
-test("Agent totals keep engine identity separate from the model", () => {
-  const run = {
-    phases: [{ task: "base", attempt: 1, state: "succeeded", engine: "codex", model: "", requests: 2 }],
-    tasks: [
-      { task: "base/module_0", attempt: 1, state: "succeeded", engine: "api", model: "alpha", requests: 4 },
-      { task: "base/bugs_0", attempt: 1, state: "succeeded", engine: "api", model: "beta", requests: 3 },
-      { task: "base/verify_0", attempt: 1, state: "succeeded", engine: "", model: "gamma", requests: 1 },
-    ],
-  };
-  expect(byAgent(run).map(x => [x.agent, x.count, x.tasks.length])).toEqual([
-    ["api", 7, 2], ["codex", 2, 1], ["__auto__", 1, 1],
-  ]);
-});
-
-test("live status uses the latest attempt and separates discussion from the initial review", () => {
-  const tasks = [
-    task("base/plan", 1, "alpha", "succeeded", 2),
-    task("base/plan", 1, "alpha", "failed"),
-    task("discussion/plan", 2, "", "partial"),
-    task("discussion/bugs_0", 8, "beta", "running"),
-  ];
-  expect(liveTasks({ tasks })).toEqual({ complete: 1, pending: [tasks[3], tasks[2]] });
-});
-
 test("an earlier review of the same head belongs in history until this run has its own verdict", () => {
   const prior = { sha: "abc", summary: "previous", findings: [] };
   const fail = { sha: "abc", error: "timeout", findings: [] };
@@ -84,14 +45,6 @@ test("a returned verdict requiring external checks is not an engine outage", () 
   expect(failureReasons([row], "api")).toEqual([]);
   const prior = { engine: "api", at: 10, error: "HTTP 503" };
   expect(failureReasons([{ ...row, rounds: [prior] }], "api")).toHaveLength(1);
-});
-
-test("a queued child is pending with no request, engine failure or usage", () => {
-  const queued = task("base/lead_0", 0, "", "queued");
-  const run = { tasks: [task("base/module_0", 1, "alpha"), queued], phases: [] };
-  expect(liveTasks(run)).toEqual({ pending: [queued], complete: 1 });
-  expect(failedStage(run)).toBeUndefined();
-  expect(byModel(run).map(x => x.model)).toEqual(["alpha"]);
 });
 
 test("only a review split into separate checks has a process to show", () => {
@@ -118,7 +71,7 @@ test("a missing second model is told apart from other manual checks", () => {
   expect(needsSecondModel("剩余时间不足，已跳过讨论复查。")).toBe(false);
 });
 
-test("checks list the unfinished one first and fold earlier attempts and the parent", () => {
+test("each check has one row: its latest pass and attempt, with every call it took", () => {
   const run = {
     active: false,
     phases: [task("base", 0, "", "partial")],
@@ -127,14 +80,33 @@ test("checks list the unfinished one first and fold earlier attempts and the par
       task("base/module_0", 2, "alpha", "failed"),
       task("base/module_0", 3, "beta", "succeeded", 2),
       task("base/second_1", 4, "beta", "failed"),
+      task("base/lead_0", 1, "alpha"),
+      task("discussion/module_0", 5, "beta"),
     ],
   };
-  const rows = checkRows(run);
-  expect(rows.map((x) => [x.job.task, x.job.attempt, x.count])).toEqual([
-    ["base/second_1", 1, 4], ["base/plan", 1, 1], ["base/module_0", 2, 5],
-  ]);
-  expect(rows[2].earlier).toEqual([run.tasks[1]]);
+  const names = (x) => checkRows(x).map(({ job, tries, count }) => [job.task, job.attempt, tries, count]);
+  expect(names(run)).toEqual([["base/second_1", 1, 1, 4], ["discussion/module_0", 1, 1, 10]]);
+  // rows keep their place while the review runs
+  expect(names({ ...run, active: true }).map((x) => x[0])).toEqual(["discussion/module_0", "base/second_1"]);
+  // planning only shows while it runs or when it failed
+  expect(names({ ...run, phases: [], tasks: [task("base/plan", 1, "alpha", "running")] })).toHaveLength(1);
   // a parent that failed after its children finished is the only place that says so
   const parent = task("base", 0, "", "failed");
-  expect(checkRows({ ...run, phases: [parent], tasks: [run.tasks[0]] })[0].job).toBe(parent);
+  expect(checkRows({ ...run, phases: [parent], tasks: [run.tasks[2]] })[0].job).toBe(parent);
+});
+
+test("a round says how it was reviewed and which checks found an issue", () => {
+  const multi = { active: false, phases: [], tasks: [task("base/plan", 1, "a"), task("base/module_0", 1, "a"), task("base/second_1", 1, "b")] };
+  expect(reviewMode(multi)).toBe("multi");
+  expect(reviewMode({ ...multi, tasks: [task("base/bugs_0", 1, "a"), task("base/second_1", 1, "b")] })).toBe("dual");
+  expect(reviewMode({ ...multi, tasks: [] })).toBeUndefined();
+  expect(reviewMode(null)).toBeUndefined();
+  expect(foundBy(multi, ["second_1", "gone"]).map((x) => x.task)).toEqual(["base/second_1"]);
+  expect(foundBy(null, ["second_1"])).toEqual([]);
+});
+
+test("a dispute shows both sides without the host's other notes", () => {
+  const side = "0123456789abcdef · Login · Fixed · guarded";
+  expect(disputeNotes(["Callers · 3 symbols", side])).toEqual(["Login · Fixed · guarded"]);
+  expect(disputeNotes(["old note"])).toEqual(["old note"]);
 });

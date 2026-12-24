@@ -1,5 +1,6 @@
 //! Merge by evidence. The lead can resolve a specific conflict between
 //! existing conclusions, but cannot create findings or authorize approval.
+use super::jobs::child_name;
 use super::plan::{Outcome, Plan, Role};
 use crate::review::{self, Verdict};
 use std::collections::{BTreeSet, HashSet};
@@ -122,6 +123,8 @@ pub(super) fn assess(plan: &Plan, results: &[Verdict], dual: bool, en: bool) -> 
             ));
         }
         for finding in &v.findings {
+            let mut finding = finding.clone();
+            finding.found_by = vec![child_name(i, job)];
             let same = out.findings.iter().position(|old| {
                 old.identity() == finding.identity()
                     || (old.subject() == finding.subject()
@@ -160,7 +163,7 @@ pub(super) fn assess(plan: &Plan, results: &[Verdict], dual: bool, en: bool) -> 
                 }
                 sources[slot].insert(lane);
             } else {
-                out.findings.push(finding.clone());
+                out.findings.push(finding);
                 sources.push(BTreeSet::from([lane]));
             }
         }

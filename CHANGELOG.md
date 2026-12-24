@@ -18,7 +18,8 @@ project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Stream Chat Completions reviews and rechecks to reduce gateway timeouts during long reasoning. Nod still accepts JSON replies and falls back when an endpoint rejects streaming.
-- Simplify review details. History lists every round, including the current one, with its time and issue counts by severity. Failed rounds explain the cause in plain words. The process tab only appears for reviews split into several checks.
+- Simplify review details. History lists every round, including the current one, with its time and issue counts by severity. Failed rounds explain the cause in plain words.
+- Show who checked what on the review itself instead of a separate tab. Each check has a readable name, what it was asked to look at, its files and its conclusion. Every issue names the checks that found it, and history marks multi-agent and two-model reviews. Reviews from before this version lack these details.
 - When a dual-model review has only one usable model, finish one full review and keep the result local instead of stopping at once. The review explains what is missing and links to the settings.
 - Required caller checks no longer hold a review because a `.env` file or template changed. When a check does need a person, the reason now says which files to look at.
 - Keep the page still when a scrollbar appears.

@@ -92,6 +92,8 @@ pub(crate) struct FindingView {
     pub(crate) path: String,
     pub(crate) line: u64,
     pub(crate) introduced_by_pr: bool,
+    /// Task names of the checks that reported it, in a split review.
+    pub(crate) found_by: Vec<String>,
 }
 
 impl From<&crate::review::Finding> for FindingView {
@@ -108,6 +110,7 @@ impl From<&crate::review::Finding> for FindingView {
             path: f.path.clone(),
             line: f.line,
             introduced_by_pr: f.introduced_by_pr,
+            found_by: f.found_by.clone(),
         }
     }
 }
@@ -221,6 +224,7 @@ pub(crate) fn project_row(
                 verification: None,
                 path: String::new(),
                 line: 0,
+                found_by: vec![],
             }
         }
     };

@@ -242,6 +242,7 @@ impl Audit {
                 line: if a.side == "old" { 0 } else { a.line },
                 introduced_by_pr: true,
                 verification: format!("{static_label} · {at} · {}", a.counterexample),
+                found_by: vec![],
             };
             v.approve_recommended &= !review::blocks_approval(&f);
             v.findings.push(f);

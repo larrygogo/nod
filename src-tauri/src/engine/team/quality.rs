@@ -336,7 +336,8 @@ impl Audit {
             Ok(mut extra) => {
                 v.meta.add_usage(&extra.meta);
                 v.meta.checks.append(&mut extra.meta.checks);
-                for finding in extra.findings {
+                for mut finding in extra.findings {
+                    finding.found_by = vec!["quality".into()];
                     if let Some(old) = v.findings.iter_mut().find(|f| {
                         f.identity() == finding.identity()
                             || (f.subject() == finding.subject() && f.line == finding.line)

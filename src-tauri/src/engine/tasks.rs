@@ -322,6 +322,43 @@ impl Run {
             .optional()?)
     }
 
+    /// What a check looks at, for the window. Only for display: a failed write never stops a review.
+    pub(super) fn describe(&self, phase: Phase, name: &str, note: &crate::review::TaskNote) {
+        let Ok(text) = serde_json::to_string(note) else {
+            return;
+        };
+        self.note(
+            "INSERT INTO review_notes(run_id,task_id,note) VALUES(?1,?2,?3)
+             ON CONFLICT(run_id,task_id) DO UPDATE SET note=excluded.note",
+            phase,
+            name,
+            &text,
+        );
+    }
+
+    /// What a check concluded, in its reviewer's words.
+    pub(super) fn conclude(&self, phase: Phase, name: &str, summary: &str) {
+        let summary = if crate::sensitive::detect(summary).is_empty() {
+            crate::util::truncate(summary.trim(), 800)
+        } else {
+            String::new()
+        };
+        self.note(
+            "UPDATE review_notes SET result=?3 WHERE run_id=?1 AND task_id=?2",
+            phase,
+            name,
+            &summary,
+        );
+    }
+
+    fn note(&self, sql: &str, phase: Phase, name: &str, text: &str) {
+        let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let task = format!("{}/{name}", phase.id());
+        if let Err(err) = conn.execute(sql, params![self.id, task, text]) {
+            crate::warn!("could not save what a check looks at: {err}");
+        }
+    }
+
     /// The order and input hash of a child's latest success.
     pub(super) fn latest_input(&self, task: &str) -> Result<Option<(i64, String)>> {
         let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());

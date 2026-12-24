@@ -1073,6 +1073,48 @@ fn an_outage_without_another_model_resumes_only_the_unfinished_task() {
 }
 
 #[test]
+fn a_split_review_keeps_what_each_check_covered_and_which_one_found_an_issue() {
+    let (f, engine, dir) = setup();
+    let mut plan = plan();
+    plan["tasks"][0]["title"] = json!("Order import");
+    let mut found = good();
+    found["summary"] = json!("one problem");
+    found["findings"] = json!([finding("medium", true, 1)]);
+    found["findings"][0]["found_by"] = json!(["made_up"]);
+    found["approve_recommended"] = json!(false);
+    let mut last = summary();
+    last["refs"] = json!(["i1"]);
+    let s = serve(vec![
+        ("model-a", plan),
+        ("model-a", found),
+        ("model-a", good()),
+        ("model-a", last),
+    ]);
+    let mut en = configured(&f, &engine, &s);
+    en.cfg.review.orchestration.parallel_per_pr = 1;
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(f.w().posts, ["COMMENT"], "{:?}", entry.error);
+    // Kept with the round, so history can show it after the next review.
+    assert_eq!(entry.rounds[0].findings[0].found_by, ["module_0"]);
+    let notes: Vec<(String, String, String)> = crate::db::connect(&dir.path().join("nod.db"))
+        .unwrap()
+        .prepare("SELECT task_id,note,result FROM review_notes ORDER BY task_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].0, "base/module_0");
+    let note: crate::review::TaskNote = serde_json::from_str(&notes[1].1).unwrap();
+    assert_eq!((note.title.as_str(), note.count), ("Order import", 1));
+    assert_eq!(note.files, ["a.py"]);
+    assert!(!note.focus.is_empty());
+    assert_eq!(notes[1].2, "one problem");
+}
+
+#[test]
 fn a_rate_limit_is_waited_out_without_moving_a_lane_or_pausing() {
     let limited = || {
         (

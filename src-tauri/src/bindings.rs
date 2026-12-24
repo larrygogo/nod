@@ -13,6 +13,7 @@ fn generated() -> String {
         crate::app::commands::view::Overview::decl(&cfg),
         crate::supervisor::Status::decl(&cfg),
         crate::supervisor::DeliveryCheck::decl(&cfg),
+        crate::review::TaskNote::decl(&cfg),
         crate::supervisor::ExecutionTask::decl(&cfg),
         crate::supervisor::ExecutionView::decl(&cfg),
         crate::app::commands::view::Row::decl(&cfg),

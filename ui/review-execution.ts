@@ -5,35 +5,6 @@ export const taskKey = (job: ExecutionTask) => `${job.task}/${job.attempt}`;
 export const isDiscussion = (job: ExecutionTask) => job.task.split("/")[0] === "discussion";
 export const requests = (jobs: ExecutionTask[]) => jobs.reduce((n, j) => n + j.requests, 0);
 
-// Parent attempts own their direct calls (single review). They do not repeat their children's requests.
-export function byModel(run: ExecutionView) {
-  const map = new Map<string, ExecutionTask[]>();
-  for (const job of [...run.phases, ...run.tasks]) {
-    if (!job.requests) continue;
-    const group = map.get(job.model) ?? [];
-    group.push(job);
-    map.set(job.model, group);
-  }
-  return Array.from(map, ([model, tasks]) => ({ model, tasks, count: requests(tasks) }))
-    .sort((a, b) => b.count - a.count);
-}
-
-/** Group recorded requests by the concrete review engine (the Agent shown to the user).
- * Empty engine ids are kept together so an automatic route is visible instead of silently
- * disappearing from the assignment view. */
-export function byAgent(run: ExecutionView) {
-  const map = new Map<string, ExecutionTask[]>();
-  for (const job of [...run.phases, ...run.tasks]) {
-    if (!job.requests) continue;
-    const agent = job.engine || "__auto__";
-    const group = map.get(agent) ?? [];
-    group.push(job);
-    map.set(agent, group);
-  }
-  return Array.from(map, ([agent, tasks]) => ({ agent, tasks, count: requests(tasks) }))
-    .sort((a, b) => b.count - a.count);
-}
-
 // Leave previous attempts in the journal, not in the live summary of the task they retried.
 export function latestTasks(jobs: ExecutionTask[]) {
   const byName = new Map<string, ExecutionTask>();
@@ -45,7 +16,12 @@ export function latestTasks(jobs: ExecutionTask[]) {
 
 const broken = (job: ExecutionTask) => ["partial", "failed", "interrupted", "cancelled"].includes(job.state);
 
-/** One row per check: its latest attempt, and the attempts before it. Unfinished checks come first. */
+/** A check's name within its pass: "discussion/module_0" repeats "base/module_0" on the newer comments. */
+export const checkName = (job: ExecutionTask) => job.task.split("/").slice(1).join("/") || job.task;
+const coordinates = (job: ExecutionTask) => /^(plan|lead_\d+)$/.test(checkName(job));
+
+/** One row per check, as it last ran. Planning and summing up look at no code, so they only show while they run or
+ *  when they went wrong. A finished review lists what went wrong first; a running one keeps its order. */
 export function checkRows(run: ExecutionView) {
   const phases = run.phases.filter((p) => {
     const children = latestTasks(run.tasks).filter((j) => j.task.startsWith(`${p.task}/`));
@@ -53,15 +29,36 @@ export function checkRows(run: ExecutionView) {
     return !children.length || p.requests > 0 || (broken(p) && !children.some(unfinished));
   });
   const jobs = [...run.tasks, ...phases];
-  const rank = (j: ExecutionTask) => broken(j) ? 0 : unfinished(j) ? 1 : 2;
-  return latestTasks(jobs).sort((a, b) => rank(a) - rank(b)).map((job) => {
-    const earlier = jobs.filter((x) => x.task === job.task && x.attempt < job.attempt);
-    return { job, earlier, count: requests([job, ...earlier]) };
+  const last = new Map<string, ExecutionTask>();
+  for (const job of latestTasks(jobs)) {
+    const seen = last.get(checkName(job));
+    if (!seen || isDiscussion(job) || !isDiscussion(seen)) last.set(checkName(job), job);
+  }
+  const rows = [...last.values()].filter((job) => !coordinates(job) || unfinished(job));
+  if (!run.active) rows.sort((a, b) => Number(broken(b)) - Number(broken(a)));
+  return rows.map((job) => {
+    const all = jobs.filter((x) => checkName(x) === checkName(job));
+    return { job, tries: all.filter((x) => x.task === job.task).length, count: requests(all) };
   });
 }
 
-/** A single agent's review is one check. Its result already says everything the process page could. */
+/** Split into checks, by a lead or as two full reviews. A single agent's review is one check. */
 export const hasProcess = (run: ExecutionView | null) => !!run && run.tasks.length > 0;
+export function reviewMode(run: ExecutionView | null): "multi" | "dual" | undefined {
+  if (!run || !hasProcess(run)) return;
+  if (run.tasks.some(coordinates)) return "multi";
+  if (run.tasks.some((j) => checkName(j).startsWith("second"))) return "dual";
+}
+
+/** The checks that reported a finding. */
+export const foundBy = (run: ExecutionView | null, names: string[]) => run && names.length
+  ? checkRows(run).map(({ job }) => job).filter((job) => names.includes(checkName(job))) : [];
+
+/** Both sides' evidence on issues the reviewers disagree about, out of a round's host notes. */
+export function disputeNotes(checks: string[]) {
+  const notes = checks.filter((x) => /^[0-9a-f]{16} · /.test(x)).map((x) => x.slice(19));
+  return notes.length ? notes : checks;
+}
 
 /** What went wrong with a review, as a text key. Unknown errors have none. */
 export function failureKind(error: string) {
@@ -95,13 +92,6 @@ export function failedStage(run: ExecutionView | null) {
 export function displaySummary(text: string, bugs: string, second: string) {
   return text.replace(/^host_(bugs|second) · /gm, (_, role) => (role === "bugs" ? bugs : second) + " · ");
 }
-export function liveTasks(run: ExecutionView) {
-  const current = latestTasks(run.tasks);
-  const priority = (job: ExecutionTask) => job.state === "running" ? 0 : job.state === "waiting" ? 2 : 1;
-  const pending = current.filter(unfinished).sort((a, b) => priority(a) - priority(b));
-  return { pending, complete: current.length - pending.length };
-}
-
 export function reviewHistory(r: Row) {
   // When a new review starts the last completed result can still be for this exact SHA.
   const pending = ["queued", "reviewing", "retry"].includes(r.status);

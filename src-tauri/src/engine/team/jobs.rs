@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::PoolModel;
+use crate::review::TaskNote;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 
@@ -146,7 +147,7 @@ fn lane_of(job: &Job) -> usize {
     usize::from(job.role == Role::Second)
 }
 
-fn child_name(index: usize, job: &Job) -> String {
+pub(super) fn child_name(index: usize, job: &Job) -> String {
     format!("{}_{index}", job.role.name())
 }
 
@@ -199,6 +200,20 @@ impl Session<'_> {
         slots.resize_with(plan.jobs.len(), || None);
         self.restore_lanes(plan)
             .map_err(super::super::tasks::block)?;
+        for (i, job) in plan.jobs.iter().enumerate() {
+            let files = job.files.iter().map(|&n| self.files[n].path.clone());
+            self.pass.run.describe(
+                self.pass.phase,
+                &child_name(i, job),
+                &TaskNote {
+                    title: job.title.clone(),
+                    focus: job.focus.clone(),
+                    count: job.files.len() as u32,
+                    files: files.take(100).collect(),
+                    result: String::new(),
+                },
+            );
+        }
         let mut tried = vec![];
         loop {
             let broken = self.fill(plan, &mut slots, started)?;
@@ -426,7 +441,11 @@ impl Session<'_> {
                     let (i, result) = rx.recv()?;
                     running.remove(&i);
                     slots[i] = Some(match result {
-                        Ok(Ok(v)) => v,
+                        Ok(Ok(v)) => {
+                            let name = child_name(i, &plan.jobs[i]);
+                            self.pass.run.conclude(self.pass.phase, &name, &v.summary);
+                            v
+                        }
                         Ok(Err(b)) if b.remedy == Remedy::None => incomplete(b.reason, false),
                         Ok(Err(b)) => {
                             broken.push((i, b));
