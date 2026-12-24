@@ -1073,6 +1073,34 @@ fn an_outage_without_another_model_resumes_only_the_unfinished_task() {
 }
 
 #[test]
+fn a_rate_limit_is_waited_out_without_moving_a_lane_or_pausing() {
+    let limited = || {
+        (
+            "POST /v1/chat/completions",
+            429,
+            r#"{"error":{"message":"API key rate limit exceeded; retry after 50ms"}}"#.to_string(),
+        )
+    };
+    let (f, engine, _dir) = setup();
+    let a = fake::serve(vec![
+        reply("model-a", good()),
+        limited(),
+        reply("model-a", summary()),
+    ]);
+    let b = fake::serve(vec![limited(), limited(), reply("model-b", good())]);
+    let c = fake::serve(vec![reply("model-c", good())]);
+    let en = three_services(&f, &engine, [&a, &b, &c]);
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(f.w().posts, ["APPROVE"], "{:?}", entry.error);
+    assert_eq!(
+        entry.verdict.unwrap().meta.actual_models,
+        ["model-a", "model-b"]
+    );
+    assert!(generations(&c).is_empty());
+}
+
+#[test]
 fn an_outage_near_the_deadline_is_held_and_never_approved() {
     let (f, engine, _dir) = setup();
     let s = fake::serve(vec![

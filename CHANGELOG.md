@@ -23,6 +23,7 @@ project uses [Semantic Versioning](https://semver.org/).
 - Required caller checks no longer hold a review because a `.env` file or template changed. When a check does need a person, the reason now says which files to look at.
 - Keep the page still when a scrollbar appears.
 - Keep finished tasks when a model service fails during a multi-agent or dual-model review. Nod moves the affected full review to another enabled model, or pauses and resumes the unfinished tasks before the deadline. Outages do not use up attempts.
+- Wait out short API rate limits and continue the same task. Parallel tasks using the same address and key wait together, instead of failing, changing models and pausing the whole review.
 - Start a new review when Nod, its settings or the PR content changed during a review. After three new starts for one commit within an hour, Nod asks for a manual check.
 - When new comments arrive, recheck only the tasks that reported or closed an issue.
 - Ask once more after a malformed or contradictory task reply. Keep issues found outside a task's assigned files when they include evidence.

@@ -892,6 +892,12 @@ impl TaskBudget for Ticket {
         self.run.time_left()
     }
 
+    fn active(&self) -> Result<()> {
+        self.remaining()?;
+        ensure!(self.run.current()?, "the review was stopped");
+        Ok(())
+    }
+
     fn reserve(&self, timeout: Duration) -> Result<Duration> {
         let result = self.remaining().and_then(|_| self.charge(timeout));
         if result.is_err() {
