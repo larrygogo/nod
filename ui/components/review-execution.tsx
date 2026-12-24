@@ -100,7 +100,7 @@ export function CheckList({ run, findings, agentName }: {
         <InfoTip text={t("rv.request_help")} /></span>}
     </div>
     <div class="review-box">
-      {rows.map(({ job: j, tries, count }) => {
+      {rows.map(({ job: j, retries }) => {
         const { note } = j;
         const found = findings?.filter((f) => f.found_by.includes(checkName(j))).length ?? 0;
         // A follow-up only confirms what others reported, so "no issues" would read as the opposite.
@@ -121,12 +121,13 @@ export function CheckList({ run, findings, agentName }: {
             <Icon name="chevron" size={14} />
           </summary>
           <div class="check-body small">
+            {focus && <><h4>{t("run.check_focus")}</h4><p>{focus}</p></>}
             {note?.result && <><h4>{t("run.check_result")}</h4><p>{note.result}</p></>}
             {!!note?.files.length && <><h4>{t("run.check_files")}</h4>
               <ul class="mono">{note.files.map((x) => <li key={x}>{x}</li>)}</ul>
               {left > 0 && <p class="muted">{t("run.files_more", { n: left })}</p>}</>}
-            <p class="muted">{[j.engine && (agentName?.(j.engine) ?? j.engine), t("run.request_count", { n: count }),
-              tries > 1 && t("run.tries", { n: tries })].filter(Boolean).join(" · ")}</p>
+            <p class="muted">{[j.engine && (agentName?.(j.engine) ?? j.engine),
+              retries > 0 && t(retries === 1 ? "run.retries_one" : "run.retries", { n: retries })].filter(Boolean).join(" · ")}</p>
           </div>
         </details>;
       })}
