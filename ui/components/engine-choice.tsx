@@ -1,6 +1,6 @@
 // Picking an engine and its model: used by the plugins page (an engine's settings) and the reviews page (review a PR by hand).
-import { useEffect, useRef, useState } from "preact/hooks";
-import { api, engineOn, type ApiModel, type ModelList } from "../api";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { api, engineOn, type ApiEndpoint, type ApiModel, type ModelList } from "../api";
 import { useStore } from "../store";
 import { Icon } from "../icons";
 import { ago, t } from "../i18n";
@@ -82,18 +82,35 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
     }
     setOpen(!open); setHi(0);
   };
-  const sync = async () => {
+  const endpoint: ApiEndpoint | undefined = engine === "api" ? draft.review.api :
+    draft.review.apis?.find((a: ApiEndpoint) => `api:${a.id}` === engine);
+  const keyName = engine === "api" ? "review.api.key" : endpoint ? `review.apis.${endpoint.id}.key` : "";
+  const run = useRef(0);
+  // Edits invalidate both pending requests without syncing on every keystroke.
+  useLayoutEffect(() => {
+    setList(null);
+    setBusy(false);
+    return () => { run.current++; };
+  }, [engine, endpoint?.protocol, endpoint?.base_url, endpoint?.key,
+    cleared.includes(keyName), !!draft._geminiNative?.includes(keyName)]);
+  const sync = async (withCache = false) => {
+    const id = ++run.current;
     setBusy(true);
-    try { setList(await api.engineModels(draft, engine, cleared)); }
-    catch (e) { setList((l) => ({ models: l?.models ?? [], at: l?.at ?? 0, error: errText(e) })); }
-    finally { setBusy(false); }
+    if (withCache) {
+      api.engineModelsCached(engine).then((l) => {
+        if (id === run.current && l) setList(current => current ?? l);
+      }).catch(() => {});
+    }
+    try {
+      const result = await api.engineModels(draft, engine, cleared);
+      if (id === run.current) setList(result);
+    } catch (e) {
+      if (id === run.current) setList((l) => ({ models: l?.models ?? [], at: l?.at ?? 0, error: errText(e) }));
+    } finally {
+      if (id === run.current) setBusy(false);
+    }
   };
-  useEffect(() => {
-    let live = true;
-    api.engineModelsCached(engine).then((l) => { if (live && l) setList(current => current ?? l); }).catch(() => {});
-    sync();
-    return () => { live = false; };
-  }, [engine]);
+  useLayoutEffect(() => { sync(true); }, [engine]);
   useEffect(() => {
     if (!open) return;
     search.current?.focus();
@@ -139,7 +156,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
           </span>
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" /></svg>
         </button>
-        <button type="button" class="icon-btn" title={t("pick.sync")} disabled={busy} onClick={sync}>
+        <button type="button" class="icon-btn" title={t("pick.sync")} disabled={busy} onClick={() => sync()}>
           {busy ? <span class="spinner" /> : <Icon name="refresh" size={15} />}
         </button>
       </div>

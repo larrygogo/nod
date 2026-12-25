@@ -213,8 +213,10 @@ and weights, and refreshes the model list. Click **Test** next to a model. Once 
 settings and rerun any incomplete reviews.
 
 For manual setup, choose Google GenAI and enter a base URL such as `https://relay.example/team/v1beta`,
-keeping any path prefix your relay requires. Nod adds the model list and generation paths.
-Reenter your key if you change the address manually.
+keeping any path prefix your relay requires. Nod uses a Bearer token for these relays and
+`x-goog-api-key` for Google's own API. If you edited just the `/v1` suffix of the same HTTPS relay
+to `/v1beta`, click **Reuse this relay’s /v1 key and sync models**. Other address changes require
+entering the key again.
 
 ### Compare engines and models
 

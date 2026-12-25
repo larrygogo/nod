@@ -17,6 +17,7 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Use Bearer authentication for native Gemini relays at `/v1beta` during model discovery, testing and reviews. Editing an endpoint now clears outdated sync errors.
 - Stream Chat Completions reviews and rechecks to reduce gateway timeouts during long reasoning. Nod still accepts JSON replies and falls back when an endpoint rejects streaming.
 - Simplify review details. History lists every round, including the current one, with its time and issue counts by severity. Failed rounds explain the cause in plain words.
 - Show who checked what on the review itself instead of a separate tab. Each check has a readable name, what it was asked to look at, its files, its conclusion and how often it was retried. Every issue names the checks that found it, and history marks multi-agent and two-model reviews. Reviews from before this version lack these details.

@@ -23,6 +23,7 @@ fn failure_reason(err: &anyhow::Error, lang: &str) -> String {
         "review.deadline",
         "review.snapshot_changed",
         "api.native_gemini",
+        "api.gemini_relay_rejected",
         "api.gemini_route",
     ] {
         let reason = crate::i18n::t(lang, key);

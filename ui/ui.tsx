@@ -346,7 +346,11 @@ export function Select({ value, options, onChange }: { value: string; options: [
         <ul class="select-menu" role="listbox" style={{ left: pos.left, top: pos.top, minWidth: pos.width }}>
           {options.map(([v, l], i) => (
             <li role="option" aria-selected={v === value} class={i === hi ? "hi" : ""}
-              onMouseEnter={() => setHi(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(i)}>
+              onMouseEnter={() => setHi(i)} onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.preventDefault(); // A wrapping label would click the trigger again.
+                pick(i);
+              }}>
               <span class="ellipsis">{l}</span>
               {v === value && <Icon name="check" size={14} />}
             </li>
