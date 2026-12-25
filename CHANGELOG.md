@@ -5,6 +5,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-25
+
 ### Added
 
 - Linked review for two or three PRs on one account. Preview revisions, compare field types and rollout order locally, and review the group again after changes. Automatic delivery is limited to comments.
