@@ -56,6 +56,9 @@ pub(crate) fn native_gemini_hint(
     if code == 400 {
         let text = text.to_ascii_lowercase();
         if text.contains("restricted to native agy harness protocols") && text.contains("/v1beta") {
+            if a.protocol == "google" && a.base_url.trim_end_matches('/').ends_with("/v1beta") {
+                return Some("api.gemini_relay_rejected");
+            }
             return Some("api.native_gemini");
         }
     }
@@ -854,6 +857,14 @@ pub(crate) fn lead(
     })
 }
 
+fn key_hint(a: &crate::config::ApiEngine) -> &'static str {
+    if a.key.trim().is_empty() {
+        "probe.key_missing"
+    } else {
+        "probe.key"
+    }
+}
+
 /// Keep credentials, response bodies and URLs out of the window's diagnostics.
 pub(super) fn probe(a: &crate::config::ApiEngine, lang: &str) -> Result<()> {
     use crate::i18n::t;
@@ -879,7 +890,7 @@ pub(super) fn probe(a: &crate::config::ApiEngine, lang: &str) -> Result<()> {
             .map_err(|_| anyhow!(t(lang, "probe.invalid")))?,
         Err(ureq::Error::Status(code, response)) => {
             let key = match code {
-                401 => "probe.key",
+                401 => key_hint(a),
                 403 => "probe.access",
                 404 => "probe.not_found",
                 429 => "probe.limit",
@@ -1129,6 +1140,21 @@ fn empty_reply(res: &Value) -> String {
     parts.join(" · ")
 }
 
+/// Antigravity-compatible relays use a Bearer token on the native Gemini
+/// route. Google's own API uses its API key header, including on /v1beta.
+fn gemini_relay(a: &crate::config::ApiEngine) -> bool {
+    if !a.base_url.trim_end_matches('/').ends_with("/v1beta") {
+        return false;
+    }
+    model_client(a)
+        .get(&a.base_url)
+        .request_url()
+        .is_ok_and(|url| {
+            let host = url.host().trim_end_matches('.');
+            host != "googleapis.com" && !host.ends_with(".googleapis.com")
+        })
+}
+
 /// A request with the endpoint's key, the way its protocol takes it.
 fn signed(a: &crate::config::ApiEngine, req: ureq::Request) -> ureq::Request {
     match a.protocol.as_str() {
@@ -1140,8 +1166,16 @@ fn signed(a: &crate::config::ApiEngine, req: ureq::Request) -> ureq::Request {
                 req.set("x-api-key", &a.key)
             }
         }
-        "google" if !a.key.is_empty() => req.set("x-goog-api-key", &a.key),
-        "google" => req,
+        "google" => {
+            let key = a.key.trim();
+            if key.is_empty() {
+                req
+            } else if gemini_relay(a) {
+                req.set("Authorization", &format!("Bearer {key}"))
+            } else {
+                req.set("x-goog-api-key", key)
+            }
+        }
         _ if a.key.is_empty() => req,
         _ => req.set("Authorization", &format!("Bearer {}", a.key)),
     }
@@ -1152,10 +1186,12 @@ pub fn models_request(a: &crate::config::ApiEngine, timeout: Duration) -> ureq::
     let base = a.base_url.trim_end_matches('/');
     let url = match a.protocol.as_str() {
         "anthropic" => format!("{base}/models?limit=1000"),
-        "google" => format!("{base}/models?pageSize=1000"),
+        "google" if !gemini_relay(a) => format!("{base}/models?pageSize=1000"),
         _ => format!("{base}/models"),
     };
-    signed(a, model_client(a).get(&url)).timeout(timeout)
+    signed(a, model_client(a).get(&url))
+        .set("Accept", "application/json")
+        .timeout(timeout)
 }
 
 /// The endpoint's models: id, the context length when the endpoint says it, and its display name.
@@ -1165,6 +1201,9 @@ pub fn list_models(
 ) -> Result<Vec<crate::config::ApiModel>> {
     let v: Value = match models_request(a, Duration::from_secs(20)).call() {
         Ok(r) => r.into_json()?,
+        Err(ureq::Error::Status(401, _)) if a.protocol == "google" => {
+            bail!("HTTP 401 · {}", crate::i18n::t(lang, key_hint(a)));
+        }
         Err(ureq::Error::Status(code, r)) => {
             // the provider's own words when it gives them ({"error": {"message": …}} or {"message": …})
             let body = r.into_string().unwrap_or_default();
@@ -3633,16 +3672,19 @@ mod tests {
             (route,200,result("plan")),
             (route,200,result(&verdict(true)))
         ]);
-        let mut cfg = config(&f.url, 0);
+        // Supply a context window so localhost does not trigger an unrelated Ollama probe.
+        let mut cfg = config(&f.url, 200);
         let a = &mut cfg.review.api;
         a.protocol = "google".into();
         a.model = "models/gemini-helium-medium".into();
         a.base_url = format!("{}/team/v1beta/", f.url);
         let req = models_request(a, Duration::from_secs(1));
-        assert_eq!(req.header("x-goog-api-key"), Some("sk-test"));
+        assert_eq!(req.header("Accept"), Some("application/json"));
         let (post, _, _) = completion_request(a, &json!({}), Duration::from_secs(1));
-        assert_eq!(post.header("x-goog-api-key"), Some("sk-test"));
-        assert_eq!(post.header("Authorization"), None);
+        for request in [req, post] {
+            assert_eq!(request.header("Authorization"), Some("Bearer sk-test"));
+            assert_eq!(request.header("x-goog-api-key"), None);
+        }
         let list = list_models(a, "zh-CN").unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "gemini-helium-medium");
@@ -3661,6 +3703,8 @@ mod tests {
         assert!(v.approve_recommended);
         assert_eq!(v.meta.model, "reported-gemini");
         let seen = f.seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/team/v1beta/models");
+        assert!(seen.iter().all(|r| r.auth == "Bearer sk-test"));
         let sent: Vec<Value> = seen
             .iter()
             .filter(|r| r.method == "POST")
@@ -3671,6 +3715,68 @@ mod tests {
             .iter()
             .all(|s| s["contents"].is_array() && s.get("messages").is_none()));
         assert!(sent[2]["tools"][0]["functionDeclarations"].is_array());
+    }
+
+    #[test]
+    fn gemini_google_api_and_keyless_endpoints_keep_their_authentication() {
+        let mut a = crate::config::ApiEngine {
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            key: "sk-test".into(),
+            protocol: "google".into(),
+            model: "gemini-4-neon-high".into(),
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(1);
+        let list = models_request(&a, timeout);
+        assert!(list.url().ends_with("/v1beta/models?pageSize=1000"));
+        for request in [list, completion_request(&a, &json!({}), timeout).0] {
+            assert_eq!(request.header("x-goog-api-key"), Some("sk-test"));
+            assert_eq!(request.header("Authorization"), None);
+        }
+
+        a.base_url = "https://relay.example/v1beta".into();
+        a.key.clear();
+        for request in [
+            models_request(&a, timeout),
+            completion_request(&a, &json!({}), timeout).0,
+        ] {
+            assert_eq!(request.header("Authorization"), None);
+            assert_eq!(request.header("x-goog-api-key"), None);
+        }
+    }
+
+    #[test]
+    fn gemini_relay_errors_describe_the_current_settings_without_replaying() {
+        let list = "GET /v1beta/models";
+        let generate = "POST /v1beta/models/gemini-4-neon-high:generateContent";
+        let f = fake::serve(vec![
+            (
+                list,
+                400,
+                "restricted to native AGY harness protocols (/v1beta) private-details".into(),
+            ),
+            (list, 401, "private-details".into()),
+            (generate, 401, "private-details".into()),
+        ]);
+        let mut a = config(&f.url, 0).review.api;
+        a.base_url = format!("{}/v1beta", f.url);
+        a.protocol = "google".into();
+        a.model = "gemini-4-neon-high".into();
+        let error = list_models(&a, "zh-CN").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "HTTP 400 · {}",
+                crate::i18n::t("zh-CN", "api.gemini_relay_rejected")
+            )
+        );
+        for (key, hint) in [("", "probe.key_missing"), ("sk-test", "probe.key")] {
+            a.key = key.into();
+            let expected = format!("HTTP 401 · {}", crate::i18n::t("zh-CN", hint));
+            assert_eq!(list_models(&a, "zh-CN").unwrap_err().to_string(), expected);
+            assert_eq!(probe(&a, "zh-CN").unwrap_err().to_string(), expected);
+        }
+        assert_eq!(f.seen.lock().unwrap().len(), 5);
     }
 
     #[test]

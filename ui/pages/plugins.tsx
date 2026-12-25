@@ -773,13 +773,18 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
   const base = String(get("base_url") ?? "");
   const native = protocol === "google" || rows.some(r => /^(models\/)?gemini-/i.test(r.id))
     ? nativeGeminiBase(base) : undefined;
-  const keep = !get("key") && secretState(loaded, draft, cleared, keyName) === "saved";
+  const keyState = secretState(loaded, draft, cleared, keyName);
+  // A manually entered /v1beta can still use the same explicit confirmation
+  // as the shortcut, but only for the saved endpoint of this engine.
+  const reuse = !get("key") && keyState === "moved" && protocol === "google" &&
+    nativeGeminiBase(secretTarget(loaded.config, keyName)) === secretTarget(draft, keyName);
+  const keep = !get("key") && (keyState === "saved" || reuse);
   const useNative = () => {
-    if (!native) return;
+    if (!native && !reuse) return;
     edit(c => {
       allowNativeKey(c, keyName, keep);
       setPath(c, `${prefix}.protocol`, "google");
-      setPath(c, `${prefix}.base_url`, native);
+      if (native) setPath(c, `${prefix}.base_url`, native);
     });
     // Refresh discovery on explicit selection, never on every URL keystroke.
     setSyncVersion(n => n + 1);
@@ -799,7 +804,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
           // an address that was empty or another protocol's usual one follows the protocol
           if (!base || PROTOCOLS.some(([, , u]) => u === base.replace(/\/$/, ""))) setPath(c, `${prefix}.base_url`, PROTOCOLS.find(([id]) => id === v)![2]);
         })} />
-        <span class="muted small">{t("api.protocol_help")}</span>
+        <span class="muted small">{t(protocol === "google" ? "api.google_help" : "api.protocol_help")}</span>
       </label>
       <label class="field">
         <span class="field-label">{t("api.base_url")}<i class="req">*</i></span>
@@ -818,8 +823,9 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
         <p class="muted small">{t("api.native_draft")}</p>}
       {key && <label class="field">
         <span class="field-label">{key.label}</span>
-        <FieldInput f={key} value={get("key")} onChange={(v) => set("key", v)} secretName={secretName(key.key)} />
+        <FieldInput f={key} value={get("key")} onChange={(v) => set("key", v)} secretName={keyName} />
       </label>}
+      {reuse && <div><Button small onClick={useNative}>{t("api.native_reuse")}</Button></div>}
 
       <div class="api-models">
         <div class="api-models-head">
@@ -852,7 +858,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
               <TextInput value={r.name ?? ""} placeholder={r.id} onInput={(v) => put({ name: v })} />
               <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
               <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
-              <ModelTest engine={engine} model={r.id} endpoint={getPath(draft, prefix)}>
+              <ModelTest key={keyState} engine={engine} model={r.id} endpoint={getPath(draft, prefix)}>
                 <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
               </ModelTest>
             </Fragment>;
