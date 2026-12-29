@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::http::{basic, enc, Api};
+use super::http::{basic, enc, fetch_avatar_data_url, valid_avatar_login, Api};
 use super::registry::Builtin;
 use super::{DiffLines, Forge, Pr, PrStatus, Remote};
 use crate::config::valid_gitlab_url;
@@ -624,6 +624,29 @@ impl Forge for GitLab {
     fn head_ref(&self, number: u64) -> String {
         format!("refs/merge-requests/{number}/head")
     }
+
+    fn author_avatar(&self, login: &str) -> Result<Option<String>> {
+        if !valid_avatar_login(login) {
+            return Ok(None);
+        }
+        let rows = self.api.get(&format!("/users?username={}", enc(login)))?;
+        let avatar = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|u| s(u, "username").eq_ignore_ascii_case(login))
+            .map(|u| s(u, "avatar_url"))
+            .unwrap_or_default();
+        if avatar.is_empty() {
+            return Ok(None);
+        }
+        let bearer = (!self.token.is_empty()).then(|| format!("Bearer {}", self.token));
+        fetch_avatar_data_url(
+            avatar,
+            &self.web,
+            bearer.as_deref().map(|v| ("Authorization", v)),
+        )
+    }
 }
 
 pub static ENTRY: Builtin = Builtin {
@@ -690,6 +713,29 @@ mod tests {
         );
         let gl = GitLab::new(&f.url, "secret");
         (gl, f, to_pr(REPO, 9, &detail()).unwrap())
+    }
+
+    #[test]
+    fn fetches_author_avatar() {
+        let gif = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let f = fake::serve_with(vec![
+            (
+                "GET /api/v4/users",
+                200,
+                json!([{"username": "alice", "avatar_url": "/uploads/alice.gif"}]).to_string(),
+                vec![],
+            ),
+            (
+                "GET /uploads/alice.gif",
+                200,
+                gif.into(),
+                vec![("Content-Type", "image/gif")],
+            ),
+        ]);
+        let gl = GitLab::new(&f.url, "secret");
+        let got = gl.author_avatar("alice").unwrap().unwrap();
+        assert!(got.starts_with("data:image/gif;base64,"));
+        assert!(gl.author_avatar("missing").unwrap().is_none());
     }
 
     #[test]

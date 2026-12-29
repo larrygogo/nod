@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::github_auth::{Hosts, Session, SIGNIN_REQUIRED};
-use super::http::{basic, enc};
+use super::http::{basic, enc, fetch_avatar_data_url, valid_avatar_login};
 use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Rejection, Remote, ReviewReceipt};
 use crate::plugins::form::{f, p, Plugin, L};
@@ -857,6 +857,23 @@ impl Forge for Gh {
             header: Some(basic("x-access-token", &self.token()?)),
         })
     }
+
+    fn author_avatar(&self, login: &str) -> Result<Option<String>> {
+        if !valid_avatar_login(login) {
+            return Ok(None);
+        }
+        let d = self.get(&format!("users/{}", enc(login)))?;
+        let avatar = d["avatar_url"].as_str().unwrap_or_default();
+        if avatar.is_empty() {
+            return Ok(None);
+        }
+        let token = self.token().ok().map(|t| format!("Bearer {t}"));
+        fetch_avatar_data_url(
+            avatar,
+            &self.hosts().web,
+            token.as_deref().map(|v| ("Authorization", v)),
+        )
+    }
 }
 
 // ------------------------------------------------------------ registry
@@ -1214,6 +1231,29 @@ mod tests {
         let seen = f.seen.lock().unwrap();
         let gq = seen.iter().find(|r| r.path == "/graphql").unwrap();
         assert!(gq.body.contains("\"owner\":\"o\"") && gq.body.contains("\"number\":3"));
+    }
+
+    #[test]
+    fn fetches_author_avatar() {
+        let gif = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let f = fake::serve_with(vec![
+            (
+                "GET /users/1769782410",
+                200,
+                json!({"login": "1769782410", "avatar_url": "/avatars/1769782410.gif"}).to_string(),
+                vec![],
+            ),
+            (
+                "GET /avatars/1769782410.gif",
+                200,
+                gif.into(),
+                vec![("Content-Type", "image/gif")],
+            ),
+        ]);
+        let g = gh(&f, "tok");
+        let got = g.author_avatar("1769782410").unwrap().unwrap();
+        assert!(got.starts_with("data:image/gif;base64,"));
+        assert!(g.author_avatar("../bad").unwrap().is_none());
     }
 
     #[test]

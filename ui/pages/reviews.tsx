@@ -1,5 +1,6 @@
 // Reviews: search and filter on the left, the selected review on the right; "review a PR by hand" as a dialog.
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { createPortal } from "preact/compat";
 import type { ComponentChildren } from "preact";
 import { api, type Account, type Config, type Row } from "../api";
 import { useStore } from "../store";
@@ -9,6 +10,7 @@ import { Button, cleanRepo, Dialog, Empty, InfoTip, Note, TextInput, errText } f
 import { SEV, isApproved, isNotApproved, isOpen, needsYou, sevCounts } from "../derive";
 import { EngineChoicePicker, type EngineChoice } from "../components/engine-choice";
 import { FindingFeedback } from "../components/finding-feedback";
+import { AuthorAvatar } from "../components/author-avatar";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
 import { displaySummary, disputeNotes, failedStage, failureKind, foundBy, hasProcess, needsSecondModel, reviewHistory, reviewMode, taskKey } from "../review-execution";
 import { CheckList, ReviewProgress, failureExplanation, taskName } from "../components/review-execution";
@@ -379,18 +381,50 @@ function PopMenu({ items, label, trigger, triggerClass, left }: {
   items: MenuItem[]; label: string; trigger: ComponentChildren; triggerClass: string; left?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState({ left: -9999, top: -9999 });
   const wrap = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLUListElement>(null);
+  useLayoutEffect(() => {
+    if (!open) { setPos({ left: -9999, top: -9999 }); return; }
+    if (!btn.current || !menu.current) return;
+    const r = btn.current.getBoundingClientRect();
+    const m = menu.current.getBoundingClientRect();
+    const pad = 8;
+    const wantLeft = left ? r.left : r.right - m.width;
+    const x = Math.max(pad, Math.min(wantLeft, window.innerWidth - m.width - pad));
+    const below = r.bottom + 4;
+    const above = r.top - 4 - m.height;
+    const y = below + m.height > window.innerHeight - pad && above >= pad
+      ? above
+      : Math.max(pad, Math.min(below, window.innerHeight - m.height - pad));
+    setPos({ left: x, top: y });
+  }, [open, left]);
   useEffect(() => {
     if (!open) return;
-    const away = (e: Event) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
+    const away = (e: Event) => {
+      const target = e.target as Node;
+      if (!wrap.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
+    };
+    // The menu is portaled with position: fixed, so anything scrolling outside it closes it.
+    const onScroll = (e: Event) => {
+      if (!menu.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onResize = () => setOpen(false);
     document.addEventListener("mousedown", away, true);
-    wrap.current?.querySelector<HTMLElement>(".more-menu button")?.focus();
-    return () => document.removeEventListener("mousedown", away, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    menu.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+    return () => {
+      document.removeEventListener("mousedown", away, true);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+    };
   }, [open]);
   if (items.length === 0) return null;
-  const close = () => { setOpen(false); wrap.current?.querySelector<HTMLElement>(":scope > button")?.focus(); };
+  const close = () => { setOpen(false); btn.current?.focus(); };
   const onMenuKey = (e: KeyboardEvent) => {
-    const all = [...(wrap.current?.querySelectorAll<HTMLElement>(".more-menu button") ?? [])];
+    const all = [...(menu.current?.querySelectorAll<HTMLElement>("button") ?? [])];
     const i = all.indexOf(document.activeElement as HTMLElement);
     if (e.key === "Escape") { e.preventDefault(); close(); }
     else if (e.key === "ArrowDown") { e.preventDefault(); all[(i + 1) % all.length]?.focus(); }
@@ -401,20 +435,22 @@ function PopMenu({ items, label, trigger, triggerClass, left }: {
   };
   return (
     <div class="more" ref={wrap}>
-      <button class={triggerClass} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
+      <button ref={btn} class={triggerClass} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
         onClick={() => setOpen(!open)} onKeyDown={(e) => {
           if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); }
           if (e.key === "ArrowDown" && !open) { e.preventDefault(); setOpen(true); }
         }}>{trigger}</button>
-      {open && (
-        <ul class={`select-menu more-menu${left ? " left" : ""}`} role="menu" onKeyDown={onMenuKey}>
+      {open && createPortal(
+        <ul ref={menu} class={`select-menu more-menu${left ? " left" : ""}`} role="menu"
+          style={{ left: pos.left, top: pos.top }} onKeyDown={onMenuKey}>
           {items.map((it, i) => it === "-" ? <li key={i} class="menu-line" role="separator" /> : (
             <li key={i} role="none" class={it.danger ? "danger" : ""}>
               <button role="menuitem" class="menu-item" onMouseDown={(e) => e.preventDefault()}
                 onClick={() => { close(); it.onClick(); }}><Icon name={it.icon} size={14} /><span>{it.label}</span></button>
             </li>
           ))}
-        </ul>
+        </ul>,
+        document.body,
       )}
     </div>
   );
@@ -499,7 +535,7 @@ function AuthorMenu({ r }: { r: Row }) {
       : { label: t("who.always", { x: who }), icon: "shield", onClick: () => setTrusting(true) },
   ];
   return <>
-    <PopMenu items={items} label={who} left triggerClass="who-chip" trigger={<><span class="ellipsis">{who}</span><Icon name="chevron" size={12} /></>} />
+    <PopMenu items={items} label={who} left triggerClass="who-chip" trigger={<><AuthorAvatar account={r.account} author={who} size={16} /><span class="ellipsis">{who}</span><Icon name="chevron" size={12} /></>} />
     {trusting && (
       <Dialog title={t("who.always_title", { x: who })} onClose={() => setTrusting(false)}
         footer={<>

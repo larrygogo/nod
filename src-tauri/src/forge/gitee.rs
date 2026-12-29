@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
-use super::http::{basic, Api};
+use super::http::{basic, enc, fetch_avatar_data_url, valid_avatar_login, Api};
 use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Remote};
 use crate::plugins::form::{b, f, p, Plugin, L};
@@ -545,6 +545,18 @@ impl Forge for Gitee {
             header: Some(basic(&self.me()?, &self.token)),
         })
     }
+
+    fn author_avatar(&self, login: &str) -> Result<Option<String>> {
+        if !valid_avatar_login(login) {
+            return Ok(None);
+        }
+        let d = self.api.get(&format!("/users/{}", enc(login)))?;
+        let avatar = s(&d, "avatar_url");
+        if avatar.is_empty() {
+            return Ok(None);
+        }
+        fetch_avatar_data_url(&avatar, &self.web, None)
+    }
 }
 
 /// The position of new-file line `line` in a file's diff, as Gitee (like GitHub's original review API) counts it:
@@ -647,6 +659,29 @@ mod tests {
             ("GET /api/v5/repos/o/r/pulls/5/comments", 200, "[]".into()),
             ("PATCH /api/v5/repos/o/r/pulls/comments/77", 200, "{}".into()),
         ])
+    }
+
+    #[test]
+    fn fetches_author_avatar() {
+        let gif = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let f = fake::serve_with(vec![
+            (
+                "GET /api/v5/users/alice",
+                200,
+                json!({"login": "alice", "avatar_url": "/avatars/alice.gif"}).to_string(),
+                vec![],
+            ),
+            (
+                "GET /avatars/alice.gif",
+                200,
+                gif.into(),
+                vec![("Content-Type", "image/gif")],
+            ),
+        ]);
+        let g = Gitee::new(&f.url, "tok");
+        let got = g.author_avatar("alice").unwrap().unwrap();
+        assert!(got.starts_with("data:image/gif;base64,"));
+        assert!(!f.seen.lock().unwrap()[1].path.contains("access_token"));
     }
 
     #[test]
