@@ -77,9 +77,11 @@ export function InfoTip({ text }: { text: string }) {
   // note shows, not a frame later)
   useLayoutEffect(() => {
     if (!open) return;
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("keydown", esc);
-    return () => document.removeEventListener("keydown", esc);
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); }
+    };
+    document.addEventListener("keydown", esc, true);
+    return () => document.removeEventListener("keydown", esc, true);
   }, [open]);
   return (
     <span class={`info-tip${open ? " open" : ""}`} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
@@ -166,11 +168,12 @@ export function cleanRepo(raw: string, accounts: Account[] = []): string | null 
     const host = (url[1] || url[2]).toLowerCase();
     const path = url[3].replace(/\/+$/, "");
     // A GitLab project can have any number of subgroups under a configured web root.
+    const pathLower = path.toLowerCase();
     const prefix = accounts.filter(a => a.kind === "gitlab" && a.enabled)
       .map(a => a.url.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "") || "gitlab.com")
       .filter(base => base.split("/")[0].toLowerCase() === host)
       .map(base => (base + "/").slice(host.length + 1))
-      .filter(mount => path.startsWith(mount))
+      .filter(mount => pathLower.startsWith(mount.toLowerCase()))
       .sort((a, b) => b.length - a.length)[0];
     const gitlab = prefix !== undefined || host === "gitlab.com" || path.includes("/-/") || path.includes("/merge_requests/");
     s = gitlab ? path.slice(prefix?.length ?? 0).split(/\/(?:-|merge_requests)\//)[0]
@@ -234,7 +237,7 @@ export function TagInput({ value, onChange, kind, placeholder, suggest = [] }: {
   const key = (e: KeyboardEvent) => {
     if (e.key === "ArrowDown" && options.length) { e.preventDefault(); setHi((i) => Math.min(i + 1, options.length - 1)); return; }
     if (e.key === "ArrowUp" && options.length) { e.preventDefault(); setHi((i) => Math.max(i - 1, -1)); return; }
-    if (e.key === "Escape") { setHi(-1); setShut(true); return; }
+    if (e.key === "Escape") { if (options.length) { e.preventDefault(); e.stopPropagation(); } setHi(-1); setShut(true); return; }
     if (e.key === "Enter" || ((e.key === "," || e.key === " " || e.key === "Tab") && text.trim())) {
       if (e.key === "Enter" && hi >= 0 && options[hi]) { e.preventDefault(); add(options[hi]); return; }
       if (!text.trim()) return;
@@ -278,7 +281,7 @@ export function TagInput({ value, onChange, kind, placeholder, suggest = [] }: {
  *  font), so the trigger is a button styled like the inputs and the list is the app's own menu. Keyboard: arrows,
  *  Home/End, Enter/Space to pick, Escape to close. The menu is fixed-positioned so panes that clip their overflow
  *  do not cut it off, and opens upwards when there is no room below. */
-export function Select({ value, options, onChange }: { value: string; options: [string, string][]; onChange: (v: string) => void }) {
+export function Select({ value, options, onChange, "aria-label": ariaLabel }: { value: string; options: [string, string][]; onChange: (v: string) => void; "aria-label"?: string }) {
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
   const [pos, setPos] = useState({ left: 0, top: 0, width: 0 });
@@ -329,7 +332,7 @@ export function Select({ value, options, onChange }: { value: string; options: [
       End: () => setHi(last),
       Enter: () => pick(hi),
       " ": () => pick(hi),
-      Escape: () => setOpen(false),
+      Escape: () => { e.stopPropagation(); setOpen(false); },
       Tab: () => setOpen(false),
     };
     if (go[e.key]) { if (e.key !== "Tab") e.preventDefault(); go[e.key](); }
@@ -337,7 +340,7 @@ export function Select({ value, options, onChange }: { value: string; options: [
 
   return (
     <div class="select" ref={wrap}>
-      <button type="button" ref={btn} class="input select-trigger" aria-haspopup="listbox" aria-expanded={open}
+      <button type="button" ref={btn} class="input select-trigger" aria-haspopup="listbox" aria-expanded={open} aria-label={ariaLabel}
         onClick={() => (open ? setOpen(false) : show())} onKeyDown={key}>
         <span class="ellipsis">{current >= 0 ? options[current][1] : value}</span>
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" /></svg>

@@ -25,6 +25,7 @@ test("MR links and shorthand preview the key used by the worker", () => {
 test("scope and approval rules preserve subgroups and GitLab logins", () => {
   expect(cleanRepo("https://gitlab.com/g/sub/p.git")).toBe("g/sub/p");
   expect(cleanRepo("https://code.example:8443/gitlab/g/sub/p/-/merge_requests/5", accounts)).toBe("g/sub/p");
+  expect(cleanRepo("https://code.example:8443/GitLab/g/sub/p/-/merge_requests/5", accounts)).toBe("g/sub/p");
   expect(cleanRepo("https://code.example:8443/gitlab2/sub/p", accounts)).toBe("gitlab2/sub/p");
   expect(cleanRepo("g/sub/p!42")).toBe("g/sub/p");
   expect(cleanRepo("https://github.com/o/r/pull/45")).toBe("o/r");

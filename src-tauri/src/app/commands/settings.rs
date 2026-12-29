@@ -60,6 +60,16 @@ pub(crate) fn parse_config(v: Value, clear: &[String]) -> Result<Config, String>
     c.validate().map_err(|e| format!("{e:#}"))
 }
 
+fn forget_removed_github_accounts(previous: &Config, next: &Config) {
+    // a removed GitHub account takes its sign-in with it (re-adding the same id must not revive it)
+    let ids: Vec<String> = next.accounts().into_iter().map(|a| a.id).collect();
+    for a in previous.accounts() {
+        if a.kind == "github" && !ids.contains(&a.id) {
+            crate::forge::github_auth::forget(&a.id);
+        }
+    }
+}
+
 /// Save: secrets go to the keychain, everything else to the database; then reviewing restarts with the new settings.
 /// Returns the secret fields that had to stay in the file because the keychain is unavailable.
 #[tauri::command]
@@ -73,13 +83,7 @@ pub(crate) async fn save_config(
     back_up_broken_config();
     let (disk, kept) = crate::vault::stash(&c, &previous);
     config::save(&disk).map_err(|e| format!("{e:#}"))?;
-    // a removed GitHub account takes its sign-in with it (re-adding the same id must not revive it)
-    let ids: Vec<String> = c.accounts().into_iter().map(|a| a.id).collect();
-    for a in previous.accounts() {
-        if a.kind == "github" && !ids.contains(&a.id) {
-            crate::forge::github_auth::forget(&a.id);
-        }
-    }
+    forget_removed_github_accounts(&previous, &c);
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
         .await
@@ -123,6 +127,7 @@ pub(crate) async fn import_config(
     back_up_broken_config();
     let (disk, kept) = crate::vault::stash(&c, &previous);
     config::save(&disk).map_err(|e| format!("{e:#}"))?;
+    forget_removed_github_accounts(&previous, &c);
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
         .await

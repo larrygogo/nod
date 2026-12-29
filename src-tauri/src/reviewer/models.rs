@@ -35,13 +35,64 @@ fn cache_key(engine: &str) -> String {
     format!("models.{engine}")
 }
 
-/// The last list fetched for `engine`, if any.
-pub fn cached(engine: &str) -> Option<Listed> {
-    crate::db::value(&cache_key(engine)).and_then(|s| serde_json::from_str(&s).ok())
+fn is_api_engine(engine: &str) -> bool {
+    engine == "api" || engine.starts_with("api:")
 }
 
-/// Fetch `engine`'s models now and keep them; on failure the last list stays, with the error.
+fn endpoint_hash(protocol: &str, base_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let proto = match protocol.trim().to_ascii_lowercase().as_str() {
+        "" => "openai".to_string(),
+        p => p.to_string(),
+    };
+    let mut h = Sha256::new();
+    h.update(proto.as_bytes());
+    h.update(b"\0");
+    h.update(base_url.trim().trim_end_matches('/').as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn endpoint_fingerprint(cfg: &Config, engine: &str) -> Option<String> {
+    is_api_engine(engine)
+        .then(|| cfg.api_for(engine))
+        .flatten()
+        .map(|a| endpoint_hash(&a.protocol, &a.base_url))
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedListed {
+    #[serde(flatten)]
+    list: Listed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+}
+
+fn cached_from(c: &rusqlite::Connection, engine: &str, expected: Option<&str>) -> Option<Listed> {
+    let raw = crate::db::get(c, &cache_key(engine))?;
+    let entry: CachedListed = serde_json::from_str(&raw).ok()?;
+    if is_api_engine(engine) && (expected.is_none() || entry.endpoint.as_deref() != expected) {
+        return None;
+    }
+    Some(entry.list)
+}
+
+/// The last list fetched for `engine`, if any. For API engines, only returns it when it matches the saved
+/// `(protocol, base_url)` endpoint.
+pub fn cached(engine: &str) -> Option<Listed> {
+    let c = crate::db::open().ok()?;
+    let expected = if is_api_engine(engine) {
+        let cfg = crate::db::get(&c, "config").and_then(|t| crate::config::parse(&t).ok())?;
+        endpoint_fingerprint(&cfg, engine)
+    } else {
+        None
+    };
+    cached_from(&c, engine, expected.as_deref())
+}
+
+/// Fetch `engine`'s models now and keep them; on failure the last list stays (only when it belongs to the same API
+/// endpoint), with the error.
 pub fn refresh(cfg: &Config, engine: &str) -> Listed {
+    let fp = endpoint_fingerprint(cfg, engine);
     match fetch(cfg, engine) {
         Ok(models) => {
             let l = Listed {
@@ -49,15 +100,24 @@ pub fn refresh(cfg: &Config, engine: &str) -> Listed {
                 at: crate::util::now(),
                 error: None,
             };
-            if let Ok(s) = serde_json::to_string(&l) {
+            let entry = CachedListed {
+                list: l.clone(),
+                endpoint: fp,
+            };
+            if let Ok(s) = serde_json::to_string(&entry) {
                 let _ = crate::db::set_value(&cache_key(engine), &s);
             }
             l
         }
-        Err(e) => Listed {
-            error: Some(format!("{e:#}")),
-            ..cached(engine).unwrap_or_default()
-        },
+        Err(e) => {
+            let previous = crate::db::open()
+                .ok()
+                .and_then(|c| cached_from(&c, engine, fp.as_deref()));
+            Listed {
+                error: Some(format!("{e:#}")),
+                ..previous.unwrap_or_default()
+            }
+        }
     }
 }
 
@@ -105,7 +165,8 @@ pub(super) fn run(exe: &str, args: &[&str]) -> Result<String> {
 }
 
 pub(super) fn get_catalog() -> Result<Value> {
-    let r = ureq::get(CATALOG)
+    let r = crate::http_client::agent()
+        .get(CATALOG)
         .timeout(Duration::from_secs(20))
         .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")))
         .call()
@@ -250,6 +311,45 @@ mod tests {
         assert_eq!(ids, vec!["new", "old"]);
         assert_eq!(m[0].context, 1000000);
         assert!(provider_catalog(&v, "google").is_err());
+    }
+
+    #[test]
+    fn cache_is_scoped_to_endpoint_and_ignores_legacy_api_entries() {
+        let c = crate::db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let fp_v1 = endpoint_hash("openai", "https://relay.example/v1/");
+        let fp_v1_empty = endpoint_hash("", "https://relay.example/v1");
+        let fp_v1beta = endpoint_hash("google", "https://relay.example/v1beta");
+        assert_eq!(fp_v1, fp_v1_empty);
+        assert_ne!(fp_v1, fp_v1beta);
+
+        let list = Listed {
+            models: vec![ApiModel {
+                id: "m1".into(),
+                context: 1000,
+                name: "M1".into(),
+            }],
+            at: 10.0,
+            error: None,
+        };
+        let stored = serde_json::to_string(&CachedListed {
+            list: list.clone(),
+            endpoint: Some(fp_v1.clone()),
+        })
+        .unwrap();
+        crate::db::set(&c, &cache_key("api"), &stored).unwrap();
+        assert_eq!(
+            cached_from(&c, "api", Some(&fp_v1)).unwrap().models[0].id,
+            "m1"
+        );
+        assert!(cached_from(&c, "api", Some(&fp_v1beta)).is_none());
+        assert!(cached_from(&c, "api", None).is_none());
+
+        // Legacy entries without endpoint fingerprint are ignored for API engines, kept for CLIs.
+        let legacy = serde_json::to_string(&list).unwrap();
+        crate::db::set(&c, &cache_key("api"), &legacy).unwrap();
+        assert!(cached_from(&c, "api", Some(&fp_v1)).is_none());
+        crate::db::set(&c, &cache_key("claude"), &legacy).unwrap();
+        assert_eq!(cached_from(&c, "claude", None).unwrap().models[0].id, "m1");
     }
 
     /// Against the real command lines and catalog: `cargo test live_model_lists -- --ignored --nocapture`.

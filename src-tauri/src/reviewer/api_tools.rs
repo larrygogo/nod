@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 /// At most this much text goes back to the model from one tool call, with a large budget ([`result_max`]).
 pub const RESULT_MAX: usize = 16 * 1024;
 const READ_LINES: usize = 400;
+const READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const LIST_MAX: usize = 300;
 const SEARCH_MAX: usize = 100;
 const SEARCH_FILES_MAX: usize = 20_000;
@@ -645,6 +646,17 @@ impl Tools {
         if full.is_dir() {
             return Err(format!("{path:?} is a directory; use list_dir"));
         }
+        let meta = fs::metadata(&full).map_err(|e| format!("cannot read {path:?}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{path:?} is not a regular file"));
+        }
+        if meta.len() > READ_FILE_BYTES {
+            return Err(format!(
+                "{path:?} is too large to read ({} bytes; limit is {} bytes)",
+                meta.len(),
+                READ_FILE_BYTES
+            ));
+        }
         let bytes = fs::read(&full).map_err(|e| format!("cannot read {path:?}: {e}"))?;
         if binary(&bytes) {
             return Err(format!("{path:?} is a binary file"));
@@ -1120,6 +1132,16 @@ c
             &r[r.len() - 200..]
         );
         assert!(t.call("rm", "{}").contains("unknown tool"));
+    }
+
+    #[test]
+    fn read_file_rejects_files_over_limit() {
+        let (d, mut t) = checkout();
+        let file = fs::File::create(d.path().join("wt/huge.txt")).unwrap();
+        file.set_len(READ_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let r = t.call("read_file", &json!({"path": "huge.txt"}).to_string());
+        assert!(r.starts_with("error:") && r.contains("too large"), "{r}");
     }
 
     #[test]

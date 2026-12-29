@@ -168,7 +168,7 @@ pub(crate) fn valid_avatar_login(login: &str) -> bool {
 }
 
 /// Scheme and normalized authority (`host` or `host:port`, default ports stripped), rejecting userinfo.
-fn origin_of(url: &str) -> Option<(String, String)> {
+pub(super) fn origin_of(url: &str) -> Option<(String, String)> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
@@ -325,6 +325,47 @@ pub(crate) fn fetch_avatar_data_url(
     Ok(None)
 }
 
+/// Unquote a git C-quoted path (e.g. `"b/dir/file name.rs"` or octal UTF-8 escapes).
+fn unquote_git_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(0x0b),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'0'..=b'3' if i + 3 < bytes.len() => {
+                    let (d1, d2) = (bytes[i + 2], bytes[i + 3]);
+                    if (b'0'..=b'7').contains(&d1) && (b'0'..=b'7').contains(&d2) {
+                        out.push(((next - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
+                        i += 4;
+                        continue;
+                    }
+                    out.push(next);
+                }
+                _ => out.push(next),
+            }
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Commentable right-side lines per file from a unified multi-file diff (`git diff` / `.diff` output).
 pub fn diff_lines_from_patch(patch: &str) -> super::DiffLines {
     let mut out = super::DiffLines::new();
@@ -343,7 +384,10 @@ pub fn diff_lines_from_patch(patch: &str) -> super::DiffLines {
             continue;
         }
         if let Some(p) = line.strip_prefix("+++ ") {
-            file = (p != "/dev/null").then(|| p.trim_start_matches("b/").to_string());
+            let p = p.split('\t').next().unwrap_or(p);
+            let unquoted = unquote_git_path(p);
+            file = (unquoted != "/dev/null")
+                .then(|| unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string());
             continue;
         }
         if line.starts_with("--- ") && buf.is_empty() {
@@ -490,6 +534,12 @@ mod tests {
         );
         assert_eq!(d["x.rs"], std::collections::HashSet::from([1, 2, 3]));
         assert!(!d.contains_key("gone.rs"));
+        let quoted = diff_lines_from_patch(
+            "diff --git a/b/a b.rs b/b/a b.rs\n--- a/b/a b.rs\n+++ \"b/b/a b/\\344\\270\\255.rs\"\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+hi\n\
+             diff --git a/build.rs b/build.rs\n--- build.rs\n+++ build.rs\t2026-01-01\n@@ -0,0 +1 @@\n+ok\n",
+        );
+        assert_eq!(quoted["b/a b/中.rs"], std::collections::HashSet::from([1]));
+        assert_eq!(quoted["build.rs"], std::collections::HashSet::from([1]));
     }
 
     #[test]

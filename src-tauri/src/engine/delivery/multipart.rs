@@ -186,6 +186,16 @@ impl Engine {
                 "{}",
                 t(self.lang(), "note.delivery_unknown")
             );
+            // Withdraw any delayed approval before retiring the effect so a
+            // transient dismiss failure stays retryable on recovery.
+            if changed && pr.state == "open" && intent.stage != Stage::Direct {
+                if let Some(vote) = intent
+                    .vote_receipt(pr)
+                    .filter(|v| e.approve_ids.contains(&v.id))
+                {
+                    self.withdraw_delayed_vote(pr, &intent, &vote, intent.still_current(&e))?;
+                }
+            }
             self.store.entry_tx(&key, |tx, _| {
                 ensure!(
                     tx.execute(
@@ -197,14 +207,6 @@ impl Engine {
                 );
                 Ok(())
             })?;
-            if changed && pr.state == "open" && intent.stage != Stage::Direct {
-                if let Some(vote) = intent
-                    .vote_receipt(pr)
-                    .filter(|v| e.approve_ids.contains(&v.id))
-                {
-                    self.withdraw_delayed_vote(pr, &intent, &vote, intent.still_current(&e))?;
-                }
-            }
             return Ok(None);
         }
         ensure!(!pr.draft, "review is now a draft");

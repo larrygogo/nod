@@ -1,5 +1,5 @@
 // The window: unified top bar + pages, shared state (overview, settings draft, plugin catalog) and the save bar.
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, withApis, type Config, type LoadedConfig, type Overview, type Plugin, type Status } from "./api";
@@ -29,6 +29,11 @@ export function App() {
   const [toastMsg, setToast] = useState<{ text: string; tone: string } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [cleared, setClearedList] = useState<string[]>([]);
+  const editSeq = useRef(0);
+  const draftLangRef = useRef<string | undefined>(undefined);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  draftLangRef.current = draft?.language;
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
 
   // Coalesce overlapping callers. A save during a slow request still gets one fresh read afterwards.
   const refresh = useMemo(() => {
@@ -55,13 +60,16 @@ export function App() {
       return current;
     };
   }, []);
-  const reloadConfig = useCallback(async () => {
+  const reloadConfig = useCallback(async (expectedSeq?: number) => {
     const l = await api.config();
-    setLang(l.config.language);
     setLoaded(l);
-    setDraft(clone(l.config));
-    setClearedList([]);
-    setCatalog(await api.catalog());
+    const keepDraft = expectedSeq !== undefined && editSeq.current !== expectedSeq;
+    if (!keepDraft) {
+      setLang(l.config.language);
+      setDraft(clone(l.config));
+      setClearedList([]);
+    }
+    setCatalog(await api.catalog(keepDraft ? draftLangRef.current : undefined));
     if (l.error) setPage("settings");
   }, []);
 
@@ -97,13 +105,19 @@ export function App() {
   }, [configured]);
 
   const toast = useCallback((text: string, tone: "good" | "bad" = "good") => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast({ text, tone });
-    setTimeout(() => setToast(null), 2500); // success messages leave after 2.5 s
+    toastTimer.current = setTimeout(() => { toastTimer.current = null; setToast(null); }, 2500); // success messages leave after 2.5 s
   }, []);
 
   // plugin names and descriptions follow the language picked in the window, even before it is saved
   const draftLang = draft?.language;
-  useEffect(() => { if (draftLang) api.catalog(draftLang).then(setCatalog).catch(() => {}); }, [draftLang]);
+  useEffect(() => {
+    if (!draftLang) return;
+    let active = true;
+    api.catalog(draftLang).then((c) => { if (active) setCatalog(c); }).catch(() => {});
+    return () => { active = false; };
+  }, [draftLang]);
 
   // extra API endpoints are engines of their own: listed and named everywhere, as soon as one is added
   const catalogFull = useMemo(() => withApis(catalog, draft), [catalog, draft]);
@@ -116,8 +130,8 @@ export function App() {
 
   const store: Store = {
     ov, loaded, draft, catalog: catalogFull, page, review, refresh, reloadConfig, toast, cleared,
-    setCleared: (name, on) => setClearedList((l) => (on ? [...l.filter((x) => x !== name), name] : l.filter((x) => x !== name))),
-    edit: (f) => setDraft((d) => { const c = clone(d!); f(c); return c; }),
+    setCleared: (name, on) => { editSeq.current++; setClearedList((l) => (on ? [...l.filter((x) => x !== name), name] : l.filter((x) => x !== name))); },
+    edit: (f) => { editSeq.current++; setDraft((d) => { const c = clone(d!); f(c); return c; }); },
     go: (p, r) => { setPage(p); if (r !== undefined) setReview(r); },
   };
 
@@ -141,7 +155,7 @@ export function App() {
           {page === "plugins" && <PluginsPage />}
           {page === "settings" && <SettingsPage />}
         </main>
-        {dirty && <SaveBar />}
+        {dirty && <SaveBar getEditSeq={() => editSeq.current} onReload={reloadConfig} />}
         {toastMsg && (
           <div class={`toast ${toastMsg.tone}`} role="status">
             <Icon name={toastMsg.tone === "bad" ? "alert" : "check-circle"} size={15} />
@@ -272,20 +286,21 @@ function StatusPill() {
   );
 }
 
-function SaveBar() {
-  const { draft, reloadConfig, toast, cleared } = useStore();
+function SaveBar({ getEditSeq, onReload }: { getEditSeq: () => number; onReload: (expectedSeq?: number) => Promise<void> }) {
+  const { draft, toast, cleared } = useStore();
   const [err, setErr] = useState<string | null>(null);
   return (
     <div class="savebar" role="region" aria-label={t("save.dirty")}>
       <span class="savebar-msg"><span class="savebar-dot" /><span>{t("save.dirty")}</span></span>
       {err && <span class="bad-text small ellipsis">{err}</span>}
       <div class="grow" />
-      <Button small kind="quiet" onClick={() => { setErr(null); return reloadConfig(); }}>{t("btn.discard")}</Button>
+      <Button small kind="quiet" onClick={() => { setErr(null); return onReload(); }}>{t("btn.discard")}</Button>
       <Button small kind="primary" onClick={async () => {
         setErr(null);
+        const seq = getEditSeq();
         try {
           const kept = await api.save(draft, cleared);
-          await reloadConfig();
+          await onReload(seq);
           toast(kept.length ? t("set.kept", { f: kept.join(", ") }) : t("btn.saved"), kept.length ? "bad" : "good");
         } catch (e) { setErr(String(e)); }
       }}>{t("btn.save")}</Button>

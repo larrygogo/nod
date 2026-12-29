@@ -155,7 +155,8 @@ pub(crate) fn record_from(
         view(&tx, &r.account, &r.key, &e, &r.issue)?.context("stale feedback target")?;
     ensure!(
         uuid::Uuid::parse_str(&r.event).is_ok()
-            && r.note.len() <= 1600
+            && r.note.len() <= 2000
+            && r.note.chars().count() <= 500
             && review::find_secrets(&serde_json::json!({"body":r.note})).is_empty(),
         "invalid event or sensitive evidence"
     );

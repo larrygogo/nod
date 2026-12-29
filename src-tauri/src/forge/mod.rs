@@ -307,7 +307,13 @@ pub fn split_key(key: &str) -> Result<(String, u64)> {
         .rsplit_once('#')
         .ok_or_else(|| anyhow!("bad key {key:?}"))?;
     let n: u64 = n.parse().map_err(|_| anyhow!("bad PR number in {key:?}"))?;
-    if repo.split('/').count() < 2 || repo.split('/').any(str::is_empty) {
+    let valid_seg = |seg: &str| {
+        !matches!(seg, "" | "." | "..")
+            && !seg
+                .chars()
+                .any(|c| matches!(c, '?' | '#' | '@' | '\\') || c.is_whitespace() || c.is_control())
+    };
+    if repo.split('/').count() < 2 || !repo.split('/').all(valid_seg) {
         return Err(anyhow!("bad key {key:?}"));
     }
     Ok((repo.to_string(), n))
@@ -596,6 +602,18 @@ mod tests {
         assert_eq!(clean_ref("`o/r#7`"), "o/r#7");
         assert_eq!(split_key("a/b/c#1").unwrap(), ("a/b/c".into(), 1));
         assert!(split_key("a#1").is_err());
+        for bad in [
+            "a/../b#1",
+            "a/./b#1",
+            "a/b?x=1#1",
+            "a/b#frag#1",
+            "u@a/b#1",
+            "a/b\\c#1",
+            "a/b c#1",
+            "a/b\n#1",
+        ] {
+            assert!(split_key(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

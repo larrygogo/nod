@@ -97,7 +97,7 @@ pub fn request(body: &Value) -> Value {
             json!({"functionCallingConfig": {"mode": mode}}),
         );
     }
-    // sampling settings go in generationConfig: the usual names mapped, anything else as written
+    // sampling settings go in generationConfig: only known Gemini fields and mapped OpenAI names
     let mut gen = Map::new();
     if body["response_format"]["type"] == "json_object" {
         gen.insert("responseMimeType".into(), json!("application/json"));
@@ -105,13 +105,29 @@ pub fn request(body: &Value) -> Value {
     if let Value::Object(b) = body {
         for (k, v) in b {
             let key = match k.as_str() {
-                "model" | "messages" | "tools" | "tool_choice" | "response_format" | "stream" => {
-                    continue
-                }
                 "max_tokens" | "max_completion_tokens" => "maxOutputTokens",
                 "top_p" => "topP",
                 "top_k" => "topK",
-                other => other,
+                "temperature"
+                | "topP"
+                | "topK"
+                | "maxOutputTokens"
+                | "candidateCount"
+                | "stopSequences"
+                | "presencePenalty"
+                | "frequencyPenalty"
+                | "responseMimeType"
+                | "responseSchema"
+                | "responseJsonSchema"
+                | "responseLogprobs"
+                | "logprobs"
+                | "seed"
+                | "thinkingConfig"
+                | "responseModalities"
+                | "mediaResolution"
+                | "speechConfig"
+                | "enableEnhancedCivicAnswers" => k.as_str(),
+                _ => continue,
             };
             gen.insert(key.to_string(), v.clone());
         }
@@ -124,7 +140,35 @@ pub fn request(body: &Value) -> Value {
 
 /// A generateContent reply as a chat-completions reply.
 pub fn response(res: &Value) -> Value {
-    let cand = &res["candidates"][0];
+    let u = &res["usageMetadata"];
+    let completion = match (
+        u["candidatesTokenCount"].as_u64(),
+        u["thoughtsTokenCount"].as_u64(),
+    ) {
+        (None, None) => Value::Null,
+        (c, t) => json!(c.unwrap_or(0).saturating_add(t.unwrap_or(0))),
+    };
+    let usage = json!({
+        "prompt_tokens": u["promptTokenCount"],
+        "completion_tokens": completion,
+        "prompt_tokens_details": {"cached_tokens": u["cachedContentTokenCount"]},
+    });
+    let Some(cand) = res["candidates"].as_array().and_then(|c| c.first()) else {
+        let mut out = json!({
+            "model": res["modelVersion"],
+            "choices": [],
+            "usage": usage,
+        });
+        if !res["error"].is_null() {
+            out["error"] = res["error"].clone();
+        } else if let Some(reason) = res["promptFeedback"]["blockReason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            out["error"] = json!({"message": format!("prompt blocked: {reason}")});
+        }
+        return out;
+    };
     let mut text = String::new();
     let mut calls = vec![];
     for p in cand["content"]["parts"].as_array().into_iter().flatten() {
@@ -143,22 +187,38 @@ pub fn response(res: &Value) -> Value {
             }));
         }
     }
-    let finish = match cand["finishReason"].as_str() {
-        Some("MAX_TOKENS") => "length",
-        _ if !calls.is_empty() => "tool_calls",
-        _ => "stop",
+    let raw_reason = cand["finishReason"].as_str().unwrap_or("");
+    let (finish, refusal) = match raw_reason {
+        "MAX_TOKENS" => ("length", None),
+        r @ ("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII") => {
+            ("content_filter", Some(format!("blocked: {r}")))
+        }
+        "MALFORMED_FUNCTION_CALL" => (
+            "malformed_function_call",
+            Some("malformed function call".to_string()),
+        ),
+        _ if !calls.is_empty() => ("tool_calls", None),
+        "" | "STOP" => ("stop", None),
+        other => (other, None),
     };
     let mut message = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
     if !calls.is_empty() {
         message["tool_calls"] = json!(calls);
     }
-    let u = &res["usageMetadata"];
-    json!({
+    if text.is_empty() && calls.is_empty() {
+        if let Some(reason) = refusal {
+            message["refusal"] = json!(reason);
+        }
+    }
+    let mut out = json!({
         "model": res["modelVersion"],
         "choices": [{"message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": u["promptTokenCount"], "completion_tokens": u["candidatesTokenCount"],
-            "prompt_tokens_details": {"cached_tokens": u["cachedContentTokenCount"]}},
-    })
+        "usage": usage,
+    });
+    if !res["error"].is_null() {
+        out["error"] = res["error"].clone();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -205,5 +265,76 @@ mod tests {
             json!({"temperature": 0, "topP": 0.9, "responseMimeType": "application/json"})
         );
         assert!(r.get("model").is_none());
+    }
+
+    #[test]
+    fn thoughts_blocks_and_unknown_generation_params_are_handled_explicitly() {
+        let with_thoughts = response(&json!({
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3, "thoughtsTokenCount": 17}
+        }));
+        assert_eq!(with_thoughts["usage"]["completion_tokens"], 20);
+
+        let thoughts_only = response(&json!({
+            "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}],
+            "usageMetadata": {"promptTokenCount": 10, "thoughtsTokenCount": 12}
+        }));
+        assert_eq!(thoughts_only["usage"]["completion_tokens"], 12);
+        assert_eq!(thoughts_only["choices"][0]["finish_reason"], "length");
+
+        let blocked_prompt = response(&json!({
+            "candidates": [],
+            "promptFeedback": {"blockReason": "SAFETY"}
+        }));
+        assert!(blocked_prompt["choices"].as_array().unwrap().is_empty());
+        assert_eq!(blocked_prompt["error"]["message"], "prompt blocked: SAFETY");
+
+        let empty_no_reason = response(&json!({"candidates": []}));
+        assert!(empty_no_reason["choices"].as_array().unwrap().is_empty());
+
+        for reason in [
+            "SAFETY",
+            "RECITATION",
+            "PROHIBITED_CONTENT",
+            "BLOCKLIST",
+            "SPII",
+        ] {
+            let r = response(&json!({"candidates": [{"finishReason": reason}]}));
+            assert_eq!(r["choices"][0]["finish_reason"], "content_filter");
+            assert!(r["choices"][0]["message"]["refusal"]
+                .as_str()
+                .unwrap()
+                .contains(reason));
+        }
+
+        let malformed =
+            response(&json!({"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}));
+        assert_eq!(
+            malformed["choices"][0]["finish_reason"],
+            "malformed_function_call"
+        );
+        assert!(malformed["choices"][0]["message"]["refusal"].is_string());
+
+        let r = request(&json!({
+            "model": "gemini-3-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 128,
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled"},
+            "enable_thinking": true,
+            "parallel_tool_calls": false,
+            "stream_options": {"include_usage": true},
+            "prompt_cache_key": "nod-1",
+            "thinkingConfig": {"thinkingBudget": 1024},
+            "temperature": 0.2
+        }));
+        assert_eq!(
+            r["generationConfig"],
+            json!({
+                "maxOutputTokens": 128,
+                "thinkingConfig": {"thinkingBudget": 1024},
+                "temperature": 0.2
+            })
+        );
     }
 }

@@ -369,6 +369,14 @@ export function PluginsPage() {
             c.review.apis.splice(apiIndex, 1);
             c.review.per_repo = (c.review.per_repo ?? []).filter((r) => r.engine !== p.id);
             if (Array.isArray(c.review.engines)) c.review.engines = c.review.engines.filter((e: string) => e !== p.id);
+            if (c.review.pool && typeof c.review.pool === "object") delete c.review.pool[p.id];
+            const preferred = c.review.orchestration?.preferred_models;
+            if (preferred && typeof preferred === "object") {
+              for (const [role, choice] of Object.entries(preferred)) {
+                if ((choice as { engine?: string } | null)?.engine === p.id) delete preferred[role];
+              }
+              if (!Object.keys(preferred).length) delete c.review.orchestration.preferred_models;
+            }
           }); setSel("engine:api"); }}>{t("pl.remove_engine")}</Button></div>}>
         {prefix ? <ApiForm key={p.id} p={p} engine={p.id} prefix={prefix} defaultName={p.id === "api" ? baseName : `${baseName} ${apiIndex + 2}`} secretName={secretName} />
           : p.fields.length > 0 && <Fields fields={p.fields} get={getDraft} set={(k, v) => edit((c) => setPath(c, k, v))} secretName={secretName}
@@ -463,16 +471,29 @@ const APP_KEYS = ["notify.feishu.app_id", "notify.feishu.app_secret"];
 /** The names of the app and the recipient, asked from Feishu once per app and recipient: the window shows names, also
  *  for settings saved before names were kept. Kept out of the settings, so opening the page changes nothing. */
 const whoCache = new Map<string, Promise<FeishuWho>>();
+function secretHash(s: string): string {
+  if (!s) return "";
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return `${s.length}:${(h >>> 0).toString(16)}`;
+}
 function useFeishuWho(): FeishuWho | null {
   const { draft, cleared } = useStore();
   const fs = (draft.notify.feishu ?? {}) as Record<string, string>;
-  const key = [fs.app_id, fs.recipient, fs.domain, fs.app_secret ? "typed" : ""].join("|");
+  const secretCleared = cleared.includes("notify.feishu.app_secret") ? "cleared" : "";
+  const key = [fs.app_id, fs.recipient, fs.domain, secretHash(fs.app_secret ?? ""), secretCleared].join("|");
   const [who, setWho] = useState<FeishuWho | null>(null);
   useEffect(() => {
     if (!String(fs.app_id ?? "").trim()) { setWho(null); return; }
     let live = true;
     const t = setTimeout(() => {
-      if (!whoCache.has(key)) whoCache.set(key, api.feishuWho(draft, cleared).catch(() => ({ app_name: "", recipient_name: "", problem: "" })));
+      if (!whoCache.has(key)) {
+        const req = api.feishuWho(draft, cleared).catch(() => {
+          whoCache.delete(key);
+          return { app_name: "", recipient_name: "", problem: "" };
+        });
+        whoCache.set(key, req);
+      }
       whoCache.get(key)!.then((w) => { if (live) setWho(w); });
     }, 400);
     return () => { live = false; clearTimeout(t); };
@@ -512,15 +533,17 @@ function FeishuConnectApp({ fields }: { fields: Field[] }) {
       let wait = Math.max(d.interval, 1);
       const until = Date.now() + d.expires_in * 1000;
       let failures = 0;
+      let settled = false;
       while (me === run.current && Date.now() < until) {
         await new Promise((r) => setTimeout(r, wait * 1000));
         if (me !== run.current) return;
         let r;
         try { r = await api.feishuConnectPoll(d.device_code); failures = 0; }
-        catch (e) { if (++failures < 4) continue; if (me === run.current) setErr(t("fs.poll_failed") + errText(e)); break; }
+        catch (e) { if (++failures < 4) continue; settled = true; if (me === run.current) setErr(t("fs.poll_failed") + errText(e)); break; }
         if (me !== run.current) return;
         if (r.state === "pending") continue;
         if (r.state === "slow_down") { wait = Math.min(wait + 5, 60); continue; }
+        settled = true;
         if (r.state === "done") {
           edit((c) => {
             setPath(c, "notify.feishu.app_id", r.app_id);
@@ -537,7 +560,7 @@ function FeishuConnectApp({ fields }: { fields: Field[] }) {
         setErr(r.state === "expired" ? t("fs.expired") : r.state === "denied" ? t("fs.denied") : r.message);
         break;
       }
-      if (me === run.current && Date.now() >= until) setErr(t("fs.expired"));
+      if (me === run.current && !settled && Date.now() >= until) setErr(t("fs.expired"));
     } catch (e) {
       if (me === run.current) setErr(errText(e));
     } finally {
@@ -617,20 +640,22 @@ function FeishuRecipient({ f }: { f: Field }) {
       let wait = Math.max(d.interval, 1);
       const until = Date.now() + d.expires_in * 1000;
       let failures = 0;
+      let settled = false;
       while (me === run.current && Date.now() < until) {
         await new Promise((r) => setTimeout(r, wait * 1000));
         if (me !== run.current) return;
         let r;
         try { r = await api.feishuLoginPoll(draft, cleared, d.device_code); failures = 0; }
-        catch (e) { if (++failures < 4) continue; if (me === run.current) setErr(t("fs.poll_failed") + errText(e)); break; }
+        catch (e) { if (++failures < 4) continue; settled = true; if (me === run.current) setErr(t("fs.poll_failed") + errText(e)); break; }
         if (me !== run.current) return;
         if (r.state === "pending") continue;
         if (r.state === "slow_down") { wait = Math.min(wait + 5, 60); continue; }
+        settled = true;
         if (r.state === "done") { setRecipient(`open_id:${r.open_id}`, r.name); setManual(false); break; }
         setErr(r.state === "expired" ? t("fs.expired") : r.state === "denied" ? t("fs.denied") : r.message);
         break;
       }
-      if (me === run.current && Date.now() >= until) setErr(t("fs.expired"));
+      if (me === run.current && !settled && Date.now() >= until) setErr(t("fs.expired"));
     } catch (e) {
       if (me === run.current) setErr(errText(e));
     } finally {
@@ -749,17 +774,30 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
   const listed = (get("models") as ApiModel[] | undefined) ?? [];
   // a model set before the list existed shows as its first row
   const rows: ApiModel[] = listed.length ? listed : model ? [{ id: model }] : [];
+  const nextRowKey = useRef(1);
+  const rowKeysRef = useRef<number[]>([]);
+  while (rowKeysRef.current.length < rows.length) rowKeysRef.current.push(nextRowKey.current++);
+  if (rowKeysRef.current.length > rows.length) rowKeysRef.current.length = rows.length;
   // the models in the draw and their weights: the pool, or else the one model set
   const pool = poolOf(draft, engine);
   const weightOf = (id: string) => pool.length ? pool.find((x) => x.model === id)?.weight ?? 0 : id === model && !!id ? 1 : 0;
   const drawn = rows.filter((r) => r.id && weightOf(r.id) > 0).map((r) => ({ model: r.id, weight: weightOf(r.id) }));
   const off = !engineOn(draft, engine);
-  /** Write the table and the draw together: `draw` lists the models taking part (none left = the first row). */
-  const save = (list: ApiModel[], draw: { model: string; weight: number }[]) => edit((c) => {
+  /** Write the table and the draw together: `draw` lists the models taking part. Only fall back to the first non-empty
+   *  row on explicit deletion, never while a row ID is temporarily cleared during editing. */
+  const save = (list: ApiModel[], draw: { model: string; weight: number }[], allowFallback = false) => edit((c) => {
     setPath(c, `${prefix}.models`, list);
     const kept = draw.filter((d) => d.model && list.some((r) => r.id === d.model));
-    savePool(c, engine, kept.length ? kept : list[0]?.id ? [{ model: list[0].id, weight: 1 }] : []);
-    if (!kept.length && !list[0]?.id) setPath(c, `${prefix}.model`, "");
+    if (kept.length) {
+      savePool(c, engine, kept);
+    } else if (allowFallback) {
+      const first = list.find((r) => r.id);
+      savePool(c, engine, first ? [{ model: first.id, weight: 1 }] : []);
+      if (!first) setPath(c, `${prefix}.model`, "");
+    } else {
+      savePool(c, engine, []);
+      setPath(c, `${prefix}.model`, "");
+    }
   });
   // a model picked from the endpoint's list goes into the table too, with its context length and name, and takes part
   const choose = (id: string, m?: ApiModel) => {
@@ -819,7 +857,7 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
         <p class="mono small" style={{ overflowWrap: "anywhere" }}>{native}</p>
         <Button small onClick={useNative}>{t(keep ? "api.native_keep" : "api.native_switch")}</Button>
       </Note>}
-      {syncVersion > 0 && protocol === "google" && base.endsWith("/v1beta") &&
+      {syncVersion > 0 && protocol === "google" && base.trim().replace(/\/+$/, "").endsWith("/v1beta") &&
         <p class="muted small">{t("api.native_draft")}</p>}
       {key && <label class="field">
         <span class="field-label">{key.label}</span>
@@ -843,13 +881,17 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
           {rows.map((r, i) => {
             const w = r.id ? weightOf(r.id) : 0;
             const on = w > 0;
+            const sameIdElsewhere = rows.some((x, j) => j !== i && x.id === r.id);
             const put = (patch: Partial<ApiModel>) => {
               const list = rows.map((x, j) => (j === i ? { ...x, ...patch } : x));
-              // a renamed model keeps its place in the draw
-              save(list, patch.id !== undefined ? drawn.map((d) => (d.model === r.id ? { ...d, model: patch.id! } : d)) : drawn);
+              // a renamed model keeps its place in the draw, without renaming duplicate rows sharing the old ID
+              const nextDraw = patch.id !== undefined
+                ? (r.id && !sameIdElsewhere ? drawn.map((d) => (d.model === r.id ? { ...d, model: patch.id! } : d)) : drawn)
+                : drawn;
+              save(list, nextDraw);
             };
             const weigh = (n: number) => save(rows, on ? drawn.map((d) => (d.model === r.id ? { ...d, weight: n } : d)).filter((d) => d.weight > 0) : [...drawn, { model: r.id, weight: n }]);
-            return <Fragment key={i}>
+            return <Fragment key={rowKeysRef.current[i]}>
               <input type="checkbox" checked={on} disabled={!r.id || (on && drawn.length === 1)} aria-label={t("pool.join")}
                 title={on && drawn.length === 1 ? t("pool.last") : undefined}
                 onChange={() => save(rows, on ? drawn.filter((d) => d.model !== r.id) : [...drawn, { model: r.id, weight: 1 }])} />
@@ -859,7 +901,10 @@ function ApiForm({ p, engine, prefix, defaultName, secretName }: {
               <WeightInput value={w} label={t("pool.weight")} disabled={!r.id} min={on && drawn.length === 1 ? 1 : 0} title={on && drawn.length === 1 ? t("pool.last") : undefined} onChange={weigh} />
               <span class={`pool-chance${on ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off || !on ? "—" : chanceOf(draft, engine, w)}</span>
               <ModelTest key={keyState} engine={engine} model={r.id} endpoint={getPath(draft, prefix)}>
-                <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => save(rows.filter((_, j) => j !== i), drawn.filter((d) => d.model !== r.id))}><Icon name="trash" /></button>
+                <button class="icon-btn" aria-label={t("btn.remove")} title={t("btn.remove")} onClick={() => {
+                  rowKeysRef.current.splice(i, 1);
+                  save(rows.filter((_, j) => j !== i), sameIdElsewhere ? drawn : drawn.filter((d) => d.model !== r.id), true);
+                }}><Icon name="trash" /></button>
               </ModelTest>
             </Fragment>;
           })}

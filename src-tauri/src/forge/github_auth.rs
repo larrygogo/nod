@@ -171,8 +171,22 @@ pub fn load(account: &str) -> Option<Tokens> {
 }
 
 fn newest(a: Option<Tokens>, b: Option<Tokens>) -> Option<Tokens> {
+    newest_at(a, b, now())
+}
+
+fn newest_at(a: Option<Tokens>, b: Option<Tokens>, at: f64) -> Option<Tokens> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(if b.expires_at > a.expires_at { b } else { a }),
+        (Some(a), Some(b)) => {
+            let a_exp = a.expires_at > 0.0 && a.expires_at <= at;
+            let b_exp = b.expires_at > 0.0 && b.expires_at <= at;
+            let pick_b = match (a.expires_at == 0.0, b.expires_at == 0.0) {
+                (true, true) => false,
+                (true, false) => !b_exp,
+                (false, true) => a_exp,
+                (false, false) => b.expires_at > a.expires_at,
+            };
+            Some(if pick_b { b } else { a })
+        }
         (a, b) => a.or(b),
     }
 }
@@ -199,25 +213,37 @@ pub fn forget(account: &str) {
         let _ = crate::db::remove_value(&fallback_key(account));
     }
 }
+fn redact_form(text: &str, form: &[(&str, &str)]) -> String {
+    let mut out = text.to_string();
+    for (k, v) in form {
+        if matches!(*k, "refresh_token" | "device_code") && !v.is_empty() {
+            let enc = super::http::enc(v);
+            out = out.replace(&enc, "***").replace(v, "***");
+        }
+    }
+    out
+}
+
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value> {
-    let r = ureq::post(url)
+    let path = super::github::path_of(url);
+    let r = crate::http_client::agent()
+        .post(url)
         .timeout(Duration::from_secs(30))
         .set("Accept", "application/json")
         .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")))
         .send_form(form);
     match r {
         Ok(resp) => Ok(resp.into_json()?),
-        // the OAuth endpoints answer errors as JSON with 200 or 4xx; keep the body for the caller
+        // the OAuth endpoints answer errors as JSON with 200 or 4xx; keep the JSON for the caller
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            serde_json::from_str(&body).map_err(|_| {
-                anyhow!(
-                    "POST {url}: HTTP {code}: {}",
-                    crate::util::truncate(&body, 200)
-                )
-            })
+            serde_json::from_str(&body)
+                .map_err(|_| anyhow!("POST {path}: HTTP {code}: invalid JSON response"))
         }
-        Err(e) => Err(anyhow!("POST {url}: {e}")),
+        Err(e) => Err(anyhow!(
+            "POST {path}: {}",
+            redact_form(&e.to_string(), form)
+        )),
     }
 }
 
@@ -364,53 +390,47 @@ pub fn shared(account: &str, hosts: Hosts, client_id: &str) -> std::sync::Arc<Se
         .clone()
 }
 
-/// A lock file held while refreshing, shared by every Nod process of this user. A lock left behind by a crash is
-/// taken over after a minute.
-struct RefreshLock(std::path::PathBuf);
+/// An exclusive OS file lock held while refreshing, shared by every Nod process of this user. Stored in the app
+/// data directory; the OS releases it automatically if the holder crashes, avoiding stale-lock removal races.
+// Keep the File handle alive so dropping RefreshLock releases the OS file lock.
+#[allow(dead_code)]
+struct RefreshLock(std::fs::File);
 
 impl RefreshLock {
     fn acquire(account: &str, web: &str) -> Result<RefreshLock> {
         use sha2::{Digest, Sha256};
-        // per OS user: a shared /tmp must not make one user's crash block another
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_default();
-        let h = Sha256::digest(format!("{user}|{account}|{web}").as_bytes());
+        let dir = crate::paths::data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let h = Sha256::digest(format!("{account}|{web}").as_bytes());
         let name: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("nod-github-refresh-{name}.lock"));
+        let path = dir.join(format!("nod-github-refresh-{name}.lock"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let until = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(RefreshLock(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(60));
-                    // a lock left by a crash is taken over; if it cannot be removed, keep waiting like any other
-                    if stale && std::fs::remove_file(&path).is_ok() {
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(RefreshLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() > until {
                         // (no "timed out" here: the error classifier would call it a network problem)
                         bail!("another Nod process is still renewing the GitHub sign-in; it will be tried again shortly");
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(e.into()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-    }
-}
-
-impl Drop for RefreshLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -477,6 +497,26 @@ impl Session {
     /// Drop the cached token (after a 401), so the next call re-reads the keychain.
     pub fn invalidate(&self) {
         *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Hash of the active OAuth access token for cache scoping without triggering a refresh.
+    pub(super) fn token_hash(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"oauth\0");
+        let cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let at = now();
+        if let Some((t, read_at)) = cached.as_ref() {
+            if at - read_at < RECHECK_SECS {
+                h.update(t.access.as_bytes());
+                return h.finalize().into();
+            }
+        }
+        drop(cached);
+        if let Some(t) = load(&self.account).filter(|t| t.fits(&self.hosts, &self.client_id)) {
+            h.update(t.access.as_bytes());
+        }
+        h.finalize().into()
     }
 }
 #[cfg(test)]
@@ -788,6 +828,18 @@ mod tests {
         );
         assert_eq!(newest(t("kc", 30.0), t("file", 20.0)).unwrap().access, "kc");
         assert_eq!(newest(None, t("file", 1.0)).unwrap().access, "file");
+        assert_eq!(
+            newest_at(t("never", 0.0), t("expired", 50.0), 100.0)
+                .unwrap()
+                .access,
+            "never"
+        );
+        assert_eq!(
+            newest_at(t("expired", 50.0), t("never", 0.0), 100.0)
+                .unwrap()
+                .access,
+            "never"
+        );
     }
 
     #[test]

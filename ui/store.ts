@@ -41,14 +41,42 @@ export function statusPillLabel(s: Status) {
   return t(`state.${s.state}` as Key);
 }
 
+let sharedUpdate: UpdateState | null = null;
+const updateListeners = new Set<(u: UpdateState | null) => void>();
+let updateTimer: ReturnType<typeof setInterval> | null = null;
+let updateLoading = false;
+
+function publishUpdate(next: UpdateState | null) {
+  sharedUpdate = next;
+  for (const fn of updateListeners) fn(next);
+}
+
+function loadUpdate() {
+  if (updateLoading) return;
+  updateLoading = true;
+  api.updateStatus()
+    .then(publishUpdate)
+    .catch(() => {})
+    .finally(() => { updateLoading = false; });
+}
+
 /** "Nod x.y.z is out": compact pill in the top bar while a newer release is available. */
 export function useUpdate() {
-  const [u, setU] = useState<UpdateState | null>(null);
+  const [u, setLocal] = useState<UpdateState | null>(sharedUpdate);
   useEffect(() => {
-    const load = () => api.updateStatus().then(setU).catch(() => {});
-    load();
-    const id = setInterval(load, 60_000);
-    return () => clearInterval(id);
+    updateListeners.add(setLocal);
+    if (sharedUpdate !== null) setLocal(sharedUpdate);
+    if (!updateTimer) {
+      loadUpdate();
+      updateTimer = setInterval(loadUpdate, 60_000);
+    }
+    return () => {
+      updateListeners.delete(setLocal);
+      if (updateListeners.size === 0 && updateTimer) {
+        clearInterval(updateTimer);
+        updateTimer = null;
+      }
+    };
   }, []);
-  return [u, setU] as const;
+  return [u, publishUpdate] as const;
 }

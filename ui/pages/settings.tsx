@@ -1,5 +1,5 @@
 // Settings: general, approval rules, review scope, reviewing, files, about. Plugin settings live under Plugins.
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { ReviewQuality } from "../components/review-quality";
 import { Icon } from "../icons";
@@ -41,6 +41,39 @@ function ConfigFile() {
   </>;
 }
 
+function useRowKeys(count: number) {
+  const next = useRef(1);
+  const keys = useRef<number[]>([]);
+  while (keys.current.length < count) keys.current.push(next.current++);
+  if (keys.current.length > count) keys.current.length = count;
+  return { keys: keys.current, remove: (i: number) => keys.current.splice(i, 1) };
+}
+
+function NumberInput({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  const [text, setText] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => { if (!focused) setText(String(value)); }, [value, focused]);
+  return (
+    <input class="input" type="number" value={text}
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setFocused(false);
+        const trimmed = text.trim();
+        const n = Number(trimmed);
+        if (trimmed !== "" && Number.isFinite(n)) onChange(n);
+        else setText(String(value));
+      }}
+      onInput={(e) => {
+        const v = (e.target as HTMLInputElement).value;
+        setText(v);
+        const trimmed = v.trim();
+        if (trimmed === "") return;
+        const n = Number(trimmed);
+        if (Number.isFinite(n)) onChange(n);
+      }} />
+  );
+}
+
 /** One side of an always-approve rule: typed freely, checked and tidied (a pasted link becomes owner/repo) when the
  *  field is left. Empty means "any". */
 function RuleField({ value, kind, placeholder, suggest, onChange }: {
@@ -51,7 +84,7 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
   const [bad, setBad] = useState(false);
   const [focus, setFocus] = useState(false);
   const [hi, setHi] = useState(-1);
-  useEffect(() => { setText(value); }, [value]);
+  useEffect(() => { setText(value); setBad(false); }, [value]);
   // the app's own suggestion menu, like TagInput's: the system <datalist> popup cannot be styled in the web view
   const q = text.trim().toLowerCase();
   const options = focus ? suggest.filter((x) => x.toLowerCase() !== q && (!q || x.toLowerCase().includes(q))).slice(0, 6) : [];
@@ -78,7 +111,7 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
       {options.length > 0 && (
         <ul class="select-menu tags-menu" role="listbox">
           {options.map((o, i) => (
-            <li role="option" aria-selected={false} class={i === hi ? "hi" : ""} onMouseEnter={() => setHi(i)}
+            <li key={o} role="option" aria-selected={false} class={i === hi ? "hi" : ""} onMouseEnter={() => setHi(i)}
               onMouseDown={(e) => { e.preventDefault(); setText(o); setFocus(false); commit(o); }}><span class="mono ellipsis">{o}</span></li>
           ))}
         </ul>
@@ -91,6 +124,7 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
 function AlwaysRules({ repoHints, loginHints }: { repoHints: string[]; loginHints: string[] }) {
   const { draft, edit } = useStore();
   const rules = draft.approve.always ?? [];
+  const rowKeys = useRowKeys(rules.length);
   const set = (i: number, k: "repo" | "author", v: string) => edit((c) => { c.approve.always![i][k] = v; });
   return (
     <div class="always">
@@ -98,11 +132,11 @@ function AlwaysRules({ repoHints, loginHints }: { repoHints: string[]; loginHint
         <div class="always-row head muted small"><span>{t("set.always.repo")}</span><span /><span>{t("set.always.author")}</span><span /></div>
       )}
       {rules.map((r, i) => (
-        <div class="always-row">
+        <div key={rowKeys.keys[i]} class="always-row">
           <RuleField kind="repo" value={r.repo} placeholder={t("set.always.any_repo")} suggest={repoHints} onChange={(v) => set(i, "repo", v)} />
           <span class="muted small">{t("set.always.and")}</span>
           <RuleField kind="login" value={r.author} placeholder={t("set.always.any_author")} suggest={loginHints} onChange={(v) => set(i, "author", v)} />
-          <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => edit((c) => { c.approve.always!.splice(i, 1); })}><Icon name="trash" /></button>
+          <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => { rowKeys.remove(i); edit((c) => { c.approve.always!.splice(i, 1); }); }}><Icon name="trash" /></button>
         </div>
       ))}
       {rules.length === 0 && <p class="muted small">{t("set.always.none")}</p>}
@@ -157,12 +191,13 @@ export function SettingsPage() {
     change(t("set.targeted_recheck"), followups, saved.followup, followup),
     change(t("set.callers"), callerOptions, saved.callers, callers)].filter((x): x is string => x !== null);
   const rules: { repo: string; mode: string }[] = policy?.per_repo ?? [];
+  const ruleKeys = useRowKeys(rules.length);
   const smart = mode === "smart" || rules.some((r) => r.mode === "smart");
   const team = smart || mode === "multi" || rules.some((r) => r.mode === "multi");
   const repoHints = [...new Set([...seenRepos.map((r) => `${r.split("/")[0]}/*`), ...seenRepos, "@me/*"])];
   const loginHints = [...new Set([...ov.rows.map((r) => r.author).filter(Boolean), "@me", "dependabot[bot]", "renovate[bot]"])];
   const num = (path: (c: typeof draft) => number, set: (c: typeof draft, v: number) => void) =>
-    <TextInput type="number" value={path(draft)} onInput={(v) => edit((c) => set(c, Number(v)))} />;
+    <NumberInput value={path(draft)} onChange={(v) => edit((c) => set(c, v))} />;
   return (
     <div class="page narrow tabbed">
       <div class="page-inner">
@@ -228,12 +263,12 @@ export function SettingsPage() {
               </Row>
               <Row label={t("set.mode_rules")} tip={t("set.mode_rules_help")} wide>
                 <div class="always">
-                  {rules.map((r, i) => <div class="always-row">
+                  {rules.map((r, i) => <div key={ruleKeys.keys[i]} class="always-row">
                     <RuleField kind="repo" value={r.repo} placeholder="owner/repo" suggest={repoHints}
                       onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].repo = v; })} />
                     <span>→</span>
                     <Select value={r.mode} options={modes} onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].mode = v; })} />
-                    <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => edit((c) => { c.review.orchestration.per_repo.splice(i, 1); })}><Icon name="trash" /></button>
+                    <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => { ruleKeys.remove(i); edit((c) => { c.review.orchestration.per_repo.splice(i, 1); }); }}><Icon name="trash" /></button>
                   </div>)}
                   <Button small icon="plus" onClick={() => edit((c) => { ((c.review.orchestration ??= {}).per_repo ??= []).push({ repo: "", mode }); })}>{t("set.mode_add")}</Button>
                 </div>
@@ -241,7 +276,7 @@ export function SettingsPage() {
               {smart && <>
                 <Note>{t("set.smart_help")}</Note>
                 {([["files", 20, t("set.smart_files")], ["changed_lines", 800, t("set.smart_lines")], ["modules", 3, t("set.smart_modules")]] as const).map(([key, initial, label]) =>
-                  <Row label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
+                  <Row key={key} label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
                     (c, v) => { ((c.review.orchestration ??= {}).smart ??= {})[key] = v; })}</Row>)}
               </>}
               <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
@@ -278,7 +313,7 @@ export function SettingsPage() {
               {(team || followup === "dual_full" || draft.review.quality?.length > 0) && <>
                 {([["max_children", 6, t("set.children")], ["parallel_per_pr", 3, t("set.parallel_pr")],
                   ["parallel_total", 4, t("set.parallel_total")], ["max_replans", 2, t("set.replans")]] as const).map(([key, initial, label]) =>
-                  <Row label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
+                  <Row key={key} label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
                     (c, v) => { (c.review.orchestration ??= {})[key] = v; })}</Row>)}
               </>}
               <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
@@ -315,7 +350,7 @@ export function SettingsPage() {
                   <div class="approve-rules always-note">
                     <div class="approve-rules-title">{t("set.always.title")}</div>
                     <ul>{(["set.always.findings", "set.always.ci", "set.always.failed", "set.always.switch"] as const).map((k) =>
-                      <li><Icon name="alert" size={13} />{t(k)}</li>)}
+                      <li key={k}><Icon name="alert" size={13} />{t(k)}</li>)}
                       <li class="still"><Icon name="info" size={13} />{t("set.always.still")}</li></ul>
                   </div>
                   <AlwaysRules repoHints={repoHints} loginHints={loginHints} />
@@ -416,7 +451,7 @@ function ApproveRules() {
   return (
     <div class="approve-rules">
       <div class="approve-rules-title">{t("set.rule.title")}</div>
-      <ul>{rules.map((k) => <li><Icon name="check" size={13} />{t(k)}</li>)}</ul>
+      <ul>{rules.map((k) => <li key={k}><Icon name="check" size={13} />{t(k)}</li>)}</ul>
     </div>
   );
 }

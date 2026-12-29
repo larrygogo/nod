@@ -12,7 +12,7 @@ import { EngineChoicePicker, type EngineChoice } from "../components/engine-choi
 import { FindingFeedback } from "../components/finding-feedback";
 import { AuthorAvatar } from "../components/author-avatar";
 import { LinkedDialog, LinkedPanel } from "../components/linked-review";
-import { displaySummary, disputeNotes, failedStage, failureKind, foundBy, hasProcess, needsSecondModel, reviewHistory, reviewMode, taskKey } from "../review-execution";
+import { displaySummary, disputeNotes, failedStage, failureKind, findingTrace, foundBy, hasProcess, needsSecondModel, reviewHistory, reviewMode, splitRaised, taskKey } from "../review-execution";
 import { CheckList, ReviewProgress, failureExplanation, taskName } from "../components/review-execution";
 import { ReviewRow, prState, statusLabel, tone } from "../components/review-row";
 import { OverviewPane, dayLabel } from "./overview";
@@ -55,7 +55,7 @@ const filterName = (f: Filter) => t(({ all: "rv.all", approved: "rv.f.approved",
 // the PR has completed. Only current, unresolved review failures belong in this notice. The provider route and HTTP
 // response remain in the review details.
 function currentServiceFailure(r: Row): boolean {
-  if (r.status !== "failed" || r.disputed || r.manual_review) return false;
+  if (!isOpen(r) || r.status !== "failed" || r.disputed || r.manual_review) return false;
   return /\bHTTP\s+(?:502|503|504)\b/i.test(r.error ?? "");
 }
 
@@ -69,24 +69,34 @@ export function ReviewsPage() {
   const { ov, review, go, catalog, refresh } = useStore();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-  const [engineFilter, setEngineFilter] = useState<string | null>(null);
+  const [engineFilter, setEngineFilter] = useState<{ engine: string; model?: string } | null>(null);
   const [hand, setHand] = useState(review === "__hand__");
   // a PR just sent for review by hand: opened as soon as its row is there (it may take a poll to appear)
   const [want, setWant] = useState<string | null>(null);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (scrollTimer.current) clearTimeout(scrollTimer.current); }, []);
   useEffect(() => {
     const r = want && ov.rows.find((x) => x.key === want || `${x.account}/${x.key}` === want);
     if (r) {
       setWant(null); setQ(""); setFilter("all"); setEngineFilter(null); go("reviews", `${r.account}/${r.key}`);
       // it may sit far down the list
-      setTimeout(() => document.querySelector(".split-list .review-row.selected")?.scrollIntoView({ block: "nearest" }), 50);
+      if (scrollTimer.current) clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => {
+        scrollTimer.current = null;
+        document.querySelector(".split-list .review-row.selected")?.scrollIntoView({ block: "nearest" });
+      }, 50);
     }
   }, [want, ov.rows]);
   useEffect(() => {
     if (review === "__hand__") { setHand(true); go("reviews", null as unknown as string); }
     // the overview's "N more" opens the list filtered
     if (review?.startsWith("__filter:")) { setFilter(review.slice(9) as Filter); setEngineFilter(null); go("reviews", null as unknown as string); }
-    // the overview's engine comparison row opens the list filtered to that engine
-    if (review?.startsWith("__engine:")) { setEngineFilter(review.slice(9)); setFilter("all"); go("reviews", null as unknown as string); }
+    // the overview's engine comparison row opens the list filtered to that engine or model
+    if (review?.startsWith("__engine:")) { setEngineFilter({ engine: review.slice(9) }); setFilter("all"); go("reviews", null as unknown as string); }
+    if (review?.startsWith("__model:")) {
+      const [engine, model = ""] = review.slice(8).split("\n");
+      setEngineFilter({ engine, model }); setFilter("all"); go("reviews", null as unknown as string);
+    }
     // a review's repository or author menu: "only this repository / this person", the review stays open
     if (review?.startsWith("__search:")) {
       const [needle, keep] = review.slice(9).split("\n");
@@ -96,8 +106,17 @@ export function ReviewsPage() {
 
   const candidates = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return ov.rows.filter((r) => (!engineFilter || r.engine === engineFilter || r.rounds.some((x) => x.engine === engineFilter))
-      && (!needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle))));
+    return ov.rows.filter((r) => {
+      if (engineFilter) {
+        const { engine, model } = engineFilter;
+        const ok = model === undefined
+          ? r.engine === engine || r.rounds.some((x) => x.engine === engine)
+          : r.rounds.some((x) => (x.engine || r.engine) === engine && (x.model ?? "") === model)
+            || (r.rounds.length === 0 && r.engine === engine && model === "");
+        if (!ok) return false;
+      }
+      return !needle || [r.title, r.key, r.author].some((x) => x.toLowerCase().includes(needle));
+    });
   }, [ov.rows, q, engineFilter]);
   const rows = useMemo(() => candidates.filter(match[filter]), [candidates, filter]);
   const serviceFailureCount = useMemo(() => sharedServiceFailure(ov.rows), [ov.rows]);
@@ -181,8 +200,8 @@ export function ReviewsPage() {
             </div>
           )}
           {engineFilter && (
-            <div class="filter-bar info"><Tile icon={catalog.find((p) => p.id === engineFilter)?.icon ?? "plugin"} size={15} />
-              <span class="grow ellipsis">{t("rv.f.engine", { e: catalog.find((p) => p.id === engineFilter)?.name ?? engineFilter })}</span>
+            <div class="filter-bar info"><Tile icon={catalog.find((p) => p.id === engineFilter.engine)?.icon ?? "plugin"} size={15} />
+              <span class="grow ellipsis">{t("rv.f.engine", { e: `${catalog.find((p) => p.id === engineFilter.engine)?.name ?? engineFilter.engine}${engineFilter.model !== undefined ? ` · ${engineFilter.model || t("ov.eng.default_model")}` : ""}` })}</span>
               <button class="icon-btn" aria-label={t("rv.f.clear")} title={t("rv.f.clear")} onClick={() => setEngineFilter(null)}><Icon name="x" size={14} /></button></div>
           )}
         </div>
@@ -202,66 +221,114 @@ export function ReviewsPage() {
   );
 }
 
-/** The review prompt (src-tauri/assets/review.*.md) marks an issue already raised in the PR's discussion by a fixed
- *  suffix on its title; shown as a tag instead, so titles stay readable. */
-// the same marks review.rs raised_before() accepts: either kind of brackets, a full stop after
-const RAISED = /\s*[（(]\s*(已有评论提过|raised in (the )?discussion)\s*[)）][\s。.]*$/i;
-export function splitRaised(title: string): [string, boolean] {
-  return RAISED.test(title) ? [title.replace(RAISED, ""), true] : [title, false];
-}
+export { splitRaised };
+
+type RoundProps = { rounds: Round[]; round?: Round; onOpenRound?: (round: Round) => void };
 
 /** The findings of one review: the PR's own worst first, then the pre-existing ones as a group of their own. */
-function FindingList({ findings, run }: { findings: Row["findings"]; run: Row["execution"] }) {
+function FindingList({ findings, run, rounds, round, onOpenRound }: { findings: Row["findings"]; run: Row["execution"] } & RoundProps) {
   if (findings.length === 0) return <p class="muted">{t("rv.no_findings")}</p>;
   const own = findings.filter((f) => f.introduced_by_pr);
   const old = findings.filter((f) => !f.introduced_by_pr);
   return (
     <>
-      {own.length > 0 ? <FindingItems findings={own} run={run} /> : <p class="muted">{t("rv.no_own")}</p>}
+      {own.length > 0 ? <FindingItems findings={own} run={run} rounds={rounds} round={round} onOpenRound={onOpenRound} /> : <p class="muted">{t("rv.no_own")}</p>}
       {/* issues that were there before the PR: their own heading saying they do not hold the approval, and each one
           tagged, so none reads as the author's */}
       {old.length > 0 && (
         <div class="old-group">
           <h4 class="old-head title-line">{t("rv.old")}&nbsp;<span class="muted">{old.length}</span><InfoTip text={t("rv.old_note")} /></h4>
-          <FindingItems findings={old} run={run} />
+          <FindingItems findings={old} run={run} rounds={rounds} round={round} onOpenRound={onOpenRound} />
         </div>
       )}
     </>
   );
 }
 
-function FindingItems({ findings, run }: { findings: Row["findings"]; run: Row["execution"] }) {
+function FindingRow({ f, trace, path, initialOpen, run, onOpenRound }: {
+  f: Row["findings"][number];
+  trace: ReturnType<typeof findingTrace>;
+  path: string;
+  initialOpen: boolean;
+  run: Row["execution"];
+  onOpenRound?: (round: Round) => void;
+}) {
+  const [open, setOpen] = useState(initialOpen);
+  const { title, raised, status, earlier, renamed } = trace;
+  const tag = status === "partially_fixed" ? { cls: "raised partial", label: t("rv.partially_fixed"), tip: t("rv.partially_fixed_tip") }
+    : status === "disputed" ? { cls: "raised disputed", label: t("rv.disputed"), tip: t("rv.disputed_tip") }
+      : status === "still_open" ? { cls: "raised", label: t("rv.still_open"), tip: t("rv.still_open_tip") }
+        : raised ? { cls: "raised", label: t("rv.raised"), tip: t("rv.raised_tip") } : undefined;
+  const prev = earlier[0];
+  const by = foundBy(run, f.found_by).map(taskName);
+  const label = <span class="finding-heading">
+    <span class={`sev ${f.severity}`}>{t(`sev.${f.severity}` as Key)}</span>
+    <span class="grow">{title}{tag && <span class={tag.cls} title={tag.tip}>{tag.label}</span>}
+      {path && <span class="find-path mono small muted" title={path}><bdi>{path}</bdi></span>}
+      {renamed && prev && <span class="find-trace small muted">
+        {onOpenRound
+          ? <button type="button" class="link mono" onClick={(e) => { e.preventDefault(); e.stopPropagation(); onOpenRound(prev.round); }}>
+            {t("rv.continued_from", { sha: prev.round.sha })}
+          </button>
+          : t("rv.continued_from", { sha: prev.round.sha })}
+        {prev.title}
+      </span>}
+      {by.length > 0 && <span class="find-source small muted">{t("run.found_by", { x: by.join(t("run.found_by_sep")) })}</span>}
+    </span>
+  </span>;
+  return <li class={f.introduced_by_pr ? "" : "old"}>
+    {f.body || f.verification || earlier.length > 0 ? <details open={open}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary>{label}<Icon name="chevron" size={14} /></summary>
+      <div class="finding-body">
+        {f.body && <p>{f.body}</p>}
+        {f.verification && f.verification !== f.body && <>
+          <h4>{t("run.verification")}</h4><p>{f.verification}</p>
+        </>}
+        {earlier.length > 0 && <>
+          <h4>{t("rv.related_history")}</h4>
+          <ul class="finding-history">
+            {earlier.map((h, j) => {
+              const hPath = h.finding.path && (h.finding.line ? `${h.finding.path}:${h.finding.line}` : h.finding.path);
+              return <li key={`${h.round.run_id}|${h.round.sha}|${h.round.at}|${j}`}>
+                {onOpenRound
+                  ? <button type="button" class="link mono" onClick={() => onOpenRound(h.round)}>{h.round.sha}</button>
+                  : <span class="mono">{h.round.sha}</span>}
+                {hPath && <span class="mono muted"><bdi>{hPath}</bdi></span>}
+                <span>{h.title}</span>
+              </li>;
+            })}
+          </ul>
+        </>}
+      </div>
+    </details> : label}
+    {f.feedback && <FindingFeedback key={f.feedback.run + f.feedback.issue} value={f.feedback} title={f.title} />}
+  </li>;
+}
+
+function FindingItems({ findings, run, rounds, round, onOpenRound }: { findings: Row["findings"]; run: Row["execution"] } & RoundProps) {
+  const seen = new Map<string, number>();
+  const rows = [...findings]
+    .sort((a, b) => SEV.indexOf(a.severity as never) - SEV.indexOf(b.severity as never))
+    .map((f, i) => {
+      const trace = findingTrace(f, rounds, round);
+      const path = f.path ? (f.line ? `${f.path}:${f.line}` : f.path) : "";
+      const base = `${f.issue_id || path}|${trace.title}|${f.line ?? ""}`;
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      const key = count === 0 ? base : `${base}#${count}`;
+      return { f, i, trace, path, key };
+    });
   return (
     <ul class="findings">
-      {[...findings].sort((a, b) => SEV.indexOf(a.severity as never) - SEV.indexOf(b.severity as never)).map((f, i) => {
-        const [title, raised] = splitRaised(f.title);
-        const path = f.path && (f.line ? `${f.path}:${f.line}` : f.path);
-        const by = foundBy(run, f.found_by).map(taskName);
-        const label = <span class="finding-heading">
-          <span class={`sev ${f.severity}`}>{t(`sev.${f.severity}` as Key)}</span>
-          <span class="grow">{title}{raised && <span class="raised">{t("rv.raised")}</span>}
-            {path && <span class="find-path mono small muted" title={path}><bdi>{path}</bdi></span>}
-            {by.length > 0 && <span class="find-source small muted">{t("run.found_by", { x: by.join(t("run.found_by_sep")) })}</span>}
-          </span>
-        </span>;
-        return <li key={`${path}|${title}|${i}`} class={f.introduced_by_pr ? "" : "old"}>
-          {f.body || f.verification ? <details open={i === 0 && f.introduced_by_pr}>
-            <summary>{label}<Icon name="chevron" size={14} /></summary>
-            <div class="finding-body">
-              {f.body && <p>{f.body}</p>}
-              {f.verification && f.verification !== f.body && <>
-                <h4>{t("run.verification")}</h4><p>{f.verification}</p>
-              </>}
-            </div>
-          </details> : label}
-          {f.feedback && <FindingFeedback key={f.feedback.run + f.feedback.issue} value={f.feedback} title={f.title} />}
-        </li>;
-      })}
+      {rows.map(({ f, i, trace, path, key }) => (
+        <FindingRow key={key} f={f} trace={trace} path={path} initialOpen={i === 0 && f.introduced_by_pr} run={run} onOpenRound={onOpenRound} />
+      ))}
     </ul>
   );
 }
 
-function CurrentFindings({ findings, run }: { findings: Row["findings"]; run: Row["execution"] }) {
+function CurrentFindings({ findings, run, rounds, round, onOpenRound }: { findings: Row["findings"]; run: Row["execution"] } & RoundProps) {
   const [filter, setFilter] = useState("");
   const levels = SEV.filter(s => findings.some(f => f.severity === s));
   const active = levels.some(s => s === filter) ? filter : "";
@@ -274,7 +341,7 @@ function CurrentFindings({ findings, run }: { findings: Row["findings"]; run: Ro
           onClick={() => setFilter(s)}>{s ? t(`sev.${s}` as Key) : t("rv.all")}</button>)}
       </div>}
     </div>
-    <FindingList findings={active ? findings.filter(f => f.severity === active) : findings} run={run} />
+    <FindingList findings={active ? findings.filter(f => f.severity === active) : findings} run={run} rounds={rounds} round={round} onOpenRound={onOpenRound} />
   </section>;
 }
 
@@ -561,9 +628,12 @@ function SelectedReview({ selected, revision }: { selected: Row; revision: strin
     );
     return () => { active = false; };
   }, [selected.account, selected.key, revision, retry]);
-  if (error) return <Empty icon="info" action={<Button onClick={() => setRetry((n) => n + 1)}>{t("btn.retry")}</Button>}>{error}</Empty>;
-  if (!detail || detail.head !== selected.head) return <span class="spinner" />;
-  return <Detail key={detail.head} r={detail} />;
+  if (!detail && error) return <Empty icon="info" action={<Button onClick={() => setRetry((n) => n + 1)}>{t("btn.retry")}</Button>}>{error}</Empty>;
+  if (!detail) return <span class="spinner" />;
+  return <>
+    {error && <Note tone="warn">{error} <Button small onClick={() => setRetry((n) => n + 1)}>{t("btn.retry")}</Button></Note>}
+    <Detail key={detail.head} r={detail} />
+  </>;
 }
 
 export function Detail({ r }: { r: Row }) {
@@ -586,9 +656,19 @@ export function Detail({ r }: { r: Row }) {
     } catch (e) { toast(errText(e), "bad"); }
   };
   const [picking, setPicking] = useState(false);
-  const [sent, setSent] = useState(false);
-  useEffect(() => { setConfirm(""); setSent(false); setDelivery(null); }, [r.account, r.key, r.head, r.status]);
-  const later = () => [800, 2500, 6000].forEach((ms) => setTimeout(refresh, ms));
+  const [pendingAction, setPendingAction] = useState<"" | "approve" | "withdraw">("");
+  const prevBusy = useRef(r.direct_busy);
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => { timers.current.forEach(clearTimeout); timers.current = []; }, []);
+  useEffect(() => { setConfirm(""); setPendingAction(""); setDelivery(null); }, [r.account, r.key, r.head, r.status]);
+  useEffect(() => {
+    if (prevBusy.current && !r.direct_busy) setPendingAction("");
+    prevBusy.current = r.direct_busy;
+  }, [r.direct_busy]);
+  useEffect(() => { setPendingAction(""); }, [r.action_msg, r.my_approvals]);
+  const later = () => {
+    for (const ms of [800, 2500, 6000]) timers.current.push(setTimeout(refresh, ms));
+  };
   const open = r.pr_state !== "merged" && r.pr_state !== "closed";
   const canWithdraw = open && r.my_approvals;
   const canApprove = !!r.head && open && r.pr_state !== "draft"
@@ -600,12 +680,12 @@ export function Detail({ r }: { r: Row }) {
   };
   const act = async (what: "approve" | "withdraw") => {
     setConfirm("");
+    setPendingAction(what);
     try {
       if (what === "approve") await api.approve(r.account, r.key, r.head); else await api.withdraw(r.account, r.key);
-      setSent(true);
       toast(t(what === "approve" ? "rv.approve_sent" : "rv.withdraw_sent"));
       later();
-    } catch (e) { toast(errText(e), "bad"); }
+    } catch (e) { setPendingAction(""); toast(errText(e), "bad"); }
   };
   const pname = (id: string) => catalog.find((p) => p.id === id)?.name ?? id;
   const humanPname = (id: string) => {
@@ -621,22 +701,46 @@ export function Detail({ r }: { r: Row }) {
   const singleUsage = (x: Round) => x.execution && !hasProcess(x.execution) && <>
     {x.model && <> · {x.model}</>}{x.execution.requests > 0 && <> · {t("run.request_count", { n: x.execution.requests })}</>}</>;
   const { pending, current: latest, previous } = reviewHistory(r);
+  const currentRound = latest ?? (!pending && r.head
+    ? r.rounds.find((x) => (!!r.sha && x.sha === r.sha) || (x.sha.length >= 4 && r.head.startsWith(x.sha)))
+    : undefined);
   const [tab, setTab] = useState<"summary" | "history">("summary");
-  const [prior, setPrior] = useState<Round | undefined>();
+  const [prior, setPrior] = useState<{ round: Round; seq: number } | undefined>();
+  const [openRounds, setOpenRounds] = useState<Set<string>>(() => new Set());
+  const openSeq = useRef(0);
   const root = useRef<HTMLElement>(null);
-  const roundId = (x: Round) => `${x.sha}|${x.at}`;
+  const roundId = (x: Round) => `${x.run_id}|${x.sha}|${x.at}`;
   const showCheck = (task: string) => {
     const row = Array.from(root.current?.querySelectorAll<HTMLDetailsElement>("[data-task]") ?? []).find((x) => x.dataset.task === task);
     if (row) { row.open = true; row.scrollIntoView({ block: "nearest" }); }
   };
   const show = (value: typeof tab, round?: Round) => {
-    setPrior(round);
+    if (round) {
+      const rid = roundId(round);
+      setOpenRounds((prev) => {
+        if (prev.has(rid)) return prev;
+        const next = new Set(prev);
+        next.add(rid);
+        return next;
+      });
+      setPrior({ round, seq: ++openSeq.current });
+    } else {
+      setPrior(undefined);
+    }
     setTab(value);
   };
   useEffect(() => {
     const pane = root.current?.closest(".split-detail");
     if (pane && !prior) pane.scrollTop = 0;
-    if (prior) root.current?.querySelector("details.round[open]")?.scrollIntoView({ block: "nearest" });
+    if (prior) {
+      const rid = roundId(prior.round);
+      const target = Array.from(root.current?.querySelectorAll<HTMLDetailsElement>("details.round[data-round]") ?? [])
+        .find((el) => el.dataset.round === rid);
+      if (target) {
+        target.open = true;
+        target.scrollIntoView({ block: "nearest" });
+      }
+    }
   }, [tab, prior]);
   const execution = r.execution;
   const risks = (findings: Row["findings"]) => {
@@ -645,7 +749,8 @@ export function Detail({ r }: { r: Row }) {
       .filter(Boolean).join(" · ");
   };
   const risk = risks(r.findings);
-  const canConfirm = canApprove && !r.direct_busy && (!sent || !!r.action_msg);
+  const busyAction = r.direct_busy || !!pendingAction;
+  const canConfirm = canApprove && !busyAction;
   const more: MenuItem[] = [
     ...(canConfirm ? [{ label: t("rv.approve"), icon: "check", onClick: () => setConfirm("approve") }] : []),
     ...(canAgain ? [{ label: t("rv.again_with"), icon: "refresh", onClick: () => setPicking(true) }] : []),
@@ -675,7 +780,7 @@ export function Detail({ r }: { r: Row }) {
             <span class="sep">·</span>{t("rd.requested", { time: ago(r.queued_at) })}
           </span>}
           {prState(r) && r.pr_state !== "open" && <span class="meta-item"><span class="sep">·</span><span class={`state-label ${prState(r)!.tone}`}>{prState(r)!.text}</span></span>}
-          {(r.direct_busy || (sent && !r.action_msg)) && <span class="meta-item"><span class="spinner" />{t("run.approving")}</span>}
+          {busyAction && <span class="meta-item"><span class="spinner" />{t("run.approving")}</span>}
         </div>
         <div class="review-tabs" role="group" aria-label={t("rv.title")}>
           <button aria-pressed={tab === "summary"} onClick={() => show("summary")}>
@@ -779,7 +884,8 @@ export function Detail({ r }: { r: Row }) {
           <p>{t("rv.protocol", { engine: humanPname(id) })}</p>
           <Button small onClick={() => go("plugins", `__plugin:engine:${id}`)}>{t("rv.native_settings")}</Button>
         </Note>)}
-        {!pending && (r.summary || r.findings.length > 0) && <CurrentFindings findings={r.findings} run={execution} />}
+        {!pending && (r.summary || r.findings.length > 0) &&
+          <CurrentFindings findings={r.findings} run={execution} rounds={r.rounds} round={currentRound} onOpenRound={(target) => show("history", target)} />}
         {r.disputed && r.checks.length > 0 && <section>
           <div class="review-section-title"><h3>{t("run.evidence")}</h3></div>
           {disputeNotes(r.checks).map((x, i) => <Note key={i}>{x}</Note>)}
@@ -804,28 +910,46 @@ export function Detail({ r }: { r: Row }) {
         {r.rounds.map((x) => {
           const o = roundOutcome(x);
           const n = x.findings.length;
-          // the review marks issues already raised in the discussion: list the new ones, fold the rest
-          const fresh = x.findings.filter((f) => !splitRaised(f.title)[1]);
-          const again = x.findings.filter((f) => splitRaised(f.title)[1]);
+          // fold only unchanged issues already raised before; partially fixed, disputed or reworded follow-ups stay visible
+          const folded = (f: Row["findings"][number]) => {
+            const tr = findingTrace(f, r.rounds, x);
+            return tr.raised && !tr.updated;
+          };
+          const fresh = x.findings.filter((f) => !folded(f));
+          const again = x.findings.filter(folded);
+          const brandNew = fresh.filter((f) => {
+            const tr = findingTrace(f, r.rounds, x);
+            return !tr.raised && !tr.status;
+          }).length;
+          const rid = roundId(x);
           return (
-            <section key={roundId(x)} class="rounds">
+            <section key={rid} class="rounds">
               <h3 class="round-title"><span class="mono">{x.sha}</span>
                 <span class="muted small" title={clock(x.at)}>{ago(x.at)}</span>
                 {x === latest && <span class="state-label small">{t("run.latest")}</span>}</h3>
-              <details class="round" open={!!prior && roundId(prior) === roundId(x)}>
+              <details class="round" data-round={rid} open={openRounds.has(rid)}
+                onToggle={(e) => {
+                  const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+                  setOpenRounds((prev) => {
+                    if (prev.has(rid) === isOpen) return prev;
+                    const next = new Set(prev);
+                    if (isOpen) next.add(rid); else next.delete(rid);
+                    return next;
+                  });
+                }}>
                 <summary>
                   <span class={`state-label round-outcome ${o.tone}`}>{o.text}</span>
-                  <span class="grow round-counts">{!x.error && <IssueCounts findings={x.findings} />}{again.length > 0 && fresh.length > 0 && <span class="muted small">{t("rd.n_new", { n: fresh.length })}</span>}</span>
+                  <span class="grow round-counts">{!x.error && <IssueCounts findings={x.findings} />}{again.length > 0 && brandNew > 0 && <span class="muted small">{t("rd.n_new", { n: brandNew })}</span>}</span>
                   <span class="muted small round-who">{[who(x), x.duration_s != null && duration(x.duration_s)].filter(Boolean).join(" · ")}</span>
                   <Icon name="chevron" size={14} />
                 </summary>
                 <div class="round-body">
                   {x.error && <p class="round-failure">{/[\u4e00-\u9fff]/.test(x.error) && !failureKind(x.error) ? x.error : failureExplanation(x.error, "rv.failed_note")}</p>}
                   {x.summary && <p class="summary">{summaryText(x.summary)}</p>}
-                  {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} run={x.execution} /> : <>
-                    {fresh.length > 0 && <FindingList findings={fresh} run={x.execution} />}
+                  {(x.summary || n > 0) && (again.length === 0 ? <FindingList findings={x.findings} run={x.execution} rounds={r.rounds} round={x} onOpenRound={(target) => show("history", target)} /> : <>
+                    {fresh.length > 0 && <FindingList findings={fresh} run={x.execution} rounds={r.rounds} round={x} onOpenRound={(target) => show("history", target)} />}
                     <details class="raised-fold"><summary><Icon name="chevron" size={13} />{t(fresh.length ? "rd.more_raised" : "rd.all_raised", { n: again.length })}</summary>
-                      <FindingList findings={again} run={x.execution} /></details>
+                      <FindingList findings={again} run={x.execution} rounds={r.rounds} round={x} onOpenRound={(target) => show("history", target)} /></details>
                   </>)}
                   {x.execution && hasProcess(x.execution) && <CheckList run={x.execution} findings={x.findings} agentName={humanPname} />}
                   <div class="round-links">

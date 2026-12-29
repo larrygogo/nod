@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::http::{
@@ -26,6 +26,7 @@ fn s(v: &Value, k: &str) -> String {
 impl Gitea {
     pub fn new(url: &str, token: &str) -> Gitea {
         let web = url.trim().trim_end_matches('/').to_string();
+        let token = token.trim();
         Gitea {
             api: Api::new(
                 &format!("{web}/api/v1"),
@@ -80,16 +81,22 @@ impl Gitea {
     fn page_all(&self, path: &str) -> Result<Vec<Value>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut out = vec![];
-        for page in 1..=20 {
+        let mut prev: Option<Vec<Value>> = None;
+        for page in 1..=50 {
             let v = self.api.get(&format!("{path}{sep}limit=50&page={page}"))?;
-            let items = v.as_array().cloned().unwrap_or_default();
-            let n = items.len();
-            out.extend(items);
-            if n < 50 {
-                break;
+            let items = v
+                .as_array()
+                .cloned()
+                .context("Gitea returned a non-array list response")?;
+            // Stop when the server returns an empty page or repeats the previous page unchanged
+            // (handles instances with a lower MAX_RESPONSE_ITEMS cap as well as static test mocks).
+            if items.is_empty() || prev.as_deref() == Some(items.as_slice()) {
+                return Ok(out);
             }
+            out.extend(items.iter().cloned());
+            prev = Some(items);
         }
-        Ok(out)
+        bail!("Gitea pagination exceeded 50 pages at {path}")
     }
 }
 
@@ -192,6 +199,33 @@ impl Forge for Gitea {
                     r["user"]["login"].as_str().unwrap_or(""),
                     crate::util::truncate(r["body"].as_str().unwrap_or(""), 600)
                 ));
+            }
+            if let Some(id) = r["id"].as_u64().filter(|&id| id > 0) {
+                let comments = match self.page_all(&format!(
+                    "{}/reviews/{id}/comments",
+                    Self::pull_path(&pr.repo, pr.number)
+                )) {
+                    Ok(c) => c,
+                    Err(e)
+                        if e.downcast_ref::<super::http::HttpStatus>()
+                            .is_some_and(|s| s.0 == 404) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                for c in comments {
+                    let line = c["new_line_num"]
+                        .as_u64()
+                        .or_else(|| c["position"].as_u64())
+                        .unwrap_or(0);
+                    parts.push(format!(
+                        "[inline] {} {}:{line}: {}",
+                        c["user"]["login"].as_str().unwrap_or(""),
+                        c["path"].as_str().unwrap_or(""),
+                        crate::util::truncate(c["body"].as_str().unwrap_or(""), 600)
+                    ));
+                }
             }
         }
         Ok(crate::util::keep_last(
@@ -474,5 +508,53 @@ mod tests {
         assert!(seen
             .iter()
             .any(|r| r.path.ends_with("/reviews/41/dismissals")));
+    }
+
+    #[test]
+    fn trims_token_paginates_past_small_caps_and_includes_inline_review_comments() {
+        let f = fake::serve(vec![
+            ("GET /api/v1/user", 200, json!({"login": "me"}).to_string()),
+            ("GET /api/v1/repos/o/r/issues/3/comments", 200, "[]".into()),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews?limit=50&page=1",
+                200,
+                json!([{"id": 10, "state": "COMMENTED", "user": {"login": "bob"}, "body": "overall"}])
+                    .to_string(),
+            ),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews?limit=50&page=2",
+                200,
+                json!([{"id": 11, "state": "COMMENTED", "user": {"login": "eve"}, "body": ""}])
+                    .to_string(),
+            ),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews?limit=50&page=3",
+                200,
+                "[]".into(),
+            ),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews/10/comments",
+                200,
+                json!([{"user": {"login": "bob"}, "path": "a.rs", "position": 7, "body": "inline note"}])
+                    .to_string(),
+            ),
+            (
+                "GET /api/v1/repos/o/r/pulls/3/reviews/11/comments",
+                200,
+                "[]".into(),
+            ),
+        ]);
+        let g = Gitea::new(&f.url, "  tok  ");
+        assert_eq!(g.current_user().unwrap(), "me");
+        assert_eq!(f.seen.lock().unwrap()[0].auth, "token tok");
+        let pr = Gitea::to_pr("o/r", &json!({"number": 3}));
+        let disc = g.discussion(&pr).unwrap();
+        assert!(
+            disc.contains("overall") && disc.contains("[inline] bob a.rs:7: inline note"),
+            "{disc}"
+        );
+
+        let bad = fake::serve(vec![("GET /api/v1/bad", 200, "{}".into())]);
+        assert!(Gitea::new(&bad.url, "tok").page_all("/bad").is_err());
     }
 }

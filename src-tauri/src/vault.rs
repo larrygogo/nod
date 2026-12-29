@@ -142,8 +142,9 @@ fn binding(c: &Config, name: &str) -> String {
         "review.api.key" => c.review.api.base_url.trim_end_matches('/').to_string(),
         n if n.starts_with("review.apis.") => {
             let id = n
-                .trim_start_matches("review.apis.")
-                .trim_end_matches(".key");
+                .strip_prefix("review.apis.")
+                .and_then(|s| s.strip_suffix(".key"))
+                .unwrap_or("");
             c.review
                 .apis
                 .iter()
@@ -155,10 +156,12 @@ fn binding(c: &Config, name: &str) -> String {
         "notify.feishu.app_secret" => {
             format!("{}|{}", c.notify.feishu.app_id, c.notify.feishu.domain)
         }
+        "notify.feishu_bot.secret" => c.notify.feishu_bot.url.clone(),
         "notify.dingtalk.secret" => c.notify.dingtalk.url.clone(),
         n if n.starts_with("forge.") => {
             let id = n
-                .trim_start_matches("forge.")
+                .strip_prefix("forge.")
+                .unwrap_or("")
                 .split('.')
                 .next()
                 .unwrap_or("");
@@ -462,6 +465,47 @@ mod tests {
             ),
             ("", "")
         );
+    }
+
+    #[test]
+    fn feishu_bot_secret_tracks_its_url_and_strip_prefix_preserves_ids() {
+        use_fake();
+        let mut cur = Config::default();
+        cur.notify.feishu_bot.url = "https://open.feishu.cn/open-apis/bot/v2/hook/A".into();
+        cur.notify.feishu_bot.secret = "FB-SEC".into();
+        cur.review.apis.push(crate::config::ApiEngine {
+            id: "relay".into(),
+            base_url: "https://relay.example/v1".into(),
+            key: "k1".into(),
+            ..Default::default()
+        });
+        cur.forges.push(ForgeAccount {
+            id: "forge-1".into(),
+            kind: "gitee".into(),
+            enabled: true,
+            token: "t1".into(),
+            ..Default::default()
+        });
+        let (disk, _) = stash(&cur, &cur);
+        assert_eq!(
+            binding(&cur, "review.apis.relay.key"),
+            "https://relay.example/v1"
+        );
+        assert_eq!(binding(&cur, "forge.forge-1.token"), "gitee|");
+        assert_eq!(
+            binding(&cur, "notify.feishu_bot.secret"),
+            cur.notify.feishu_bot.url
+        );
+
+        let mut win = redacted(&disk);
+        win.daemon.poll_seconds = 33.0;
+        keep_unchanged(&mut win, &disk, &[]);
+        assert_eq!(win.notify.feishu_bot.secret, "FB-SEC");
+
+        let mut moved = redacted(&disk);
+        moved.notify.feishu_bot.url = "https://open.feishu.cn/open-apis/bot/v2/hook/B".into();
+        keep_unchanged(&mut moved, &disk, &[]);
+        assert_eq!(moved.notify.feishu_bot.secret, "");
     }
 
     /// Regression: the worker validated the saved settings before filling in the keychain's secrets, so a Feishu app

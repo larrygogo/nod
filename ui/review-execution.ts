@@ -1,4 +1,4 @@
-import type { ExecutionTask, ExecutionView } from "./bindings";
+import type { ExecutionTask, ExecutionView, FindingView, RoundView } from "./bindings";
 import type { Row } from "./api";
 
 export const taskKey = (job: ExecutionTask) => `${job.task}/${job.attempt}`;
@@ -72,7 +72,7 @@ export function failureKind(error: string) {
   if (/output limit/i.test(error)) return "rv.fail_cut";
   if (/repeated resolution|unknown previous issue|^malformed |no JSON verdict|not valid JSON|no message content/i.test(error)) return "rv.fail_reply";
   if (/did not finish within|timed out/i.test(error)) return "rv.fail_timeout";
-  if (/cannot reach the API/i.test(error)) return "rv.fail_offline";
+  if (/cannot reach the API|temporary model service failure/i.test(error)) return "rv.fail_offline";
   if (/PR target moved/i.test(error)) return "rv.fail_moved";
 }
 
@@ -100,4 +100,43 @@ export function reviewHistory(r: Row) {
   const earlier = r.rounds.filter((x) => x !== current);
   const previous = earlier.find((x) => !x.error && (x.summary || x.findings.length));
   return { pending, current, earlier, previous };
+}
+
+/** The review prompt (src-tauri/assets/review.*.md) and lifecycle.rs mark an issue linked to an earlier review or
+ *  discussion by a fixed suffix on its title; strip it so titles stay readable. */
+// the same marks review.rs raised_before() accepts: either kind of brackets, a full stop after
+const RAISED = /\s*[（(]\s*(已有评论提过|raised in (the )?discussion)\s*[)）][\s。.]*$/i;
+export function splitRaised(title: string): [string, boolean] {
+  return RAISED.test(title) ? [title.replace(RAISED, ""), true] : [title, false];
+}
+
+export type FollowStatus = "still_open" | "partially_fixed" | "disputed";
+export type FindingTrace = {
+  title: string;
+  raised: boolean;
+  status: FollowStatus | undefined;
+  /** Earlier rounds that share this issue_id, newest first (same order as Row.rounds). */
+  earlier: { round: RoundView; finding: FindingView; title: string }[];
+  /** True when the clean title differs from the immediately preceding round with this issue_id. */
+  renamed: boolean;
+  /** True when the issue has a new status or wording and should stay visible rather than folded away. */
+  updated: boolean;
+};
+
+/** Link a finding back to earlier rounds sharing its issue_id so reworded or partially fixed follow-ups stay traceable. */
+export function findingTrace(f: FindingView, rounds: RoundView[] = [], before?: RoundView): FindingTrace {
+  const [title, raised] = splitRaised(f.title);
+  const status = f.status === "still_open" || f.status === "partially_fixed" || f.status === "disputed"
+    ? f.status : undefined;
+  const idx = before ? rounds.indexOf(before) : -1;
+  const older = idx >= 0 && f.issue_id ? rounds.slice(idx + 1) : [];
+  const earlier: FindingTrace["earlier"] = [];
+  for (const round of older) {
+    if (round.error) continue;
+    const prev = round.findings.find((x) => x.issue_id && x.issue_id === f.issue_id);
+    if (prev) earlier.push({ round, finding: prev, title: splitRaised(prev.title)[0] });
+  }
+  const renamed = earlier.length > 0 && earlier[0].title.trim() !== title.trim();
+  const updated = status === "partially_fixed" || status === "disputed" || renamed;
+  return { title, raised, status, earlier, renamed, updated };
 }

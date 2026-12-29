@@ -47,6 +47,8 @@ struct Intent {
     stage: Stage,
     event: String,
     version: u32,
+    #[serde(default)]
+    findings_posted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parts: Option<crate::forge::parts::Progress>,
 }
@@ -107,6 +109,9 @@ impl Intent {
                 r.comment_id = Some(receipt.id);
             } else {
                 r.review_id = Some(receipt.id);
+                if self.findings_posted {
+                    r.findings_posted = true;
+                }
                 if let Some(parts) = &self.parts {
                     r.comments_pending = !parts.summary_confirmed();
                 }
@@ -441,6 +446,7 @@ impl Engine {
                 .context("missing review event")?
                 .into(),
             version: 1,
+            findings_posted: body.get("comments").is_some(),
             parts: self
                 .forge
                 .multipart()

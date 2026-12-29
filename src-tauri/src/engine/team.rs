@@ -286,11 +286,13 @@ impl Session<'_> {
                 };
                 let reason = format!("{stage}\n{err}");
                 v.meta.checks.push(reason.clone());
-                if journal_hold || (mode == ReviewMode::Multi && !v.dispute_only()) {
-                    v.meta.task_failed = true;
-                    v.require_manual(reason);
-                    v.resolved.clear();
-                }
+                let _ = (journal_hold, mode);
+                // Any lead failure (in Multi, Smart-triggered multi-agent, or
+                // a disputed verdict) leaves the review incomplete so an
+                // always-approve rule cannot silently bypass it.
+                v.meta.task_failed = true;
+                v.require_manual(reason);
+                v.resolved.clear();
             }
         }
         v.meta.required_policy = cfg
