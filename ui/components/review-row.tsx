@@ -2,6 +2,7 @@
 import { type Row } from "../api";
 import { ago, has, t, type Key as TKey } from "../i18n";
 import { isApproved, isOpen, needsYou } from "../derive";
+import { AuthorAvatar } from "./author-avatar";
 
 /** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
  *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
@@ -100,7 +101,7 @@ export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => voi
       <span class={`state-dot ${needs && tn === "good" ? "warn" : tn}`} aria-label={rowStatusLabel(r)} />
       <span class="grow">
         <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis"><Key k={r.key} /> · {r.author}{pr && !doneUnapproved && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
+        <span class="row-sub ellipsis"><Key k={r.key} />{r.author && <> · <AuthorAvatar account={r.account} author={r.author} size={14} inline />{r.author}</>}{pr && !doneUnapproved && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
       </span>
       <span class="row-right">
         {right ? <span class={`state-label ${right.tone}`}>{right.text}</span> : <span class="row-time">{ago(r.at)}</span>}

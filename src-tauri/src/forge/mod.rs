@@ -213,6 +213,10 @@ pub trait Forge: Send + Sync {
     fn head_ref(&self, number: u64) -> String {
         format!("refs/pull/{number}/head")
     }
+    /// The author's avatar as a validated `data:image/...;base64,...` URI, when the host exposes one.
+    fn author_avatar(&self, _login: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 const PROGRESS_MARK: &str = "<!-- nod:review-progress -->";

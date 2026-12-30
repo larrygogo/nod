@@ -198,6 +198,7 @@ pub fn run(hidden: bool) {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             view::overview,
+            view::author_avatar,
             view::review_detail,
             view::preview_review_rules,
             view::review_feedback,

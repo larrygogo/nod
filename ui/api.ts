@@ -31,6 +31,7 @@ export interface LoadedConfig { config: Config; secrets: Record<string, boolean>
 
 export const api = {
   overview: (knownRevision?: string) => invoke<Overview>("overview", { knownRevision }),
+  authorAvatar: (account: string, author: string) => invoke<string | null>("author_avatar", { account, author }),
   reviewDetail: (account: string, key: string) => invoke<Row>("review_detail", { account, key }),
   linkedReview: (account: string, links: string[], fields: string[], version: string) =>
     invoke<LinkedPreview>("linked_review", {account, links, fields, version}),

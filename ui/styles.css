@@ -928,11 +928,11 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
 
 .more { position: relative; }
-.more-menu { position: absolute; right: 0; top: calc(100% + 4px); min-width: 164px; }
+.more-menu { position: fixed; min-width: 164px; }
 .more-menu li { justify-content: flex-start; gap: 8px; }
 .more-menu li .icon { color: var(--text-3); }
 .more-menu li.danger, .more-menu li.danger .icon { color: var(--bad); }
-.more-menu.left { right: auto; left: 0; min-width: 200px; }
+.more-menu.left { min-width: 200px; }
 .more-menu li { white-space: nowrap; }
 .more-menu .menu-line { height: 1px; padding: 0; margin: 4px 6px; background: var(--border); pointer-events: none; }
 /* the repository and author in a review header: plain text until hovered, then a menu of quick actions */
@@ -944,6 +944,9 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; line-height:
 .who-chip .icon { transform: rotate(90deg); opacity: .45; color: var(--text-3); transition: opacity .12s; }
 .who-chip:hover, .who-chip[aria-expanded="true"] { background: var(--surface-2); color: var(--text); }
 .who-chip:hover .icon, .who-chip[aria-expanded="true"] .icon, .who-chip:focus-visible .icon { opacity: 1; }
+.author-avatar { border-radius: 50%; object-fit: cover; flex: none; box-shadow: inset 0 0 0 1px var(--border); }
+.author-avatar.inline { display: inline-block; vertical-align: -2.5px; margin-right: 4px; }
+.who-chip .author-avatar { margin-right: 3px; }
 
 
 /* Rounds & findings */

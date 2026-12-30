@@ -455,6 +455,118 @@ pub(crate) fn overview(
 }
 
 #[tauri::command]
+pub(crate) async fn author_avatar(
+    account: String,
+    author: String,
+) -> Result<Option<String>, String> {
+    if !crate::forge::http::valid_avatar_login(&author) {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+        let Some(mut acc) = c
+            .accounts()
+            .into_iter()
+            .find(|a| a.enabled && a.id == account)
+        else {
+            return Ok(None);
+        };
+        let key = avatar_cache_key(&acc.id, &acc.url, &author);
+        let dir = crate::paths::data_dir().join("avatars");
+        let misses = avatar_misses();
+        Ok(cached_avatar_at(
+            &dir,
+            &key,
+            misses,
+            crate::util::now(),
+            || {
+                if acc.kind == "gitlab" {
+                    acc.token = acc.token();
+                }
+                let forge = crate::forge::make(&acc, &c)?;
+                forge.author_avatar(&author)
+            },
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const AVATAR_TTL_SECS: u64 = 7 * 86_400;
+const AVATAR_MISS_SECS: f64 = 600.0;
+
+fn avatar_cache_key(account: &str, url: &str, author: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(account.as_bytes());
+    h.update(b"\0");
+    h.update(url.trim().trim_end_matches('/').as_bytes());
+    h.update(b"\0");
+    h.update(author.to_ascii_lowercase().as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn avatar_misses() -> &'static std::sync::Mutex<std::collections::HashMap<String, f64>> {
+    static MISSES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> =
+        std::sync::OnceLock::new();
+    MISSES.get_or_init(Default::default)
+}
+
+fn cached_avatar_at(
+    dir: &std::path::Path,
+    key: &str,
+    misses: &std::sync::Mutex<std::collections::HashMap<String, f64>>,
+    now: f64,
+    fetch: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> Option<String> {
+    let file = dir.join(format!("{key}.txt"));
+    if let Ok(meta) = std::fs::metadata(&file) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < AVATAR_TTL_SECS);
+        if fresh {
+            if let Ok(data) = std::fs::read_to_string(&file) {
+                if data.starts_with("data:image/") {
+                    misses.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+                    return Some(data);
+                }
+            }
+        }
+    }
+    if misses
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .is_some_and(|&until| until > now)
+    {
+        return None;
+    }
+    match fetch() {
+        Ok(Some(data)) if data.starts_with("data:image/") => {
+            if std::fs::create_dir_all(dir).is_ok() {
+                let tmp = dir.join(format!("{key}.{}.tmp", uuid::Uuid::new_v4()));
+                if std::fs::write(&tmp, &data).is_ok() {
+                    let _ = std::fs::rename(&tmp, &file);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            misses.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+            Some(data)
+        }
+        Ok(_) | Err(_) => {
+            let mut m = misses.lock().unwrap_or_else(|e| e.into_inner());
+            if m.len() > 500 {
+                m.retain(|_, &mut until| until > now);
+            }
+            m.insert(key.to_string(), now + AVATAR_MISS_SECS);
+            None
+        }
+    }
+}
+
+#[tauri::command]
 pub(crate) fn review_detail(account: String, key: String) -> Result<Row, String> {
     let reviews = supervisor::Reviews::open().map_err(|e| e.to_string())?;
     let (acc, entry) = reviews.detail(&account, &key).map_err(|e| e.to_string())?;
@@ -708,6 +820,48 @@ mod tests {
                 (Some(50), None, None),
                 (None, None, None)
             ]
+        );
+    }
+
+    #[test]
+    fn caches_avatars_and_backs_off_on_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let misses = std::sync::Mutex::new(std::collections::HashMap::new());
+        let key = avatar_cache_key("gh", "https://github.com/", "Alice");
+        assert_eq!(key, avatar_cache_key("gh", "https://github.com", "alice"));
+        assert_ne!(
+            key,
+            avatar_cache_key("gh", "https://ghe.example.com", "alice")
+        );
+        let calls = std::cell::Cell::new(0);
+        let miss = cached_avatar_at(dir.path(), &key, &misses, 100.0, || {
+            calls.set(calls.get() + 1);
+            Ok(None)
+        });
+        assert_eq!((miss, calls.get()), (None, 1));
+        // Within negative-cache window, fetch is skipped.
+        let miss2 = cached_avatar_at(dir.path(), &key, &misses, 200.0, || {
+            calls.set(calls.get() + 1);
+            Ok(Some("data:image/gif;base64,R0lG".into()))
+        });
+        assert_eq!((miss2, calls.get()), (None, 1));
+        // After expiry, fetch runs and persists to disk.
+        let hit = cached_avatar_at(dir.path(), &key, &misses, 800.0, || {
+            calls.set(calls.get() + 1);
+            Ok(Some("data:image/gif;base64,R0lG".into()))
+        });
+        assert_eq!(
+            (hit.as_deref(), calls.get()),
+            (Some("data:image/gif;base64,R0lG"), 2)
+        );
+        // Subsequent call reads from disk without fetching.
+        let cached = cached_avatar_at(dir.path(), &key, &misses, 900.0, || {
+            calls.set(calls.get() + 1);
+            Ok(None)
+        });
+        assert_eq!(
+            (cached.as_deref(), calls.get()),
+            (Some("data:image/gif;base64,R0lG"), 2)
         );
     }
 }

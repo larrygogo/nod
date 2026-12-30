@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use super::http::{basic, diff_lines_from_patch, Api};
+use super::http::{
+    basic, diff_lines_from_patch, enc, fetch_avatar_data_url, valid_avatar_login, Api,
+};
 use super::registry::Builtin;
 use super::{DiffLines, Forge, Pr, PrStatus, Remote, ReviewReceipt};
 use crate::plugins::form::{b, f, p, Plugin, L};
@@ -285,6 +287,23 @@ impl Forge for Gitea {
             header: Some(basic(&self.me()?, &self.token)),
         })
     }
+
+    fn author_avatar(&self, login: &str) -> Result<Option<String>> {
+        if !valid_avatar_login(login) {
+            return Ok(None);
+        }
+        let d = self.api.get(&format!("/users/{}", enc(login)))?;
+        let avatar = s(&d, "avatar_url");
+        if avatar.is_empty() {
+            return Ok(None);
+        }
+        let auth = (!self.token.is_empty()).then(|| format!("token {}", self.token));
+        fetch_avatar_data_url(
+            &avatar,
+            &self.web,
+            auth.as_deref().map(|v| ("Authorization", v)),
+        )
+    }
 }
 
 // ------------------------------------------------------------ registry
@@ -378,6 +397,28 @@ mod tests {
         let found = g.lookup_review(&pr, "me", "marker").unwrap().unwrap();
         assert_eq!((found.id, found.event.as_str()), (8, "COMMENT"));
         assert_eq!(f.seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fetches_author_avatar() {
+        let gif = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let f = fake::serve_with(vec![
+            (
+                "GET /api/v1/users/alice",
+                200,
+                json!({"login": "alice", "avatar_url": "/avatars/alice.gif"}).to_string(),
+                vec![],
+            ),
+            (
+                "GET /avatars/alice.gif",
+                200,
+                gif.into(),
+                vec![("Content-Type", "image/gif")],
+            ),
+        ]);
+        let g = Gitea::new(&f.url, "tok");
+        let got = g.author_avatar("alice").unwrap().unwrap();
+        assert!(got.starts_with("data:image/gif;base64,"));
     }
 
     #[test]
