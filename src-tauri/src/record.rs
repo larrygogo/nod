@@ -33,6 +33,9 @@ pub struct Round {
     /// A split approval was accepted, but the discussion is not fully delivered.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub comments_pending: bool,
+    /// A direct approval carried the full review (findings/comments) in the same request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub findings_posted: bool,
     pub sha: String,
     /// The common ancestor used to generate diff.patch. Older reviews lack this checkpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -140,6 +143,7 @@ impl OpenIssues {
         }
         // An always-approve vote on a disputed round contains no findings.
         let posted = r.comment_url.is_some()
+            || (r.findings_posted && !r.comments_pending)
             || (r.event.is_some()
                 && !r.direct
                 && !r.comments_pending
@@ -609,6 +613,27 @@ mod tests {
         );
         assert!(e.open_issues("release", "base").findings.is_empty());
         assert!(e.open_issues("main", "rebased").findings.is_empty());
+    }
+
+    #[test]
+    fn direct_approval_with_full_review_marks_findings_as_published() {
+        use crate::review::tests::finding;
+
+        let mut e = Entry::default();
+        let mut first = finding("high", true, 1);
+        first.issue_id = "first".into();
+        e.push_round(Round {
+            sha: "a".into(),
+            engine: "api".into(),
+            base_ref: "main".into(),
+            merge_base: "base".into(),
+            findings: vec![first],
+            findings_posted: true,
+            ..Default::default()
+        });
+        e.record_outcome("a", "APPROVE", "https://example.test/1", true);
+        let open = e.open_issues("main", "base");
+        assert!(open.published.contains("first"));
     }
 
     /// A newer commit builds on the latest review that gave a verdict: not on a failed run, an approval without a

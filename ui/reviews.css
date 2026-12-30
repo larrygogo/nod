@@ -94,6 +94,13 @@ button.last-review > .icon:first-child, .run-row > .icon:last-child { color: var
 .round-links > .muted { margin-right: auto; }
 .detail .round-body .summary { margin-bottom: 12px; font-size: 13px; white-space: pre-wrap; }
 .find-source { display: block; margin-top: 2px; }
+.find-trace { display: block; margin-top: 3px; line-height: 1.45; }
+.find-trace .link { display: inline; padding: 0; font-size: inherit; vertical-align: baseline; }
+.raised.partial { background: var(--warn-bg); color: var(--warn); }
+.raised.disputed { background: var(--busy-bg); color: var(--busy); }
+.finding-history { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.finding-history li { padding: 0; border: 0; background: transparent; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; font-size: 12px; color: var(--text-2); }
+.finding-history li .link { padding: 0; font-size: 12px; }
 .check > summary { display: flex; align-items: flex-start; gap: 10px; padding: 12px 16px; font-size: 13px; color: var(--text); }
 .check > summary > .grow { min-width: 0; overflow-wrap: anywhere; }
 .check > summary b { font-weight: var(--w-medium); }

@@ -473,8 +473,13 @@ fn history_section(en: bool, prev: &Previous) -> String {
             (false, true) => " (pre-existing)",
             (false, false) => "（老问题）",
         };
+        let status = if f.status.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", f.status)
+        };
         out.push_str(&format!(
-            "- [{}] {}:{} {}{old}\n",
+            "- [{}]{status} {}:{} {}{old}\n",
             f.severity, f.path, f.line, f.title
         ));
     }
@@ -705,21 +710,25 @@ pub fn build_review(
     // on the PR: it goes into one folded list in the summary, not into a new comment on every commit. A busy PR got
     // the same fourteen comments again for each of ten commits.
     // One that blocks the approval stays in the open list (without a new comment), so the reader sees what holds it.
+    let is_raised = |f: &Finding| {
+        raised_before(&f.title).is_some()
+            || matches!(
+                f.status.as_str(),
+                "still_open" | "partially_fixed" | "disputed"
+            )
+    };
     let (again, findings): (Vec<_>, Vec<_>) = findings
         .into_iter()
-        .partition(|f| raised_before(&f.title).is_some() && !blocks_approval(f));
+        .partition(|f| is_raised(f) && !blocks_approval(f));
     // A pre-existing issue the engine noticed on the way is not the author's doing: no comment on a line, no place in
     // the list of this PR's findings, only one folded block at the end. Line comments on old code made authors think
     // they had broken it.
     let (old, findings): (Vec<_>, Vec<_>) = findings
         .into_iter()
-        .partition(|f| !f.introduced_by_pr && raised_before(&f.title).is_none());
+        .partition(|f| !f.introduced_by_pr && !is_raised(f));
     let mut comments = vec![];
     let mut outside = vec![];
-    for f in findings
-        .iter()
-        .filter(|f| raised_before(&f.title).is_none())
-    {
+    for f in findings.iter().filter(|f| !is_raised(f)) {
         let head = format!(
             "{}: {}",
             t(lang, &format!("sev_icon.{}", f.severity)),
@@ -789,9 +798,16 @@ pub fn build_review(
         lines.push(String::new());
         lines.push(t(lang, "review.legend"));
         for f in &findings {
-            lines.push(match raised_before(&f.title) {
-                Some(title) => item(f, &format!("{title}{}", t(lang, "review.raised_mark"))),
-                None => item(f, &f.title),
+            let mark = match f.status.as_str() {
+                "partially_fixed" => "review.raised_partial",
+                "disputed" => "review.raised_disputed",
+                _ => "review.raised_mark",
+            };
+            lines.push(if is_raised(f) {
+                let title = raised_before(&f.title).unwrap_or(&f.title);
+                item(f, &format!("{title}{}", t(lang, mark)))
+            } else {
+                item(f, &f.title)
             });
         }
     }
@@ -808,7 +824,13 @@ pub fn build_review(
         ));
         lines.push(String::new());
         for f in &again {
-            lines.push(item(f, raised_before(&f.title).unwrap_or(&f.title)));
+            let base = raised_before(&f.title).unwrap_or(&f.title);
+            let title = match f.status.as_str() {
+                "partially_fixed" => format!("{base}{}", t(lang, "review.partial_mark")),
+                "disputed" => format!("{base}{}", t(lang, "review.disputed_mark")),
+                _ => base.to_string(),
+            };
+            lines.push(item(f, &title));
         }
         lines.push(String::new());
         lines.push("</details>".into());
@@ -911,6 +933,8 @@ pub fn footer_text(lang: &str, cfg: &crate::config::Review, name: &str) -> Optio
 pub fn find_secrets(review: &Value) -> Vec<&'static str> {
     let mut text = review["body"].as_str().unwrap_or("").to_string();
     for c in review["comments"].as_array().into_iter().flatten() {
+        text.push('\n');
+        text.push_str(c["path"].as_str().unwrap_or(""));
         text.push('\n');
         text.push_str(c["body"].as_str().unwrap_or(""));
     }
@@ -1207,6 +1231,51 @@ pub mod tests {
             body.contains("Leaks the token · raised before") && !body.contains("<details>"),
             "{body}"
         );
+        // partially fixed and disputed follow-ups keep deduplication while saying their status clearly
+        let mut v = clean();
+        let mut partial = finding("high", true, 3);
+        partial.status = "partially_fixed".into();
+        partial.title = "S3 qualifier split（已有评论提过）".into();
+        let mut disputed = finding("low", true, 4);
+        disputed.status = "disputed".into();
+        disputed.title = "Edge case（已有评论提过）".into();
+        v.findings = vec![partial, disputed];
+        let r = build_review(
+            "en",
+            &pr("a"),
+            &v,
+            "COMMENT",
+            &["high".into()],
+            &valid,
+            None,
+        );
+        assert!(r["comments"].as_array().unwrap().is_empty());
+        let body = r["body"].as_str().unwrap();
+        assert!(
+            body.contains("S3 qualifier split · raised before (partially fixed)")
+                && body.contains("Edge case · disputed"),
+            "{body}"
+        );
+        // status alone (without the title suffix) still prevents duplicate line comments
+        let mut v = clean();
+        let mut suffixless = finding("high", true, 3);
+        suffixless.status = "partially_fixed".into();
+        suffixless.title = "Suffixless followup".into();
+        v.findings = vec![suffixless];
+        let r = build_review(
+            "en",
+            &pr("a"),
+            &v,
+            "COMMENT",
+            &["high".into()],
+            &valid,
+            None,
+        );
+        assert!(r["comments"].as_array().unwrap().is_empty());
+        assert!(r["body"]
+            .as_str()
+            .unwrap()
+            .contains("Suffixless followup · raised before (partially fixed)"));
     }
 
     #[test]
@@ -1371,6 +1440,12 @@ pub mod tests {
         assert!(
             find_secrets(&json!({"body": "ok", "comments": [{"body": "sk is a variable"}]}))
                 .is_empty()
+        );
+        assert_eq!(
+            find_secrets(
+                &json!({"comments": [{"path": format!("cfg/gho_{}", "a".repeat(36)), "body": "ok"}]})
+            ),
+            vec!["GitHub token"]
         );
     }
 

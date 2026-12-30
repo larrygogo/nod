@@ -81,6 +81,8 @@ pub(crate) struct Row {
 #[derive(Serialize, TS)]
 pub(crate) struct FindingView {
     pub(crate) feedback: Option<crate::feedback::FeedbackView>,
+    pub(crate) issue_id: String,
+    pub(crate) status: String,
     pub(crate) severity: String,
     pub(crate) title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +98,56 @@ pub(crate) struct FindingView {
     pub(crate) found_by: Vec<String>,
 }
 
+fn redact_sensitive(s: &str) -> String {
+    if crate::sensitive::detect(s).is_empty() {
+        s.to_owned()
+    } else {
+        "[redacted]".to_owned()
+    }
+}
+
+fn matches_trailing_id(s: &str, want: &str) -> bool {
+    let digits_start = s
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    &s[digits_start..] == want
+        && (digits_start == 0
+            || matches!(
+                s.as_bytes()[digits_start - 1],
+                b'-' | b'_' | b'/' | b'#' | b'='
+            ))
+}
+
+fn review_url_matches_id(url: &str, id: u64) -> bool {
+    let want = id.to_string();
+    let trimmed = url.trim().trim_end_matches('/');
+    // GitHub/Gitea put review ids in `#pullrequestreview-<id>`, GitLab in `#note_<id>`.
+    let (without_frag, frag) = trimmed
+        .rsplit_once('#')
+        .map_or((trimmed, None), |(base, f)| (base, Some(f)));
+    if let Some(f) = frag {
+        return matches_trailing_id(f.split('?').next().unwrap_or(f), &want);
+    }
+    if let Some((path, query)) = without_frag.split_once('?') {
+        if path.bytes().next_back().is_some_and(|b| b.is_ascii_digit())
+            && matches_trailing_id(path, &want)
+        {
+            return true;
+        }
+        if query.split('&').any(|pair| {
+            matches!(
+                pair.split_once('='),
+                Some(("review" | "review_id" | "note_id", v)) if v == want
+            )
+        }) {
+            return true;
+        }
+        return false;
+    }
+    matches_trailing_id(without_frag, &want)
+}
+
 impl From<&crate::review::Finding> for FindingView {
     fn from(f: &crate::review::Finding) -> Self {
         let detail = |s: &str| {
@@ -103,8 +155,10 @@ impl From<&crate::review::Finding> for FindingView {
         };
         FindingView {
             feedback: None,
+            issue_id: f.issue_id.clone(),
+            status: f.status.clone(),
             severity: f.severity.clone(),
-            title: f.title.clone(),
+            title: redact_sensitive(&f.title),
             body: detail(&f.body),
             verification: detail(&f.verification),
             path: f.path.clone(),
@@ -217,6 +271,8 @@ pub(crate) fn project_row(
         } else {
             FindingView {
                 feedback: None,
+                issue_id: String::new(),
+                status: String::new(),
                 severity: f.severity.clone(),
                 introduced_by_pr: f.introduced_by_pr,
                 title: String::new(),
@@ -256,7 +312,7 @@ pub(crate) fn project_row(
             .verdict
             .as_ref()
             .filter(|_| detail)
-            .map(|v| v.summary.clone()),
+            .map(|v| redact_sensitive(&v.summary)),
         findings: e
             .verdict
             .as_ref()
@@ -313,7 +369,7 @@ pub(crate) fn project_row(
                         engine: r.engine.clone(),
                         has_summary: !r.summary.is_empty(),
                         summary: if detail {
-                            r.summary.clone()
+                            redact_sensitive(&r.summary)
                         } else {
                             String::new()
                         },
@@ -345,7 +401,7 @@ pub(crate) fn project_row(
                 && e.direct_approve_id.is_some_and(|id| {
                     e.review_url
                         .as_deref()
-                        .is_some_and(|u| u.ends_with(&id.to_string()))
+                        .is_some_and(|u| review_url_matches_id(u, id))
                 })),
         ai_blocked: e.verdict.as_ref().is_some_and(|v| {
             !v.approve_recommended
@@ -432,7 +488,7 @@ pub(crate) fn overview(
         Vec::new()
     } else {
         reviews
-            .recent(100, |acc, k, e| {
+            .recent(usize::MAX, |acc, k, e| {
                 let mut r = project_row(&reviews.cfg.language, acc, k, e, Projection::List);
                 r.always = on_always(&reviews.cfg, k, &e.author);
                 r
@@ -664,6 +720,7 @@ mod tests {
     fn details_separate_reruns_and_only_project_finding_text_on_demand() {
         use crate::record::Round;
         let f: crate::review::Finding = serde_json::from_value(serde_json::json!({
+            "issue_id": "f288ba63955c8aa6", "status": "partially_fixed",
             "path": "app.rs", "line": 9, "severity": "medium", "title": "Mismatch",
             "body": "What happened", "verification": "Checked the caller"
         }))
@@ -684,15 +741,73 @@ mod tests {
         let list = project_row("en", &acc, "a/b#1", &e, Projection::List);
         let summary = &list.rounds[0].findings[0];
         assert!(summary.body.is_none() && summary.verification.is_none());
+        assert!(summary.issue_id.is_empty() && summary.status.is_empty());
         let detail = row("en", &acc, "a/b#1", &e);
         assert!(detail.rounds[0].current);
         assert!(!detail.rounds[1].current);
         let item = &detail.rounds[0].findings[0];
+        assert_eq!(item.issue_id, "f288ba63955c8aa6");
+        assert_eq!(item.status, "partially_fixed");
         assert_eq!(item.body.as_deref(), Some("What happened"));
         assert_eq!(item.verification.as_deref(), Some("Checked the caller"));
         let mut secret = f;
         secret.body = format!("ghp_{}", "a".repeat(40));
-        assert!(FindingView::from(&secret).body.is_none());
+        secret.title = format!("token sk-{}", "a".repeat(24));
+        let view = FindingView::from(&secret);
+        assert!(view.body.is_none());
+        assert_eq!(view.title, "[redacted]");
+    }
+
+    #[test]
+    fn review_url_matches_id_checks_delimiter_and_redacts_summaries() {
+        assert!(review_url_matches_id(
+            "https://github.com/o/r/pull/1#pullrequestreview-1234",
+            1234
+        ));
+        assert!(!review_url_matches_id(
+            "https://github.com/o/r/pull/1#pullrequestreview-1234",
+            34
+        ));
+        assert!(review_url_matches_id(
+            "https://gitlab.com/o/r/-/merge_requests/1#note_53",
+            53
+        ));
+        assert!(!review_url_matches_id(
+            "https://gitlab.com/o/r/-/merge_requests/1#note_153",
+            53
+        ));
+        assert!(review_url_matches_id(
+            "https://gitea.example/o/r/pulls/3/reviews/41/",
+            41
+        ));
+        assert!(review_url_matches_id(
+            "https://example/o/r/pulls/3/reviews/1234?tab=diff",
+            1234
+        ));
+        assert!(!review_url_matches_id(
+            "https://example/o/r/pulls/3/reviews/1234?tab=34",
+            34
+        ));
+        assert!(review_url_matches_id(
+            "https://example/o/r/pulls/3?review=41",
+            41
+        ));
+
+        let secret = format!("leaked ghp_{}", "a".repeat(40));
+        let e = Entry {
+            verdict: Some(crate::review::Verdict {
+                summary: secret.clone(),
+                ..Default::default()
+            }),
+            rounds: vec![crate::record::Round {
+                summary: secret,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let r = row("en", &("github".into(), "github".into()), "a/b#1", &e);
+        assert_eq!(r.summary.as_deref(), Some("[redacted]"));
+        assert_eq!(r.rounds[0].summary, "[redacted]");
     }
 
     #[test]

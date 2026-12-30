@@ -120,7 +120,7 @@ export type FeedbackRequest = { account: string, key: string, run: string, head:
 
 export type Lesson = { event: string, key: string, guidance: string, expires: number, };
 
-export type FindingView = { feedback: FeedbackView | null, severity: string, title: string, body?: string, verification?: string, path: string, line: number, introduced_by_pr: boolean,
+export type FindingView = { feedback: FeedbackView | null, issue_id: string, status: string, severity: string, title: string, body?: string, verification?: string, path: string, line: number, introduced_by_pr: boolean,
 /**
  * Task names of the checks that reported it, in a split review.
  */

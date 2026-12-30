@@ -31,6 +31,49 @@ mod team;
 use delivery::Stage;
 pub(crate) use team::preview_rules;
 
+/// Keep provider response bodies out of the persistent PR record and review
+/// history. Preserve fixed host-generated Gemini hints and coarse error
+/// categories so the UI can still show actionable causes without leaking
+/// upstream payloads or credentials.
+fn safe_persisted_error(text: &str) -> String {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    let known_hint = [
+        "api.native_gemini",
+        "api.gemini_relay_rejected",
+        "api.gemini_route",
+    ]
+    .into_iter()
+    .flat_map(|key| [t("zh-CN", key), t("en", key)])
+    .find(|hint| !hint.is_empty() && text.contains(hint.as_str()));
+    if let Some(code) = lower.split("http ").skip(1).find_map(|part| {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let code = digits.parse::<u16>().ok()?;
+        (400..600).contains(&code).then_some(code)
+    }) {
+        return match known_hint {
+            Some(hint) => format!("HTTP {code} · {hint}"),
+            None => format!("HTTP {code}"),
+        };
+    }
+    if lower.contains("cannot reach the api") {
+        return "Cannot reach the API".into();
+    }
+    if lower.contains("api request")
+        || lower.contains("api replied")
+        || lower.contains("provider error")
+    {
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "API request timed out".into();
+        }
+        return "Temporary model service failure".into();
+    }
+    if !crate::sensitive::detect(text).is_empty() {
+        return "Sensitive error redacted".into();
+    }
+    truncate(text, 800)
+}
+
 /// An account's PRs, kept in memory and written to the database. Long operations (GitHub, Claude) never hold the
 /// lock.
 pub struct Store {
@@ -1021,7 +1064,12 @@ impl Engine {
                         return false; // a newer commit was queued while we reviewed this one
                     }
                     for f in &failed {
-                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                        e.record_failure(
+                            &pr.head,
+                            &f.engine,
+                            &f.model,
+                            &safe_persisted_error(&f.error),
+                        );
                     }
                     e.push_round(Round {
                         run_id: run_id.into(),
@@ -1123,10 +1171,18 @@ impl Engine {
                 let text = format!("{err:#}");
                 // The model service is down. Finished tasks are kept, so wait and
                 // resume this run without using up an attempt or adding a round.
-                let pause = err
-                    .is::<crate::reviewer::TransientService>()
-                    .then(|| run.outage_pause())
-                    .flatten();
+                let service_retry_at = err
+                    .downcast_ref::<crate::reviewer::TransientService>()
+                    .and_then(|service| service.retry_at)
+                    .filter(|at| *at > now());
+                let pause = match service_retry_at {
+                    Some(at) if at < run.deadline => Some((at - now()).max(0.)),
+                    Some(_) => None,
+                    None => err
+                        .is::<crate::reviewer::TransientService>()
+                        .then(|| run.outage_pause())
+                        .flatten(),
+                };
                 // Saved work for other inputs is discarded with its run. A linked
                 // group still needs a person.
                 let restart = err.is::<tasks::Stale>()
@@ -1144,8 +1200,10 @@ impl Engine {
                             e.attempts = e.attempts.saturating_sub(1);
                             // Not a quota or sign-in wait.
                             e.waits = 0;
-                            e.retry_at = now() + pause;
-                            e.error = Some(truncate(&text, 800));
+                            e.retry_at = service_retry_at
+                                .filter(|at| *at < run.deadline)
+                                .unwrap_or_else(|| now() + pause);
+                            e.error = Some(safe_persisted_error(&text));
                         } else {
                             e.run_id.clear();
                             e.attempts = 0;
@@ -1197,9 +1255,14 @@ impl Engine {
                     e.coverage_blocked |=
                         coverage_failure || self.cfg.review.required_checks(&pr.repo, &self.me);
                     for f in &failed {
-                        e.record_failure(&pr.head, &f.engine, &f.model, &f.error);
+                        e.record_failure(
+                            &pr.head,
+                            &f.engine,
+                            &f.model,
+                            &safe_persisted_error(&f.error),
+                        );
                     }
-                    e.error = Some(truncate(&text, 800));
+                    e.error = Some(safe_persisted_error(&text));
                     let (gave_up, first_wait) =
                         if let crate::reviewer::Trouble::Quota { until } = trouble {
                             // The engine will work again by itself: wait for it, without using up an attempt.
@@ -1281,7 +1344,8 @@ impl Engine {
                     && review::always_approve(&self.cfg, pr, &self.me)
                 {
                     // on the always-approve list: approve even though the review did not finish
-                    match self.approve_without_review(pr, &text, &merge_base) {
+                    let safe_err = safe_persisted_error(&text);
+                    match self.approve_without_review(pr, &safe_err, &merge_base) {
                         Ok(()) => return,
                         Err(e) => {
                             warn!("{key}: approving from the always-approve list failed: {e:#}")
@@ -1295,7 +1359,10 @@ impl Engine {
                         tf(
                             self.lang(),
                             "note.review_failed",
-                            &[("n", &attempts.to_string()), ("err", &truncate(&text, 400))],
+                            &[
+                                ("n", &attempts.to_string()),
+                                ("err", &truncate(&safe_persisted_error(&text), 400)),
+                            ],
                         )
                     };
                     if coverage_blocked {
@@ -1352,9 +1419,10 @@ impl Engine {
                     self.store.save();
                     return;
                 }
+                let safe_err = safe_persisted_error(&format!("{err:#}"));
                 let (n, give_up, note) = self.store.with(key, |e| {
                     e.post_attempts += 1;
-                    e.error = Some(truncate(&format!("{err:#}"), 800));
+                    e.error = Some(safe_err.clone());
                     let give_up = e.post_attempts >= self.cfg.review.max_attempts
                         || err
                             .downcast_ref::<crate::forge::Rejection>()
@@ -1375,10 +1443,7 @@ impl Engine {
                         tf(
                             self.lang(),
                             "note.post_failed",
-                            &[
-                                ("n", &n.to_string()),
-                                ("err", &truncate(&format!("{err:#}"), 400)),
-                            ],
+                            &[("n", &n.to_string()), ("err", &truncate(&safe_err, 400))],
                         )
                     };
                     self.note(key, "manual", &(msg + &note), None);
@@ -1616,7 +1681,7 @@ impl Engine {
                 now()
             })
             / 60.0;
-        let (event, reasons) = if e.linked.is_some() {
+        let (event, mut reasons) = if e.linked.is_some() {
             ("COMMENT", vec!["linked".to_string()])
         } else {
             review::decide(&self.cfg, &pr, &verdict, &ci, &self.me)
@@ -1628,8 +1693,14 @@ impl Engine {
                 "dry_run": self.cfg.dry_run
             })
         });
-        self.store.with(key, |e| e.reasons = reasons.clone());
         let only_ci = reasons == ["ci_pending"] || reasons == ["ci_none_wait"];
+        if (ci == "pending" || ci == "none_wait")
+            && only_ci
+            && waited >= self.cfg.review.ci_wait_max_min
+        {
+            reasons = vec!["ci_timeout".to_string()];
+        }
+        self.store.with(key, |e| e.reasons = reasons.clone());
         let commented = e.comment_sha == pr.head;
         if (ci == "pending" || ci == "none_wait")
             && only_ci
@@ -1966,7 +2037,10 @@ impl Engine {
                 tf(
                     &lang,
                     "withdraw.failed",
-                    &[("err", &truncate(&format!("{err:#}"), 200))],
+                    &[(
+                        "err",
+                        &truncate(&safe_persisted_error(&format!("{err:#}")), 200),
+                    )],
                 )
             }
         };
@@ -1986,7 +2060,9 @@ impl Engine {
             || (e0.sha == sha && e0.status == "posted")
             || e0.rounds.iter().any(|round| {
                 round.sha == sha
-                    && (round.comment_url.is_some() || round.event.as_deref() == Some("COMMENT"))
+                    && (round.comment_url.is_some()
+                        || (round.findings_posted && !round.comments_pending)
+                        || round.event.as_deref() == Some("COMMENT"))
             });
         let full = e0
             .verdict
@@ -2082,7 +2158,10 @@ impl Engine {
                     Some(tf(
                         &lang,
                         "direct.failed",
-                        &[("err", &truncate(&format!("{err:#}"), 200))],
+                        &[(
+                            "err",
+                            &truncate(&safe_persisted_error(&format!("{err:#}")), 200),
+                        )],
                     ))
                 }
             };
@@ -2095,5 +2174,37 @@ impl Engine {
             self.store.save();
         }
         self.refresh(key, None, true);
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::safe_persisted_error;
+
+    #[test]
+    fn provider_bodies_are_reduced_to_safe_error_summaries() {
+        assert_eq!(
+            safe_persisted_error(
+                r#"the API returned HTTP 429: {"error":{"message":"private upstream details"}}"#
+            ),
+            "HTTP 429"
+        );
+        let hint = crate::i18n::t("zh-CN", "api.native_gemini");
+        assert_eq!(
+            safe_persisted_error(&format!("HTTP 400 · {hint}: secret upstream body")),
+            format!("HTTP 400 · {hint}")
+        );
+        assert_eq!(
+            safe_persisted_error("cannot reach the API: https://relay.example/v1/chat"),
+            "Cannot reach the API"
+        );
+        assert_eq!(
+            safe_persisted_error("API request timed out after 120s"),
+            "API request timed out"
+        );
+        assert_eq!(
+            safe_persisted_error("provider error: sk-abcdefghijklmnopqrstuvwxyz"),
+            "Temporary model service failure"
+        );
     }
 }

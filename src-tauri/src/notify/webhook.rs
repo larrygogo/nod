@@ -49,7 +49,8 @@ impl WebhookNotifier {
 
     fn post(&self, payload: &Value) -> Result<()> {
         let body = payload.to_string();
-        let mut req = ureq::post(&self.url)
+        let mut req = crate::http_client::agent()
+            .post(&self.url)
             .timeout(Duration::from_secs(20))
             .set("Content-Type", "application/json; charset=utf-8")
             .set("User-Agent", concat!("nod/", env!("CARGO_PKG_VERSION")));
@@ -62,7 +63,10 @@ impl WebhookNotifier {
         match req.send_string(&body) {
             Ok(_) => Ok(()),
             Err(ureq::Error::Status(code, _)) => bail!("webhook returned HTTP {code}"),
-            Err(e) => bail!("webhook: {e}"),
+            Err(e) => bail!(
+                "webhook: {}",
+                super::robot::redact_url(&e.to_string(), &self.url)
+            ),
         }
     }
 

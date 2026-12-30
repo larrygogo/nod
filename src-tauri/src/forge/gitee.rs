@@ -96,7 +96,9 @@ impl Gitee {
             let v = self.api.get(&format!(
                 "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&page={page}"
             ))?;
-            let items = v.as_array().cloned().unwrap_or_default();
+            let items = v
+                .as_array()
+                .context("Invalid Gitee repositories response")?;
             let n = items.len();
             out.extend(
                 items
@@ -122,13 +124,29 @@ impl Gitee {
         if let Some(sha) = d["head"]["sha"].as_str().filter(|x| !x.is_empty()) {
             return Ok(sha.to_string());
         }
-        let commits = self.api.get(&format!("{}/commits", Self::pull(repo, n)))?;
-        commits
-            .as_array()
-            .and_then(|c| c.last())
-            .and_then(|c| c["sha"].as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("Gitee returned no commits for {repo}#{n}"))
+        let mut last = None;
+        let mut complete = false;
+        for page in 1..=20 {
+            let commits = self.api.get(&format!(
+                "{}/commits?per_page=100&page={page}",
+                Self::pull(repo, n)
+            ))?;
+            let items = commits
+                .as_array()
+                .context("Invalid Gitee commits response")?;
+            if let Some(sha) = items.last().and_then(|c| c["sha"].as_str()) {
+                last = Some(sha.to_string());
+            }
+            if items.len() < 100 {
+                complete = true;
+                break;
+            }
+        }
+        ensure!(
+            complete,
+            "Gitee commit history exceeds 20 pages for {repo}#{n}"
+        );
+        last.ok_or_else(|| anyhow!("Gitee returned no commits for {repo}#{n}"))
     }
 
     fn to_pr(&self, repo: &str, d: &Value) -> Result<Pr> {
@@ -266,6 +284,7 @@ impl Gitee {
     fn my_comments(&self, path: &str) -> Result<Vec<(String, String, String, u64)>> {
         let me = self.me()?;
         let mut out = vec![];
+        let mut complete = false;
         // every page: on a busy PR the comments of the failed attempt can be past the first hundred
         for page in 1..=20 {
             let v = self.api.get(&format!("{path}?per_page=100&page={page}"))?;
@@ -273,7 +292,11 @@ impl Gitee {
             out.extend(
                 items
                     .iter()
-                    .filter(|c| c["user"]["login"].as_str() == Some(me.as_str()))
+                    .filter(|c| {
+                        c["user"]["login"]
+                            .as_str()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(&me))
+                    })
                     .map(|c| {
                         (
                             s(c, "path"),
@@ -284,9 +307,14 @@ impl Gitee {
                     }),
             );
             if items.len() < 100 {
+                complete = true;
                 break;
             }
         }
+        ensure!(
+            complete,
+            "Gitee comment history exceeds 20 pages for {path}"
+        );
         Ok(out)
     }
 
@@ -321,25 +349,39 @@ impl Gitee {
                 continue;
             }
             // one repository failing (pull requests turned off, access revoked) must not stop the others
-            let prs = match self.api.get(&format!(
-                "/repos/{repo}/pulls?state=open&assignee={}&per_page=100",
-                super::http::enc(&me)
-            )) {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::warn!("gitee: skipping {repo}: {e:#}");
-                    continue;
+            for page in 1..=20 {
+                let prs = match self.api.get(&format!(
+                    "/repos/{repo}/pulls?state=open&assignee={}&per_page=100&page={page}",
+                    super::http::enc(&me)
+                )) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::warn!("gitee: skipping {repo}: {e:#}");
+                        break;
+                    }
+                };
+                let Some(items) = prs.as_array() else {
+                    crate::warn!("gitee: skipping {repo}: invalid pulls response");
+                    break;
+                };
+                for p in items {
+                    // the filter matches assignees; double-check
+                    let mine = p["assignees"].as_array().into_iter().flatten().any(|a| {
+                        a["login"]
+                            .as_str()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(&me))
+                    });
+                    if let (true, Some(n)) = (mine, p["number"].as_u64()) {
+                        out.push((repo.clone(), n));
+                    }
                 }
-            };
-            for p in prs.as_array().into_iter().flatten() {
-                // the filter matches assignees; double-check
-                let mine = p["assignees"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|a| a["login"].as_str() == Some(me.as_str()));
-                if let (true, Some(n)) = (mine, p["number"].as_u64()) {
-                    out.push((repo.clone(), n));
+                if items.len() < 100 {
+                    break;
+                }
+                if page == 20 {
+                    crate::warn!(
+                        "gitee: {repo} has more than 2000 open PRs assigned; truncating scan"
+                    );
                 }
             }
         }
@@ -432,25 +474,43 @@ impl Forge for Gitee {
     }
 
     fn discussion(&self, pr: &Pr) -> Result<String> {
-        let v = self.api.get(&format!(
-            "{}/comments?per_page=100&direction=asc",
-            Self::pull(&pr.repo, pr.number)
-        ))?;
         let mut parts = vec![];
-        for c in v.as_array().into_iter().flatten() {
-            let who = c["user"]["login"].as_str().unwrap_or("");
-            let body = crate::util::truncate(c["body"].as_str().unwrap_or(""), 600);
-            if super::is_progress(&body) {
-                continue;
+        let mut chars = 0usize;
+        let pull = Self::pull(&pr.repo, pr.number);
+        let mut complete = false;
+        for page in 1..=20 {
+            let v = self.api.get(&format!(
+                "{pull}/comments?per_page=100&direction=desc&page={page}"
+            ))?;
+            let items = v.as_array().context("Invalid Gitee comments response")?;
+            for c in items {
+                let who = c["user"]["login"].as_str().unwrap_or("");
+                let body = crate::util::truncate(c["body"].as_str().unwrap_or(""), 600);
+                if super::is_progress(&body) {
+                    continue;
+                }
+                let line = match c["path"].as_str().filter(|p| !p.is_empty()) {
+                    Some(p) => format!(
+                        "[inline] {who} {p}:{}: {body}",
+                        c["new_line"].as_str().unwrap_or("")
+                    ),
+                    None => format!("[comment] {who}: {body}"),
+                };
+                chars += line.chars().count() + 1;
+                parts.push(line);
             }
-            match c["path"].as_str().filter(|p| !p.is_empty()) {
-                Some(p) => parts.push(format!(
-                    "[inline] {who} {p}:{}: {body}",
-                    c["new_line"].as_str().unwrap_or("")
-                )),
-                None => parts.push(format!("[comment] {who}: {body}")),
+            if items.len() < 100 || chars >= super::DISCUSSION_CHARS {
+                complete = true;
+                break;
             }
         }
+        if !complete {
+            crate::warn!(
+                "gitee: discussion truncated after 20 pages for {}",
+                pr.key()
+            );
+        }
+        parts.reverse();
         Ok(crate::util::keep_last(
             &parts.join("\n"),
             super::DISCUSSION_CHARS,
@@ -517,7 +577,11 @@ impl Forge for Gitee {
             .context("Missing Gitee review state")?;
         let mine = assignees
             .iter()
-            .find(|a| a["login"].as_str() == Some(me.as_str()))
+            .find(|a| {
+                a["login"]
+                    .as_str()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(&me))
+            })
             .map(|a| {
                 a["accept"]
                     .as_bool()
@@ -922,5 +986,48 @@ mod tests {
         let g = Gitee::new("http://127.0.0.1:9", "secret-token");
         let err = format!("{:#}", g.current_user().unwrap_err());
         assert!(!err.contains("secret-token"), "{err}");
+    }
+
+    #[test]
+    fn repositories_errors_on_non_array_and_logins_match_case_insensitively() {
+        let bad = fake::serve(vec![("GET /api/v5/user/repos", 200, "{}".into())]);
+        assert!(Gitee::new(&bad.url, "tok").repositories().is_err());
+
+        let f = fake::serve(vec![
+            ("GET /api/v5/user", 200, json!({"login": "Me"}).to_string()),
+            (
+                "GET /api/v5/repos/o/r/pulls/5",
+                200,
+                json!({"assignees": [{"login": "me", "accept": true}]}).to_string(),
+            ),
+            (
+                "GET /api/v5/repos/o/r/pulls/5/comments",
+                200,
+                json!([{"id": 1, "user": {"login": "mE"}, "path": "", "body": "hi"}]).to_string(),
+            ),
+        ]);
+        let g = Gitee::new(&f.url, "tok");
+        let pr = Pr {
+            run_key: None,
+            repo: "o/r".into(),
+            number: 5,
+            title: String::new(),
+            author: String::new(),
+            url: String::new(),
+            head: "abc".into(),
+            base: "main".into(),
+            base_sha: String::new(),
+            draft: false,
+            state: "open".into(),
+            body: String::new(),
+        };
+        assert_eq!(
+            g.list_reviews(&pr).unwrap(),
+            vec![(APPROVAL_ID, "APPROVED".into())]
+        );
+        assert_eq!(
+            g.my_comments("/repos/o/r/pulls/5/comments").unwrap().len(),
+            1
+        );
     }
 }

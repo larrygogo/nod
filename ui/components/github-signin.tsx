@@ -36,6 +36,7 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
       let wait = Math.max(d.interval, 1);
       const until = Date.now() + d.expires_in * 1000;
       let failures = 0;
+      let settled = false;
       while (me === run.current && Date.now() < until) {
         await new Promise((r) => setTimeout(r, wait * 1000));
         if (me !== run.current) return;
@@ -44,6 +45,7 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
         catch (e) {
           // one dropped request should not throw away a code the user may be typing in right now
           if (++failures < 4) continue;
+          settled = true;
           if (me === run.current) setErr(t("gh.poll_failed") + errText(e));
           break;
         }
@@ -51,11 +53,12 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
         if (me !== run.current) { if (r.state === "done") refresh(); return; }
         if (r.state === "pending") continue;
         if (r.state === "slow_down") { wait = Math.max(r.interval, wait + 5); continue; }
+        settled = true;
         if (r.state === "done") { setSession({ signed_in: true, login: r.login, has_client_id: true }); onSignedIn?.(); break; }
         setErr(r.state === "expired" ? t("gh.expired") : r.state === "denied" ? t("gh.denied") : r.message);
         break;
       }
-      if (me === run.current && Date.now() >= until) setErr(t("gh.expired"));
+      if (me === run.current && !settled && Date.now() >= until) setErr(t("gh.expired"));
     } catch (e) {
       if (me === run.current) setErr(errText(e));
     } finally {

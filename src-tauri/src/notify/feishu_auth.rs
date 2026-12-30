@@ -13,7 +13,27 @@ use serde_json::{json, Value};
 
 /// The sign-in page host for an open platform address: Feishu or Lark.
 pub fn accounts_host(domain: &str) -> &'static str {
-    if domain.contains("larksuite") {
+    let d = domain.trim();
+    let host = ureq::get(d)
+        .request_url()
+        .ok()
+        .and_then(|u| u.as_url().host_str().map(str::to_ascii_lowercase))
+        .or_else(|| {
+            (!d.contains("://")).then(|| {
+                d.split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            })
+        })
+        .unwrap_or_default();
+    if host == "larksuite.com" || host.ends_with(".larksuite.com") {
         "https://accounts.larksuite.com"
     } else {
         "https://accounts.feishu.cn"
@@ -51,7 +71,8 @@ pub fn start(domain: &str, app_id: &str, secret: &str) -> Result<DeviceCode> {
     }
     let url = format!("{}/oauth/v1/device_authorization", accounts_host(domain));
     let v = body(
-        ureq::post(&url)
+        crate::http_client::agent()
+            .post(&url)
             .timeout(std::time::Duration::from_secs(20))
             .send_form(&[
                 ("client_id", app_id.trim()),
@@ -118,7 +139,8 @@ pub fn read_token(v: &Value) -> std::result::Result<String, Poll> {
 pub fn poll(domain: &str, app_id: &str, secret: &str, device_code: &str) -> Result<Poll> {
     let open = domain.trim_end_matches('/');
     let v = body(
-        ureq::post(&format!("{open}/open-apis/authen/v2/oauth/token"))
+        crate::http_client::agent()
+            .post(&format!("{open}/open-apis/authen/v2/oauth/token"))
             .timeout(std::time::Duration::from_secs(20))
             .send_json(json!({
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
@@ -132,7 +154,8 @@ pub fn poll(domain: &str, app_id: &str, secret: &str, device_code: &str) -> Resu
         Err(p) => return Ok(p),
     };
     let u = body(
-        ureq::get(&format!("{open}/open-apis/authen/v1/user_info"))
+        crate::http_client::agent()
+            .get(&format!("{open}/open-apis/authen/v1/user_info"))
             .timeout(std::time::Duration::from_secs(20))
             .set("Authorization", &format!("Bearer {token}"))
             .call(),
@@ -160,7 +183,8 @@ const REGISTRATION: &str = "/oauth/v1/app/registration";
 
 pub fn connect_start() -> Result<DeviceCode> {
     let v = body(
-        ureq::post(&format!("{}{REGISTRATION}", accounts_host("")))
+        crate::http_client::agent()
+            .post(&format!("{}{REGISTRATION}", accounts_host("")))
             .timeout(std::time::Duration::from_secs(20))
             .send_form(&[
                 ("action", "begin"),
@@ -247,7 +271,8 @@ pub fn read_connect(v: &Value) -> ConnectPoll {
 pub fn connect_poll(device_code: &str) -> Result<ConnectPoll> {
     let host = accounts_host("");
     let v = body(
-        ureq::post(&format!("{host}{REGISTRATION}"))
+        crate::http_client::agent()
+            .post(&format!("{host}{REGISTRATION}"))
             .timeout(std::time::Duration::from_secs(20))
             .send_form(&[("action", "poll"), ("device_code", device_code)]),
     )?;
@@ -255,7 +280,8 @@ pub fn connect_poll(device_code: &str) -> Result<ConnectPoll> {
 }
 
 fn get_json(url: &str, token: &str) -> Option<Value> {
-    ureq::get(url)
+    crate::http_client::agent()
+        .get(url)
         .timeout(std::time::Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .call()
@@ -301,7 +327,11 @@ pub fn who(domain: &str, app_id: &str, secret: &str, recipient: &str) -> Who {
     let recipient = crate::config::feishu_recipient(recipient);
     let recipient_name = match recipient.split_once(':') {
         Some((t @ ("open_id" | "union_id" | "user_id"), id)) if !id.is_empty() => get_json(
-            &format!("{open}/open-apis/contact/v3/users/{id}?user_id_type={t}"),
+            &format!(
+                "{open}/open-apis/contact/v3/users/{}?user_id_type={}",
+                crate::forge::http::enc(id),
+                crate::forge::http::enc(t)
+            ),
             &token,
         )
         .and_then(|v| v["data"]["user"]["name"].as_str().map(str::to_string))
@@ -386,6 +416,18 @@ mod tests {
         assert_eq!(
             accounts_host("https://open.larksuite.com"),
             "https://accounts.larksuite.com"
+        );
+        assert_eq!(
+            accounts_host("https://larksuite.com"),
+            "https://accounts.larksuite.com"
+        );
+        assert_eq!(
+            accounts_host("https://evil.example/larksuite.com"),
+            "https://accounts.feishu.cn"
+        );
+        assert_eq!(
+            accounts_host("https://larksuite.com.evil.example"),
+            "https://accounts.feishu.cn"
         );
         assert_eq!(
             accounts_host("https://open.feishu.cn"),

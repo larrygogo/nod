@@ -46,6 +46,9 @@ CREATE TRIGGER IF NOT EXISTS feedback_pr_removed AFTER DELETE ON prs
 CREATE TRIGGER IF NOT EXISTS feedback_changed AFTER INSERT ON review_feedback
     BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
         ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS feedback_deleted AFTER DELETE ON review_feedback
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
 CREATE TABLE IF NOT EXISTS review_runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, key TEXT NOT NULL, head TEXT NOT NULL,
     branch TEXT NOT NULL, dry_run INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -124,6 +127,18 @@ CREATE INDEX IF NOT EXISTS recent_prs ON prs(
 CREATE TRIGGER IF NOT EXISTS view_run_request AFTER UPDATE OF requests ON review_runs
     BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
     ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_run_state AFTER UPDATE OF state ON review_runs
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_effect_insert AFTER INSERT ON review_effects
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_effect_update AFTER UPDATE ON review_effects
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
+CREATE TRIGGER IF NOT EXISTS view_effect_delete AFTER DELETE ON review_effects
+    BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
 CREATE TRIGGER IF NOT EXISTS view_config_insert AFTER INSERT ON kv WHEN new.key='config'
     BEGIN INSERT INTO kv VALUES('view_version',hex(randomblob(16)))
     ON CONFLICT(key) DO UPDATE SET value=excluded.value; END;
@@ -160,6 +175,27 @@ pub fn open_at(path: &Path) -> Result<Connection> {
     }
     c.busy_timeout(Duration::from_secs(10))?;
     c.pragma_update(None, "journal_mode", "WAL")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [
+            path.to_path_buf(),
+            {
+                let mut s = path.as_os_str().to_os_string();
+                s.push("-wal");
+                PathBuf::from(s)
+            },
+            {
+                let mut s = path.as_os_str().to_os_string();
+                s.push("-shm");
+                PathBuf::from(s)
+            },
+        ] {
+            if p.exists() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     c.pragma_update(None, "synchronous", "NORMAL")?;
     c.execute_batch(SCHEMA)?;
     Ok(c)
@@ -172,9 +208,9 @@ pub fn open() -> Result<Connection> {
     let mut done = IMPORTED.lock().unwrap_or_else(|e| e.into_inner());
     // tests never touch the installation's files
     if !*done && !cfg!(test) {
-        *done = true;
-        if let Err(e) = import_files(&mut c) {
-            crate::warn!("reading in the files from before: {e:#}");
+        match import_files(&mut c) {
+            Ok(_) => *done = true,
+            Err(e) => crate::warn!("reading in the files from before: {e:#}"),
         }
     }
     Ok(c)
@@ -192,10 +228,16 @@ pub fn connect(path: &Path) -> Result<Connection> {
 // ---------------------------------------------------------------- values
 
 pub fn get(c: &Connection, key: &str) -> Option<String> {
-    c.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+    match c
+        .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
         .optional()
-        .ok()
-        .flatten()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            crate::warn!("reading database key {key:?}: {e}");
+            None
+        }
+    }
 }
 
 pub fn set(c: &Connection, key: &str, value: &str) -> Result<()> {
@@ -406,9 +448,12 @@ pub fn take(c: &mut Connection, account: &str, kind: &str) -> Result<Vec<String>
 
 /// Hand the account's worker lines of a kind, and wake it.
 pub fn hand_over(db: &Path, account: &str, kind: &str, lines: &[String]) -> Result<()> {
-    let c = connect(db)?;
-    push(&c, account, kind, lines)?;
-    push(&c, account, self::kind::WAKE, &[String::new()])
+    let mut c = connect(db)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    push(&tx, account, kind, lines)?;
+    push(&tx, account, self::kind::WAKE, &[String::new()])?;
+    tx.commit()?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- files from before
@@ -472,14 +517,21 @@ pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec
             .to_string_lossy()
             .to_string();
         let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
-        let read = || fs::read_to_string(&p).unwrap_or_default();
+        let read = || match fs::read_to_string(&p) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                crate::warn!("could not read {} for import: {e}", p.display());
+                None
+            }
+        };
         let took = match ext {
             "json" if account.is_some() || account_of(stem, "state").is_some() => {
+                let Some(text) = read() else { continue };
                 let account = account
                     .clone()
                     .or_else(|| account_of(stem, "state"))
                     .unwrap();
-                let entries = state_entries(&read())?;
+                let entries = state_entries(&text)?;
                 let changed: Vec<(&str, &str)> = entries
                     .iter()
                     .map(|(k, e)| (k.as_str(), e.as_str()))
@@ -489,13 +541,14 @@ pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec
             }
             // the window's hand-overs, and lists a worker had moved aside while reading them
             "txt" | "polling" | "approve" | "taking" if account_of(stem, "track").is_some() => {
+                let Some(text) = read() else { continue };
                 let account = account_of(stem, "track").unwrap();
                 let kind = if matches!(ext, "approve" | "taking") {
                     kind::APPROVE
                 } else {
                     kind::TRACK
                 };
-                let lines: Vec<String> = read()
+                let lines: Vec<String> = text
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
@@ -509,14 +562,16 @@ pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec
                 continue;
             }
             "json" if stem == "app" => {
-                let v: serde_json::Value = serde_json::from_str(&read()).unwrap_or_default();
+                let Some(text) = read() else { continue };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
                 if let Some(p) = v["paused"].as_bool() {
                     set(c, "paused", if p { "1" } else { "0" })?;
                 }
                 true
             }
             "json" if stem == "alert" => {
-                set(c, "alert", read().trim())?;
+                let Some(text) = read() else { continue };
+                set(c, "alert", text.trim())?;
                 true
             }
             "json" if stem == "heartbeat" => {
@@ -524,10 +579,11 @@ pub fn import_from(c: &mut Connection, config: &Path, data: &Path) -> Result<Vec
                 continue;
             }
             "json" if stem.starts_with("github-") => {
+                let Some(text) = read() else { continue };
                 set(
                     c,
                     &format!("github-tokens.{}", &stem["github-".len()..]),
-                    read().trim(),
+                    text.trim(),
                 )?;
                 true
             }
@@ -699,5 +755,61 @@ mod tests {
         let e = parse_entry(&s[0].1).unwrap();
         assert_eq!(e.status, "posted");
         assert!(e.reasons.is_empty() && e.extra.contains_key("future_field"));
+    }
+
+    #[test]
+    fn view_version_bumps_for_effects_feedback_delete_and_run_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_at(&dir.path().join("triggers.db")).unwrap();
+        c.execute(
+            "INSERT INTO review_runs(id,account,key,head,branch,dry_run,generation,state,started,deadline,attempt_limit,request_limit)
+             VALUES('r1','a','o/r#1','h1','main',0,1,'active',0,100,1,1)",
+            [],
+        )
+        .unwrap();
+        let v0 = view_version(&c).unwrap();
+        c.execute("UPDATE review_runs SET state='completed' WHERE id='r1'", [])
+            .unwrap();
+        let v1 = view_version(&c).unwrap();
+        assert_ne!(v0, v1);
+
+        c.execute(
+            "INSERT INTO review_effects(id,account,key,head,scope,intent,state)
+             VALUES('e1','a','o/r#1','h1','s','i','sending')",
+            [],
+        )
+        .unwrap();
+        let v2 = view_version(&c).unwrap();
+        assert_ne!(v1, v2);
+        c.execute("UPDATE review_effects SET state='sent' WHERE id='e1'", [])
+            .unwrap();
+        let v3 = view_version(&c).unwrap();
+        assert_ne!(v2, v3);
+        c.execute("DELETE FROM review_effects WHERE id='e1'", [])
+            .unwrap();
+        let v4 = view_version(&c).unwrap();
+        assert_ne!(v3, v4);
+
+        c.execute(
+            "INSERT INTO review_feedback(event,account,key,repo,head,run_id,issue,prev,actor,action,label,evidence,guidance,anchor,created,expires)
+             VALUES('ev1','a','o/r#1','o/r','h1','r1','i1','','u','mark','fp','','','',0,100)",
+            [],
+        )
+        .unwrap();
+        let v5 = view_version(&c).unwrap();
+        assert_ne!(v4, v5);
+        c.execute("DELETE FROM review_feedback WHERE event='ev1'", [])
+            .unwrap();
+        assert_ne!(v5, view_version(&c).unwrap());
+    }
+
+    #[test]
+    fn hand_over_writes_payload_and_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hand.db");
+        hand_over(&p, "a", kind::TRACK, &["o/r#1".into()]).unwrap();
+        let mut c = open_at(&p).unwrap();
+        assert_eq!(take(&mut c, "a", kind::TRACK).unwrap(), vec!["o/r#1"]);
+        assert_eq!(take(&mut c, "a", kind::WAKE).unwrap(), vec![""]);
     }
 }

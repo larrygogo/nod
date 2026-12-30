@@ -912,18 +912,23 @@ fn http(u: &str) -> bool {
     u.starts_with("http://") || u.starts_with("https://")
 }
 
-/// Parse the address with the REST client's URL parser without sending a request.
-pub(crate) fn valid_gitlab_url(url: &str) -> bool {
+fn valid_base_url(url: &str, api_suffix: Option<&str>) -> bool {
     url.is_empty()
         || http(url)
             && ureq::get(url).request_url().is_ok_and(|parsed| {
                 let u = parsed.as_url();
-                u.username().is_empty()
+                u.host_str().is_some()
+                    && u.username().is_empty()
                     && u.password().is_none()
                     && u.query().is_none()
                     && u.fragment().is_none()
-                    && !u.path().trim_end_matches('/').ends_with("/api/v4")
+                    && api_suffix.is_none_or(|sfx| !u.path().trim_end_matches('/').ends_with(sfx))
             })
+}
+
+/// Parse the address with the REST client's URL parser without sending a request.
+pub(crate) fn valid_gitlab_url(url: &str) -> bool {
+    valid_base_url(url, Some("/api/v4"))
 }
 
 impl Config {
@@ -1032,6 +1037,12 @@ impl Config {
                     RECIPIENT_TYPES.join(", ")
                 ));
             }
+            if !valid_base_url(&f.domain, None) {
+                errs.push(
+                    "notify.feishu.domain must be an http(s) URL without credentials, query parameters or fragments"
+                        .into(),
+                );
+            }
         }
 
         if on("webhook") && !http(&self.notify.webhook.url) {
@@ -1122,8 +1133,17 @@ impl Config {
         if !FORGES.contains(&a.kind.as_str()) && !a.kind.starts_with("ext:") {
             return Err(anyhow!("forges.{}: unknown kind {:?}", a.id, a.kind));
         }
-        if a.kind == "gitea" && !http(&a.url) {
-            return Err(anyhow!("forges.{}: Gitea needs its web address", a.id));
+        if a.kind == "gitea" && (a.url.is_empty() || !valid_base_url(&a.url, Some("/api/v1"))) {
+            return Err(anyhow!(
+                "forges.{}: Gitea needs its web root without credentials, query parameters, fragments or /api/v1",
+                a.id
+            ));
+        }
+        if a.kind == "gitee" && !valid_base_url(&a.url, Some("/api/v5")) {
+            return Err(anyhow!(
+                "forges.{}: use the Gitee web root without credentials, query parameters, fragments or /api/v5",
+                a.id
+            ));
         }
         if a.kind == "gitlab" && !valid_gitlab_url(&a.url) {
             return Err(anyhow!("forges.{}: use the GitLab web root without credentials, query parameters or /api/v4", a.id));
@@ -1935,5 +1955,68 @@ max_diff_kb = 64
             toml::from_str::<Config>(&text).unwrap().review.apis[0].id,
             "ds"
         );
+    }
+
+    #[test]
+    fn validates_feishu_domain_and_gitea_gitee_urls() {
+        let mut c = Config::default();
+        c.notify.channel = "feishu".into();
+        c.notify.feishu.app_id = "cli_a".into();
+        c.notify.feishu.app_secret = "sec".into();
+        c.notify.feishu.recipient = "open_id:ou_1".into();
+        for ok in ["", "https://open.feishu.cn", "https://open.larksuite.com"] {
+            c.notify.feishu.domain = ok.into();
+            assert!(c.clone().validate().is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "ftp://open.feishu.cn",
+            "https://user:pw@open.feishu.cn",
+            "https://open.feishu.cn?x=1",
+            "https://open.feishu.cn#frag",
+        ] {
+            c.notify.feishu.domain = bad.into();
+            assert!(c.clone().validate().is_err(), "{bad:?}");
+        }
+
+        let base = Config::default();
+        for (kind, ok_url, bad_urls) in [
+            (
+                "gitea",
+                "https://gitea.example.com",
+                vec![
+                    "",
+                    "https://user:pw@gitea.example.com",
+                    "https://gitea.example.com?a=1",
+                    "https://gitea.example.com#x",
+                    "https://gitea.example.com/api/v1",
+                    "https://gitea.example.com/api/v1/",
+                ],
+            ),
+            (
+                "gitee",
+                "https://gitee.com",
+                vec![
+                    "https://user:pw@gitee.com",
+                    "https://gitee.com?a=1",
+                    "https://gitee.com#x",
+                    "https://gitee.com/api/v5",
+                ],
+            ),
+        ] {
+            let acc = |url: &str| ForgeAccount {
+                id: "acc".into(),
+                kind: kind.into(),
+                url: url.into(),
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(
+                base.validate_account(&acc(ok_url)).is_ok(),
+                "{kind} {ok_url}"
+            );
+            for bad in bad_urls {
+                assert!(base.validate_account(&acc(bad)).is_err(), "{kind} {bad:?}");
+            }
+        }
     }
 }

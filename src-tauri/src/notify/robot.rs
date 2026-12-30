@@ -306,16 +306,18 @@ impl RobotNotifier {
             return Ok(());
         }
         let url = self.url();
-        let resp = ureq::post(&url)
+        let resp = crate::http_client::agent()
+            .post(&url)
             .timeout(Duration::from_secs(20))
             .send_json(self.body(title, text, link));
         let text = match resp {
             Ok(r) => r.into_string().unwrap_or_default(),
             Err(ureq::Error::Status(code, r)) => {
+                let body = r.into_string().unwrap_or_default();
                 bail!(
                     "{} returned HTTP {code}: {}",
                     self.kind.name(),
-                    r.into_string().unwrap_or_default()
+                    crate::util::truncate(&redact_url(&body, &url), 300)
                 )
             }
             // the URL carries the robot's token: never put it in an error (they reach the log and the window)
@@ -596,6 +598,25 @@ mod tests {
             .to_string();
         assert!(!err.contains("SECRET-KEY"), "{err}");
         assert!(err.starts_with("wecom:"));
+    }
+
+    #[test]
+    fn http_status_errors_redact_the_robot_url() {
+        let f = fake::serve(vec![(
+            "POST /cgi-bin/webhook/send",
+            403,
+            "denied for key=SECRET-KEY".into(),
+        )]);
+        let mut c = cfg(&f.url);
+        c.notify.wecom.url = format!("{}/cgi-bin/webhook/send?key=SECRET-KEY", f.url);
+        let err = RobotNotifier::new(&c, Kind::WeCom)
+            .test()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("HTTP 403") && !err.contains("SECRET-KEY"),
+            "{err}"
+        );
     }
 
     #[test]

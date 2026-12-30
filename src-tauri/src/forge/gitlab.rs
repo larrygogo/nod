@@ -249,10 +249,10 @@ impl GitLab {
             let done = items.len() < 100;
             all.extend(items);
             if done {
-                break;
+                return Ok(all);
             }
         }
-        Ok(all)
+        anyhow::bail!("GitLab pagination exceeded 20 pages at {path}")
     }
 
     fn mr(&self, repo: &str, iid: u64) -> Result<Value> {
@@ -477,11 +477,26 @@ impl Forge for GitLab {
             if c["system"] == true || super::is_progress(body) {
                 continue;
             }
-            comments.push(format!(
-                "[comment] {}: {}",
-                s(&c["author"], "username"),
-                crate::util::truncate(body, 600)
-            ));
+            let pos = &c["position"];
+            let file = s(pos, "new_path");
+            if !file.is_empty() {
+                let at = pos["new_line"]
+                    .as_u64()
+                    .or_else(|| pos["old_line"].as_u64())
+                    .map(|l| format!(":{l}"))
+                    .unwrap_or_default();
+                comments.push(format!(
+                    "[inline] {} {file}{at}: {}",
+                    s(&c["author"], "username"),
+                    crate::util::truncate(body, 600)
+                ));
+            } else {
+                comments.push(format!(
+                    "[comment] {}: {}",
+                    s(&c["author"], "username"),
+                    crate::util::truncate(body, 600)
+                ));
+            }
         }
         Ok(crate::util::keep_last(
             &comments.join("\n"),
@@ -1139,5 +1154,24 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn discussion_includes_position_and_pages_errors_on_cap() {
+        let notes = json!([
+            {"author": {"username": "bob"}, "position": {"new_path": "src/lib.rs", "new_line": 12}, "body": "fix this"}
+        ]);
+        let (gl, _, pr) = server(vec![("GET /notes", 200, notes)]);
+        assert_eq!(
+            gl.discussion(&pr).unwrap(),
+            "[inline] bob src/lib.rs:12: fix this"
+        );
+        let full = Value::Array(vec![json!({"id": 1}); 100]);
+        let (gl_cap, _, pr_cap) = server(vec![("GET /notes", 200, full)]);
+        let err = gl_cap
+            .pages(&format!("{}/notes", path(&pr_cap)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("20 pages"), "{err}");
     }
 }

@@ -28,6 +28,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("reason.ci_failed", "CI 失败", "CI failed"),
     ("reason.ci_pending", "CI 还没跑完", "CI still running"),
     ("reason.ci_none_wait", "还没有 CI 结果", "no CI result yet"),
+    ("reason.ci_timeout", "等待 CI 超时", "CI wait timed out"),
     ("reason.closed_before_posting", "审完时 PR 已经合并或关闭，这次提交的结论没有发到 GitHub", "the PR was merged or closed before this commit's verdict could be posted"),
     ("reason.closed_while_waiting", "等 CI 期间 PR 已合并或关闭，没有再发评审", "the PR was merged or closed while waiting for CI; no review was posted"),
     ("reason.own_pr", "这是你自己的 PR，GitHub 不允许 approve", "this is your own PR; GitHub does not allow approving it"),
@@ -90,6 +91,10 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("card.old_n", "老问题 {n}", "Pre-existing {n}"),
     ("card.no_new", "**没有本 PR 引入的问题**", "**No issues introduced by this PR**"),
     ("review.raised_mark", " · 之前提过", " · raised before"),
+    ("review.raised_partial", " · 之前提过（部分修复）", " · raised before (partially fixed)"),
+    ("review.raised_disputed", " · 之前提过（有异议）", " · raised before (disputed)"),
+    ("review.partial_mark", " · 部分修复", " · partially fixed"),
+    ("review.disputed_mark", " · 有异议", " · disputed"),
     ("review.still_open", "之前提过、仍未修的 {n} 条（不再逐行重发）", "{n} raised before and still open (not commented again line by line)"),
     ("review.outside_diff", "（`{loc}`，不在 diff 内）", " (`{loc}`, outside the diff)"),
     (
@@ -263,12 +268,13 @@ const TABLE: &[(&str, &str, &str)] = &[
 ];
 
 /// Reasons that say nothing about code quality: the code looks fine, the rules just do not allow auto-approval.
-pub const NON_QUALITY_REASONS: [&str; 9] = [
+pub const NON_QUALITY_REASONS: [&str; 10] = [
     "engine_no_approve",
     "closed_while_waiting",
     "closed_before_posting",
     "ci_pending",
     "ci_none_wait",
+    "ci_timeout",
     "own_pr",
     "approve_disabled",
     "approve_repo",

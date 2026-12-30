@@ -37,7 +37,7 @@ export function EngineChoicePicker({ value, onChange }: { value: EngineChoice; o
     <div class="engine-choice">
       <div class="field">
         <span class="field-label">{t("pick.engine")}</span>
-        <Select value={value.engine} onChange={(engine) => onChange({ engine, model: "" })}
+        <Select value={value.engine} aria-label={t("pick.engine")} onChange={(engine) => onChange({ engine, model: "" })}
           options={[["", t("pick.engine_any")], ...on.map((x) => [x.id, x.name] as [string, string]),
             ...off.map((x) => [x.id, `${x.name} (${t("pl.disabled")})`] as [string, string])]} />
       </div>
@@ -60,7 +60,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   /** no "default" choice: the engine needs a model (an API endpoint) */
   required?: boolean;
 }) {
-  const { draft, cleared } = useStore();
+  const { draft, loaded, cleared } = useStore();
   const [list, setList] = useState<ModelList | null>(null);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
@@ -69,6 +69,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   const wrap = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   // the menu is fixed to the window, so a dialog or pane that scrolls does not cut it off; above the field when
   // there is no room below
   const [pos, setPos] = useState({ left: 0, top: 0, width: 0, up: false });
@@ -84,6 +85,13 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   };
   const endpoint: ApiEndpoint | undefined = engine === "api" ? draft.review.api :
     draft.review.apis?.find((a: ApiEndpoint) => `api:${a.id}` === engine);
+  const savedEndpoint: ApiEndpoint | undefined = engine === "api" ? loaded.config.review.api :
+    loaded.config.review.apis?.find((a: ApiEndpoint) => `api:${a.id}` === engine);
+  const trimUrl = (u?: string) => (u ?? "").trim().replace(/\/+$/, "");
+  const matchesSaved = !endpoint || (!!savedEndpoint
+    && (endpoint.protocol || "openai") === (savedEndpoint.protocol || "openai")
+    && trimUrl(endpoint.base_url) === trimUrl(savedEndpoint.base_url));
+  const blankBase = !!endpoint && !trimUrl(endpoint.base_url);
   const keyName = engine === "api" ? "review.api.key" : endpoint ? `review.apis.${endpoint.id}.key` : "";
   const run = useRef(0);
   // Edits invalidate both pending requests without syncing on every keystroke.
@@ -96,7 +104,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   const sync = async (withCache = false) => {
     const id = ++run.current;
     setBusy(true);
-    if (withCache) {
+    if (withCache && matchesSaved) {
       api.engineModelsCached(engine).then((l) => {
         if (id === run.current && l) setList(current => current ?? l);
       }).catch(() => {});
@@ -110,7 +118,11 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
       if (id === run.current) setBusy(false);
     }
   };
-  useLayoutEffect(() => { sync(true); }, [engine]);
+  useLayoutEffect(() => { if (!blankBase) sync(true); }, [engine]);
+  useEffect(() => {
+    if (!open) return;
+    listRef.current?.querySelector<HTMLLIElement>("li.hi")?.scrollIntoView({ block: "nearest" });
+  }, [open, hi]);
   useEffect(() => {
     if (!open) return;
     search.current?.focus();
@@ -141,7 +153,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
     if (e.key === "ArrowDown") { e.preventDefault(); setHi((i) => Math.min(i + 1, shown.length - 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setHi((i) => Math.max(i - 1, 0)); }
     else if (e.key === "Enter") { e.preventDefault(); pick(shown[hi]); }
-    else if (e.key === "Escape") setOpen(false);
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); trigger.current?.focus(); }
   };
   const label = value ? (known?.name ? known.name : value) : required ? t("pick.choose") : t("pick.default", { name: engineName });
 
@@ -149,7 +161,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
     <div class="model-picker" ref={wrap}>
       <div class="model-picker-row">
         <button type="button" ref={trigger} class="input select-trigger" aria-haspopup="listbox" aria-expanded={open}
-          onClick={toggle}>
+          onClick={toggle} onKeyDown={(e) => { if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); } }}>
           <span class="model-current">
             <span class="model-label">{label}</span>
             {value && known?.name && <span class="muted mono model-id">{value}</span>}
@@ -165,7 +177,7 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
           style={{ left: pos.left, width: pos.width, ...(pos.up ? { bottom: window.innerHeight - pos.top } : { top: pos.top }) }}>
           <input ref={search} class="input model-search" value={q} placeholder={t("pick.search", { n: models.length })}
             onInput={(e) => { setQ((e.target as HTMLInputElement).value); setHi(0); }} onKeyDown={key} />
-          <ul>
+          <ul ref={listRef}>
             {shown.map((m, i) => (
               <li key={m.id || "-"} role="option" aria-selected={m.id === value} class={i === hi ? "hi" : ""}
                 onMouseEnter={() => setHi(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>

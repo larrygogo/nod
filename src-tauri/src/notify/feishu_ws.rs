@@ -67,10 +67,9 @@ fn get_varint(b: &[u8], i: &mut usize) -> Result<u64> {
 }
 fn get_bytes<'a>(b: &'a [u8], i: &mut usize) -> Result<&'a [u8]> {
     let n = get_varint(b, i)? as usize;
-    let s = b
-        .get(*i..*i + n)
-        .ok_or_else(|| anyhow!("truncated field"))?;
-    *i += n;
+    let end = i.checked_add(n).ok_or_else(|| anyhow!("truncated field"))?;
+    let s = b.get(*i..end).ok_or_else(|| anyhow!("truncated field"))?;
+    *i = end;
     Ok(s)
 }
 fn skip(b: &[u8], i: &mut usize, wire: u64) -> Result<()> {
@@ -78,11 +77,23 @@ fn skip(b: &[u8], i: &mut usize, wire: u64) -> Result<()> {
         0 => {
             get_varint(b, i)?;
         }
-        1 => *i += 8,
+        1 => {
+            let end = i
+                .checked_add(8)
+                .filter(|&e| e <= b.len())
+                .ok_or_else(|| anyhow!("truncated fixed64 field"))?;
+            *i = end;
+        }
         2 => {
             get_bytes(b, i)?;
         }
-        5 => *i += 4,
+        5 => {
+            let end = i
+                .checked_add(4)
+                .filter(|&e| e <= b.len())
+                .ok_or_else(|| anyhow!("truncated fixed32 field"))?;
+            *i = end;
+        }
         _ => bail!("unsupported wire type {wire}"),
     }
     Ok(())
@@ -165,9 +176,21 @@ impl Frame {
 
 // ---------------------------------------------------------------- connection
 
+fn validate_ws_url(conn: &str, domain: &str) -> Result<()> {
+    let low = conn.to_ascii_lowercase();
+    if domain.trim().to_ascii_lowercase().starts_with("https://") && !low.starts_with("wss://") {
+        bail!("long connection endpoint returned a non-TLS WebSocket URL");
+    }
+    if !low.starts_with("wss://") && !low.starts_with("ws://") {
+        bail!("long connection endpoint returned an unsupported WebSocket URL");
+    }
+    Ok(())
+}
+
 fn endpoint(client: &FeishuClient) -> Result<(String, i32, u64)> {
     let url = format!("{}/callback/ws/endpoint", client.domain);
-    let resp = ureq::post(&url)
+    let resp = crate::http_client::agent()
+        .post(&url)
         .set("locale", "zh")
         .timeout(Duration::from_secs(30))
         .send_json(json!({"AppID": client.app_id, "AppSecret": client.app_secret}));
@@ -193,11 +216,12 @@ fn endpoint(client: &FeishuClient) -> Result<(String, i32, u64)> {
         .as_str()
         .ok_or_else(|| anyhow!("no URL in endpoint response"))?
         .to_string();
+    validate_ws_url(&conn, &client.domain)?;
     let service: i32 = conn
         .split(['?', '&'])
         .find_map(|p| p.strip_prefix("service_id="))
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("no service_id in {conn}"))?;
+        .ok_or_else(|| anyhow!("no service_id in long connection URL"))?;
     let ping = v["data"]["ClientConfig"]["PingInterval"]
         .as_u64()
         .unwrap_or(120)
@@ -305,6 +329,7 @@ pub fn run(client: &FeishuClient, on_action: OnAction) -> Result<()> {
                 continue;
             }
         };
+        parts.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(5));
         if frame.method == 0 {
             // control: a pong may carry new client settings
             if frame.header("type") == Some("pong") {
@@ -330,8 +355,11 @@ pub fn run(client: &FeishuClient, on_action: OnAction) -> Result<()> {
             .unwrap_or(0);
         let msg_id = frame.header("message_id").unwrap_or("").to_string();
         let mut payload = frame.payload.clone().unwrap_or_default();
+        if sum > 64 {
+            warn!("feishu: ignoring fragmented frame with sum={sum}");
+            continue;
+        }
         if sum > 1 {
-            parts.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(5));
             let slot = parts
                 .entry(msg_id.clone())
                 .or_insert_with(|| (Instant::now(), vec![None; sum]));
@@ -442,5 +470,23 @@ mod tests {
             &cb
         )
         .is_null());
+    }
+
+    #[test]
+    fn validates_ws_scheme_and_bounds_checks_skip() {
+        assert!(validate_ws_url(
+            "wss://msg-frontier.feishu.cn/ws/v2?service_id=1",
+            "https://open.feishu.cn"
+        )
+        .is_ok());
+        assert!(validate_ws_url(
+            "ws://msg-frontier.feishu.cn/ws/v2?service_id=1",
+            "https://open.feishu.cn"
+        )
+        .is_err());
+        assert!(validate_ws_url("http://example.com/ws", "http://127.0.0.1:80").is_err());
+        let mut i = 0;
+        assert!(skip(&[1, 2, 3], &mut i, 1).is_err());
+        assert!(skip(&[1, 2], &mut i, 5).is_err());
     }
 }

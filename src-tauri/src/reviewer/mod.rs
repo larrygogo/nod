@@ -432,12 +432,32 @@ pub struct Failed {
 /// A temporary model-service outage. This marker survives the team task
 /// journal and lets the review lifecycle retry it without treating it as a
 /// coverage or checkpoint failure.
-#[derive(Debug)]
-pub(crate) struct TransientService(pub String);
+#[derive(Debug, Clone)]
+pub(crate) struct TransientService {
+    pub message: String,
+    /// Absolute Unix time supplied by the service, when available.
+    pub retry_at: Option<f64>,
+}
+
+impl TransientService {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry_at: None,
+        }
+    }
+
+    pub(crate) fn at(message: impl Into<String>, retry_at: Option<f64>) -> Self {
+        Self {
+            message: message.into(),
+            retry_at,
+        }
+    }
+}
 
 impl std::fmt::Display for TransientService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for TransientService {}

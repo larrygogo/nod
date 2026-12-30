@@ -65,6 +65,17 @@ pub(crate) fn native_gemini_hint(
     None
 }
 
+#[derive(Debug)]
+struct NativeProtocolError(String);
+
+impl std::fmt::Display for NativeProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NativeProtocolError {}
+
 fn native_protocol_error(cfg: &Config, code: u16, hint: &str) -> anyhow::Error {
     let api = &cfg.review.api;
     let engine = if api.id.is_empty() {
@@ -75,7 +86,10 @@ fn native_protocol_error(cfg: &Config, code: u16, hint: &str) -> anyhow::Error {
     if let Some(failures) = cfg.task.as_ref().and_then(|t| t.protocols()) {
         failures.reject(&engine, &api.model);
     }
-    anyhow!("HTTP {code} · {}", crate::i18n::t(&cfg.language, hint))
+    anyhow::Error::new(NativeProtocolError(format!(
+        "HTTP {code} · {}",
+        crate::i18n::t(&cfg.language, hint)
+    )))
 }
 
 fn rejects_tools(text: &str) -> bool {
@@ -648,13 +662,44 @@ fn completion_request(
     (req, out, back)
 }
 
-#[allow(clippy::result_large_err)]
+#[derive(Debug)]
+enum PostError {
+    Http(Box<ureq::Error>),
+    RateLimited { retry_at: Option<f64> },
+    Other(String),
+}
+
+impl std::fmt::Display for PostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(err) => err.fmt(f),
+            Self::RateLimited { .. } => f.write_str("HTTP 429"),
+            Self::Other(err) => f.write_str(err),
+        }
+    }
+}
+
+impl std::error::Error for PostError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err.as_ref()),
+            Self::RateLimited { .. } | Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<ureq::Error> for PostError {
+    fn from(err: ureq::Error) -> Self {
+        Self::Http(Box::new(err))
+    }
+}
+
 fn post(
     cfg: &Config,
     body: &Value,
     timeout: Duration,
     retry_transport: bool,
-) -> std::result::Result<Value, ureq::Error> {
+) -> std::result::Result<Value, PostError> {
     // A gateway timeout may already have consumed most of the review's remaining time.
     // Retrying must not give each attempt a fresh timeout.
     let start = Instant::now();
@@ -672,10 +717,11 @@ fn post(
     let limit_key = limit_key(&cfg.review.api);
     let mut limited = (0u32, Duration::ZERO);
     loop {
-        wait_for_limit(cfg, &limit_key, remaining()).map_err(std::io::Error::other)?;
+        wait_for_limit(cfg, &limit_key, remaining())
+            .map_err(|err| PostError::Other(err.to_string()))?;
         let remaining_request = cfg
             .reserve_request(remaining())
-            .map_err(std::io::Error::other)?;
+            .map_err(|err| PostError::Other(err.to_string()))?;
         match req.clone().timeout(remaining_request).send_json(&out) {
             // the request never got to the server (refused, no local port free, name not resolved): nothing was
             // asked of the model yet, so asking again costs nothing
@@ -702,18 +748,17 @@ fn post(
             // Too many requests this minute. The conversation is intact, so wait and send the same request again.
             // A long wait or a used-up quota goes back to the caller, which can change models or pause.
             Err(ureq::Error::Status(429, res)) => {
-                let header = res
-                    .header("Retry-After")
-                    .and_then(|s| s.trim().parse().ok());
+                let retry_after = res.header("Retry-After").map(str::to_owned);
+                let now = crate::util::now();
+                let header = retry_after_header(retry_after.as_deref(), now).map(|(s, _)| s);
                 let text = res.into_string().unwrap_or_default();
                 let wait = limit_wait(header, &text, limited.0).filter(|wait| {
                     limited.1 + *wait <= LIMIT_TOTAL && remaining() > *wait + LIMIT_MARGIN
                 });
                 let Some(wait) = wait else {
-                    return Err(ureq::Error::Status(
-                        429,
-                        ureq::Response::new(429, "Too Many Requests", &text)?,
-                    ));
+                    return Err(PostError::RateLimited {
+                        retry_at: rate_limit_at(retry_after.as_deref(), &text),
+                    });
                 };
                 limited = (limited.0 + 1, limited.1 + wait);
                 crate::warn!(
@@ -730,11 +775,15 @@ fn post(
                         .trim()
                         .eq_ignore_ascii_case("text/event-stream")
                 {
-                    return Ok(api_stream::read(res.into_reader())?);
+                    return api_stream::read(res.into_reader())
+                        .map_err(|err| PostError::Http(Box::new(err.into())));
                 }
-                return Ok(back(&res.into_json()?));
+                let value = res
+                    .into_json()
+                    .map_err(|err| PostError::Http(Box::new(err.into())))?;
+                return Ok(back(&value));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(PostError::Http(Box::new(e))),
         }
     }
 }
@@ -784,39 +833,48 @@ pub(crate) fn lead(
     }
     let start = Instant::now();
     // Never retain the transport's URLs, raw response body or model output.
-    let response = post(&c, &body, timeout, false).map_err(|err| match err {
-        ureq::Error::Status(code @ (400 | 405), response) => {
-            if let Some(hint) = native_gemini_hint(
-                &c.review.api,
-                code,
-                &response.into_string().unwrap_or_default(),
-            ) {
-                native_protocol_error(&c, code, hint)
+    let response = post(&c, &body, timeout, false).map_err(|err| {
+        let non_status = || {
+            if start.elapsed() >= timeout {
+                let seconds = timeout.as_secs_f64();
+                if en {
+                    anyhow!("Timed out after {seconds:.1}s")
+                } else {
+                    anyhow!("请求超时（{seconds:.1} 秒）")
+                }
             } else {
-                anyhow!("HTTP {code}")
+                super::TransientService::new(if en {
+                    "Request failed or unreadable response"
+                } else {
+                    "请求失败或响应无法解析"
+                })
+                .into()
             }
-        }
-        ureq::Error::Status(code @ (429 | 502..=504 | 529), _) => {
-            super::TransientService(format!("HTTP {code}")).into()
-        }
-        ureq::Error::Status(code, _) => anyhow!("HTTP {code}"),
-        _ if start.elapsed() >= timeout => {
-            let seconds = timeout.as_secs_f64();
-            if en {
-                anyhow!("Timed out after {seconds:.1}s")
-            } else {
-                anyhow!("请求超时（{seconds:.1} 秒）")
+        };
+        match err {
+            PostError::RateLimited { retry_at } => {
+                super::TransientService::at("HTTP 429", retry_at).into()
             }
+            PostError::Http(err) => match *err {
+                ureq::Error::Status(code @ (400 | 405), response) => {
+                    if let Some(hint) = native_gemini_hint(
+                        &c.review.api,
+                        code,
+                        &response.into_string().unwrap_or_default(),
+                    ) {
+                        native_protocol_error(&c, code, hint)
+                    } else {
+                        anyhow!("HTTP {code}")
+                    }
+                }
+                ureq::Error::Status(code @ (429 | 502..=504 | 529), _) => {
+                    super::TransientService::new(format!("HTTP {code}")).into()
+                }
+                ureq::Error::Status(code, _) => anyhow!("HTTP {code}"),
+                ureq::Error::Transport(_) => non_status(),
+            },
+            PostError::Other(_) => non_status(),
         }
-        _ => super::TransientService(
-            if en {
-                "Request failed or unreadable response"
-            } else {
-                "请求失败或响应无法解析"
-            }
-            .into(),
-        )
-        .into(),
     })?;
     let choice = &response["choices"][0];
     if choice["finish_reason"] == "length" || choice["message"]["tool_calls"].is_array() {
@@ -983,6 +1041,31 @@ fn limit_wait(retry_after: Option<u64>, body: &str, tries: u32) -> Option<Durati
             (tries < 2 && !spent.iter().any(|w| body.contains(w))).then_some(step * 3)
         }
     }
+}
+
+/// Parse a `Retry-After` header (seconds or RFC 2822 HTTP-date) into `(wait_secs, unix_retry_at)`.
+fn retry_after_header(header: Option<&str>, now: f64) -> Option<(u64, f64)> {
+    let h = header?.trim();
+    if let Ok(seconds) = h.parse::<f64>() {
+        if !seconds.is_finite() {
+            return None;
+        }
+        let wait = seconds.max(0.);
+        return Some((wait.ceil() as u64, now + wait));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(h).ok()?;
+    let at = date.timestamp() as f64;
+    Some(((at - now).max(0.).ceil() as u64, at))
+}
+
+/// Convert the server's reset hint to an absolute time without retaining its
+/// response body. `Retry-After` permits either seconds or an HTTP date.
+fn rate_limit_at(header: Option<&str>, body: &str) -> Option<f64> {
+    let now = crate::util::now();
+    if let Some((_, at)) = retry_after_header(header, now) {
+        return Some(at);
+    }
+    super::reset_at(&body.to_lowercase(), now)
 }
 
 /// Endpoints with one address and key share a limit, whatever the model. Hold their requests together,
@@ -2238,9 +2321,11 @@ fn converse(
             late_sent = true;
             limit.clamp(Duration::from_secs(60), Duration::from_secs(300))
         } else {
-            limit
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_secs(60))
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                continue;
+            }
+            left
         };
         requests += 1;
         trace::emit(pr, "api.request", || {
@@ -2276,11 +2361,15 @@ fn converse(
                     data["output_tokens"] = json!(usage["completion_tokens"].as_u64());
                     data["cached_tokens"] = json!(cached_tokens(usage));
                 }
-                Err(ureq::Error::Status(code, _)) => data["http_error"] = json!(code),
-                Err(ureq::Error::Transport(e)) => {
-                    data["transport_error"] = json!(true);
-                    data["interrupted"] = json!(interrupted_response(e));
-                }
+                Err(PostError::Http(err)) => match err.as_ref() {
+                    ureq::Error::Status(code, _) => data["http_error"] = json!(code),
+                    ureq::Error::Transport(e) => {
+                        data["transport_error"] = json!(true);
+                        data["interrupted"] = json!(interrupted_response(e));
+                    }
+                },
+                Err(PostError::RateLimited { .. }) => data["http_error"] = json!(429),
+                Err(PostError::Other(_)) => {}
             }
             data
         });
@@ -2295,10 +2384,13 @@ fn converse(
         // evidence. Discard it and repeat the original request, never a
         // JSON repair. Reject invalid streams and provider errors as usual.
         let recovery = match &result {
-            Err(ureq::Error::Status(502..=504, _)) => Some("child_gateway_recovery"),
-            Err(ureq::Error::Transport(e)) if !answered && interrupted_response(e) => {
-                Some("child_first_response_interrupted")
-            }
+            Err(PostError::Http(err)) => match err.as_ref() {
+                ureq::Error::Status(502..=504, _) => Some("child_gateway_recovery"),
+                ureq::Error::Transport(e) if !answered && interrupted_response(e) => {
+                    Some("child_first_response_interrupted")
+                }
+                _ => None,
+            },
             _ => None,
         };
         if let Some(reason) = recovery.filter(|_| {
@@ -2317,110 +2409,118 @@ fn converse(
         }
         let res = match result {
             Ok(v) => v,
-            Err(ureq::Error::Status(code, r)) => {
-                let text = r.into_string().unwrap_or_default();
-                if let Some(hint) = native_gemini_hint(&cfg.review.api, code, &text) {
-                    return Err(native_protocol_error(cfg, code, hint));
+            Err(PostError::RateLimited { retry_at }) => {
+                return Err(super::TransientService::at("HTTP 429", retry_at).into());
+            }
+            Err(PostError::Http(err)) => match *err {
+                ureq::Error::Status(code, r) => {
+                    let text = r.into_string().unwrap_or_default();
+                    if let Some(hint) = native_gemini_hint(&cfg.review.api, code, &text) {
+                        return Err(native_protocol_error(cfg, code, hint));
+                    }
+                    if too_long(code, &text) {
+                        t.narrow(after_refusal(&text, sent), &key)?;
+                        retry("context_limit");
+                        late_sent = false;
+                        continue;
+                    }
+                    if stream && matches!(code, 400 | 422) {
+                        if let Some(param) = api_stream::rejected_parameter(&text)
+                            .filter(|p| *p == "stream" || stream_options)
+                        {
+                            if param == "stream" {
+                                stream = false;
+                                retry("unsupported_stream");
+                            } else {
+                                stream_options = false;
+                                retry("unsupported_stream_options");
+                            }
+                            rejected_defaults().lock().unwrap().insert(scope(param));
+                            late_sent = false;
+                            continue;
+                        }
+                    }
+                    match code {
+                        // a model that takes no temperature (newer reasoning models): the default goes, once
+                        400 | 422 if temperature && text.to_lowercase().contains("temperature") => {
+                            retry("unsupported_temperature");
+                            crate::info!(
+                                "{key}: the model does not take a temperature; asking again without it"
+                            );
+                            rejected_defaults()
+                                .lock()
+                                .unwrap()
+                                .insert(scope("temperature"));
+                            temperature = false;
+                            late_sent = false;
+                            continue;
+                        }
+                        // a server that does not know the cache key: without it, once
+                        400 | 422 if cache_key.is_some() && text.contains("prompt_cache_key") => {
+                            retry("unsupported_prompt_cache_key");
+                            crate::info!("{key}: the API does not take prompt_cache_key; asking again without it");
+                            rejected_defaults()
+                                .lock()
+                                .unwrap()
+                                .insert(scope("prompt_cache_key"));
+                            cache_key = None;
+                            late_sent = false;
+                            continue;
+                        }
+                        // tools not supported by this server: once, at the start
+                        400 | 422 if with_tools && !answered && rejects_tools(&text) => {
+                            retry("unsupported_tools");
+                            return Ok(Ended::NoTools);
+                        }
+                        // a server that rejects tool_choice "none": ask once more without the tools
+                        400 | 422
+                            if with_tools
+                                && closing
+                                && ignored == 0
+                                && text.contains("tool_choice") =>
+                        {
+                            retry("unsupported_tool_choice");
+                            ignored = 1;
+                            continue;
+                        }
+                        400 | 422
+                            if !with_tools && json_mode && text.contains("response_format") =>
+                        {
+                            retry("unsupported_response_format");
+                            json_mode = false;
+                            continue;
+                        }
+                        _ => bail!(
+                            "the API returned HTTP {code}: {}",
+                            crate::util::truncate(text.trim(), 300)
+                        ),
+                    }
                 }
-                if too_long(code, &text) {
-                    t.narrow(after_refusal(&text, sent), &key)?;
-                    retry("context_limit");
+                ureq::Error::Transport(e)
+                    if with_tools
+                        && !broke_off
+                        && !late_sent
+                        && (answered || (hard_deadline && start.elapsed() >= tool_limit))
+                        && (!hard_deadline || (!closing && start.elapsed() < limit)) =>
+                {
+                    crate::warn!("{key}: an API request broke off ({e}); asking for the verdict");
+                    retry("transport_interrupted");
+                    broke_off = true;
+                    if !closing {
+                        closing = true;
+                        t.msgs.push(json!({"role": "user", "content": if en {
+                            "Time is up. Reply now with the JSON verdict, based on what you have seen; if files you did not see could change it, say so in unable_reason."
+                        } else {
+                            "时间到了。请根据已经看到的内容，现在只回复 JSON 结论；没看到的文件如果可能影响结论，在 unable_reason 里说明。"
+                        }}));
+                    }
+                    // Only the primary review gets extra time past the limit.
                     late_sent = false;
                     continue;
                 }
-                if stream && matches!(code, 400 | 422) {
-                    if let Some(param) = api_stream::rejected_parameter(&text)
-                        .filter(|p| *p == "stream" || stream_options)
-                    {
-                        if param == "stream" {
-                            stream = false;
-                            retry("unsupported_stream");
-                        } else {
-                            stream_options = false;
-                            retry("unsupported_stream_options");
-                        }
-                        rejected_defaults().lock().unwrap().insert(scope(param));
-                        late_sent = false;
-                        continue;
-                    }
-                }
-                match code {
-                    // a model that takes no temperature (newer reasoning models): the default goes, once
-                    400 | 422 if temperature && text.to_lowercase().contains("temperature") => {
-                        retry("unsupported_temperature");
-                        crate::info!(
-                            "{key}: the model does not take a temperature; asking again without it"
-                        );
-                        rejected_defaults()
-                            .lock()
-                            .unwrap()
-                            .insert(scope("temperature"));
-                        temperature = false;
-                        late_sent = false;
-                        continue;
-                    }
-                    // a server that does not know the cache key: without it, once
-                    400 | 422 if cache_key.is_some() && text.contains("prompt_cache_key") => {
-                        retry("unsupported_prompt_cache_key");
-                        crate::info!("{key}: the API does not take prompt_cache_key; asking again without it");
-                        rejected_defaults()
-                            .lock()
-                            .unwrap()
-                            .insert(scope("prompt_cache_key"));
-                        cache_key = None;
-                        late_sent = false;
-                        continue;
-                    }
-                    // tools not supported by this server: once, at the start
-                    400 | 422 if with_tools && !answered && rejects_tools(&text) => {
-                        retry("unsupported_tools");
-                        return Ok(Ended::NoTools);
-                    }
-                    // a server that rejects tool_choice "none": ask once more without the tools
-                    400 | 422
-                        if with_tools
-                            && closing
-                            && ignored == 0
-                            && text.contains("tool_choice") =>
-                    {
-                        retry("unsupported_tool_choice");
-                        ignored = 1;
-                        continue;
-                    }
-                    400 | 422 if !with_tools && json_mode && text.contains("response_format") => {
-                        retry("unsupported_response_format");
-                        json_mode = false;
-                        continue;
-                    }
-                    _ => bail!(
-                        "the API returned HTTP {code}: {}",
-                        crate::util::truncate(text.trim(), 300)
-                    ),
-                }
-            }
-            Err(ureq::Error::Transport(e))
-                if with_tools
-                    && !broke_off
-                    && !late_sent
-                    && (answered || (hard_deadline && start.elapsed() >= tool_limit))
-                    && (!hard_deadline || (!closing && start.elapsed() < limit)) =>
-            {
-                crate::warn!("{key}: an API request broke off ({e}); asking for the verdict");
-                retry("transport_interrupted");
-                broke_off = true;
-                if !closing {
-                    closing = true;
-                    t.msgs.push(json!({"role": "user", "content": if en {
-                        "Time is up. Reply now with the JSON verdict, based on what you have seen; if files you did not see could change it, say so in unable_reason."
-                    } else {
-                        "时间到了。请根据已经看到的内容，现在只回复 JSON 结论；没看到的文件如果可能影响结论，在 unable_reason 里说明。"
-                    }}));
-                }
-                // Only the primary review gets extra time past the limit.
-                late_sent = false;
-                continue;
-            }
-            Err(e) => bail!("cannot reach the API: {e}"),
+                e => bail!("cannot reach the API: {e}"),
+            },
+            Err(PostError::Other(msg)) => bail!("{msg}"),
         };
         // a server that cuts a long prompt silently (Ollama) still counts what it kept
         if let Some(n) = res["usage"]["prompt_tokens"].as_u64() {
@@ -2907,7 +3007,10 @@ impl Api {
                     return Ok(None);
                 }
                 Err(e) => {
-                    if crate::util::stop_requested(&pr.tracking_key()) || outcomes.is_empty() {
+                    if crate::util::stop_requested(&pr.tracking_key())
+                        || outcomes.is_empty()
+                        || fatal_batch_error(&e)
+                    {
                         return Err(e);
                     }
                     crate::warn!(
@@ -2947,6 +3050,14 @@ impl Api {
             en,
         )))
     }
+}
+
+fn fatal_batch_error(err: &anyhow::Error) -> bool {
+    if err.is::<super::TransientService>() || err.is::<NativeProtocolError>() {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.starts_with("the API returned HTTP 401:") || msg.starts_with("the API returned HTTP 403:")
 }
 
 impl Engine for Api {
@@ -3164,7 +3275,7 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(err, ureq::Error::Transport(_)));
+        assert!(matches!(err, PostError::Http(e) if matches!(*e, ureq::Error::Transport(_))));
         let waited: Duration = CONNECT_RETRIES.iter().sum();
         // Windows takes about 2 s to report a refused connection on its own
         assert!(t.elapsed() >= waited && t.elapsed() < waited + Duration::from_secs(15));
@@ -5655,7 +5766,7 @@ approve_recommended: {} unable: {:?}",
     }
 
     #[test]
-    fn a_long_rate_limit_or_used_up_quota_is_returned_with_its_message() {
+    fn a_long_rate_limit_preserves_only_reset_metadata() {
         for text in [
             "upstream account active session limit reached; retry in 319s",
             "You've reached your 5-hour usage limit",
@@ -5668,12 +5779,27 @@ approve_recommended: {} unable: {:?}",
                 true,
             )
             .unwrap_err();
-            let ureq::Error::Status(429, res) = err else {
+            let PostError::RateLimited { retry_at } = err else {
                 panic!("{err}")
             };
-            assert_eq!(res.into_string().unwrap(), text);
+            if text.contains("retry in") {
+                assert!(retry_at.is_some());
+            } else {
+                assert!(retry_at.is_none());
+            }
             assert_eq!(bodies(&f).len(), 1);
         }
+    }
+
+    #[test]
+    fn rate_limit_reset_accepts_seconds_dates_and_body_hints() {
+        let now = crate::util::now();
+        let at = rate_limit_at(Some("300"), "provider details").unwrap();
+        assert!(at >= now + 299. && at <= now + 301.);
+        let at = rate_limit_at(Some("Wed, 21 Oct 2015 07:28:00 GMT"), "provider details").unwrap();
+        assert_eq!(at, 1_445_412_480.);
+        let at = rate_limit_at(None, "retry in 5 minutes").unwrap();
+        assert!(at >= now + 299. && at <= now + 301.);
     }
 
     #[test]
@@ -5921,5 +6047,77 @@ approve_recommended: {} unable: {:?}",
             o.verdict.unable_reason
         );
         assert!(!o.unseen.is_empty());
+    }
+
+    #[test]
+    fn retry_after_header_parses_http_dates_and_rejects_non_finite() {
+        let now = 1_700_000_000.0;
+        assert_eq!(retry_after_header(Some("7"), now), Some((7, now + 7.0)));
+        assert_eq!(retry_after_header(Some("0"), now), Some((0, now)));
+        assert_eq!(retry_after_header(Some("NaN"), now), None);
+        assert_eq!(retry_after_header(Some("inf"), now), None);
+        let future = chrono::DateTime::from_timestamp(now as i64 + 12, 0)
+            .unwrap()
+            .to_rfc2822();
+        let (wait, at) = retry_after_header(Some(&future), now).unwrap();
+        assert_eq!((wait, at), (12, now + 12.0));
+        let past = chrono::DateTime::from_timestamp(now as i64 - 10, 0)
+            .unwrap()
+            .to_rfc2822();
+        assert_eq!(retry_after_header(Some(&past), now), Some((0, now - 10.0)));
+    }
+
+    #[test]
+    fn batch_propagates_rate_limit_auth_and_native_protocol_errors() {
+        let mut diff = String::new();
+        for i in 0..8 {
+            diff.push_str(&diff_of(&format!("migrations/m{i:02}.sql"), 1600));
+        }
+        for i in 0..8 {
+            diff.push_str(&diff_of(
+                &format!("crates/persistence/src/p{i:02}.rs"),
+                1600,
+            ));
+        }
+        for i in 0..8 {
+            diff.push_str(&diff_of(&format!("crates/api/src/a{i:02}.rs"), 1600));
+        }
+        let (_d, wt, ctx) = setup(&diff);
+        let files = super::super::coverage::load(&ctx).unwrap();
+        let native_body = json!({"error":{"message":
+            "antigravity account pool is restricted to native AGY harness protocols (/v1beta and /v1internal:*)"
+        }}).to_string();
+        for (status, body, is_transient, is_native) in [
+            (429, "quota exhausted".to_string(), true, false),
+            (401, "unauthorized".to_string(), false, false),
+            (403, "forbidden".to_string(), false, false),
+            (400, native_body, false, true),
+        ] {
+            let f = fake::serve(vec![
+                (ROUTE, 200, reply(&verdict(true))),
+                (ROUTE, status, body),
+            ]);
+            let err = Api::try_batched(
+                &config(&f.url, 512),
+                &pr("alice"),
+                &wt,
+                &ctx,
+                "",
+                "GitHub",
+                Instant::now(),
+                &files,
+            )
+            .err()
+            .expect("fatal batch error must propagate");
+            assert_eq!(
+                err.is::<super::super::TransientService>(),
+                is_transient,
+                "{err}"
+            );
+            assert_eq!(err.is::<NativeProtocolError>(), is_native, "{err}");
+            if status == 401 || status == 403 {
+                assert!(err.to_string().contains(&format!("HTTP {status}")), "{err}");
+            }
+        }
     }
 }

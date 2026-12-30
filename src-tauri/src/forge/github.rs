@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::github_auth::{Hosts, Session, SIGNIN_REQUIRED};
-use super::http::{basic, enc, fetch_avatar_data_url, valid_avatar_login};
+use super::http::{basic, enc, fetch_avatar_data_url, origin_of, valid_avatar_login};
 use super::registry::Builtin;
 use super::{commentable_lines, DiffLines, Forge, Pr, PrStatus, Rejection, Remote, ReviewReceipt};
 use crate::plugins::form::{f, p, Plugin, L};
@@ -183,12 +183,26 @@ impl Gh {
 
     /// What this account's `Gh`s share in this process (kept responses, the pause, the review requests).
     fn shared(&self) -> Arc<Shared> {
-        type ByAccount = HashMap<(String, String), Arc<Shared>>; // (account, API address)
+        use sha2::{Digest, Sha256};
+        let token_hash: [u8; 32] = match &self.pat {
+            Some(pat) => {
+                let mut h = Sha256::new();
+                h.update(b"pat\0");
+                h.update(pat.as_bytes());
+                h.finalize().into()
+            }
+            None => self.session.token_hash(),
+        };
+        type ByAccount = HashMap<(String, String, [u8; 32]), Arc<Shared>>; // (account, API address, token hash)
         static ALL: OnceLock<Mutex<ByAccount>> = OnceLock::new();
         ALL.get_or_init(Default::default)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry((self.session.account.clone(), self.hosts().api.clone()))
+            .entry((
+                self.session.account.clone(),
+                self.hosts().api.clone(),
+                token_hash,
+            ))
             .or_default()
             .clone()
     }
@@ -222,7 +236,8 @@ impl Gh {
         }
         for attempt in 0..2 {
             let token = self.token().map_err(|e| refused(format!("{e:#}")))?;
-            let mut req = ureq::request(method, url)
+            let mut req = crate::http_client::direct_agent()
+                .request(method, url)
                 .timeout(Duration::from_secs(120))
                 .set("Accept", "application/vnd.github+json")
                 .set("X-GitHub-Api-Version", "2022-11-28")
@@ -236,6 +251,13 @@ impl Gh {
                 None => req.call(),
             };
             match r {
+                Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
+                    return Err(refused(format!(
+                        "{method} {}: unexpected redirect (HTTP {})",
+                        path_of(url),
+                        resp.status()
+                    )));
+                }
                 Ok(resp) => {
                     shared.paused.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
                     return Ok(resp);
@@ -255,11 +277,12 @@ impl Gh {
                         header("X-RateLimit-Reset"),
                     );
                     let text = resp.into_string().unwrap_or_default();
+                    let safe_text = redact_token(&text, &token);
                     if method == "POST" && url.ends_with("/reviews") && code == 422 {
                         return Err(anyhow!(review_rejection(&text)).context(format!(
                             "POST {}: HTTP 422: {}",
                             path_of(url),
-                            crate::util::truncate(text.trim(), 300)
+                            crate::util::truncate(safe_text.trim(), 300)
                         )));
                     }
                     if code == 429 || (code == 403 && text.to_lowercase().contains("rate limit")) {
@@ -281,7 +304,7 @@ impl Gh {
                             "{RATE_LIMITED}: paused until {} ({method} {}: HTTP {code}: {})",
                             crate::util::clock(at + secs),
                             path_of(url),
-                            crate::util::truncate(said.trim(), 160)
+                            crate::util::truncate(redact_token(&said, &token).trim(), 160)
                         )));
                     }
                     let hint = if text.contains("OAuth App access restrictions") {
@@ -294,7 +317,7 @@ impl Gh {
                     let message = format!(
                         "{method} {}: HTTP {code}: {}{hint}",
                         path_of(url),
-                        crate::util::truncate(text.trim(), 300)
+                        crate::util::truncate(safe_text.trim(), 300)
                     );
                     return Err(if matches!(code, 400 | 403 | 404 | 409 | 413) {
                         refused(message)
@@ -302,7 +325,11 @@ impl Gh {
                         anyhow!(message)
                     });
                 }
-                Err(e) => bail!("{method} {}: {e}", path_of(url)),
+                Err(e) => bail!(
+                    "{method} {}: {}",
+                    path_of(url),
+                    redact_token(&e.to_string(), &token)
+                ),
             }
         }
         unreachable!()
@@ -392,6 +419,11 @@ impl Gh {
                 break; // 5000 items: far beyond anything a review needs; never loop forever on a bad Link
             }
             let p = self.page(&url)?;
+            if let Some(ref link) = p.link {
+                if !same_api_origin(link, &self.hosts().api) {
+                    bail!("unexpected GitHub pagination URL outside API origin");
+                }
+            }
             next = p.link;
             let list = match key {
                 Some(k) => p.v[k].clone(),
@@ -479,10 +511,47 @@ impl Gh {
 }
 
 /// The path of an API URL, for error messages.
-fn path_of(url: &str) -> &str {
+pub(super) fn path_of(url: &str) -> &str {
     url.split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
         .unwrap_or(url)
+}
+
+fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_string();
+    }
+    let encoded = enc(token);
+    text.replace(&encoded, "***").replace(token, "***")
+}
+
+/// Ensure pagination links stay on the same scheme, host, port, and API path prefix.
+fn same_api_origin(next: &str, api: &str) -> bool {
+    let Some(next_origin) = origin_of(next) else {
+        return false;
+    };
+    let Some(api_origin) = origin_of(api) else {
+        return false;
+    };
+    if next_origin != api_origin {
+        return false;
+    }
+    let api_prefix = api
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p))
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if api_prefix.is_empty() {
+        return true;
+    }
+    let next_path = next
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p))
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    next_path == api_prefix || next_path.starts_with(&format!("{api_prefix}/"))
 }
 
 /// The `rel="next"` target of a `Link` header.
@@ -705,9 +774,17 @@ impl Forge for Gh {
     }
 
     fn discussion(&self, pr: &Pr) -> Result<String> {
-        let mut parts = vec![];
+        let mut parts: Vec<(f64, String)> = vec![];
         let base = format!("repos/{}", pr.repo);
         let cut = |v: &Value, n: usize| crate::util::truncate(v["body"].as_str().unwrap_or(""), n);
+        let stamp = |v: &Value, k1: &str, k2: &str| {
+            epoch(
+                v[k1]
+                    .as_str()
+                    .or_else(|| v[k2].as_str())
+                    .unwrap_or_default(),
+            )
+        };
         for c in self.get_all(
             &format!("{base}/issues/{}/comments?per_page=100", pr.number),
             None,
@@ -715,10 +792,13 @@ impl Forge for Gh {
             if super::is_progress(c["body"].as_str().unwrap_or_default()) {
                 continue;
             }
-            parts.push(format!(
-                "[comment] {}: {}",
-                c["user"]["login"].as_str().unwrap_or(""),
-                cut(&c, 600)
+            parts.push((
+                stamp(&c, "created_at", "updated_at"),
+                format!(
+                    "[comment] {}: {}",
+                    c["user"]["login"].as_str().unwrap_or(""),
+                    cut(&c, 600)
+                ),
             ));
         }
         for r in self.get_all(
@@ -726,11 +806,14 @@ impl Forge for Gh {
             None,
         )? {
             if !r["body"].as_str().unwrap_or("").is_empty() {
-                parts.push(format!(
-                    "[review {}] {}: {}",
-                    r["state"].as_str().unwrap_or(""),
-                    r["user"]["login"].as_str().unwrap_or(""),
-                    cut(&r, 600)
+                parts.push((
+                    stamp(&r, "submitted_at", "created_at"),
+                    format!(
+                        "[review {}] {}: {}",
+                        r["state"].as_str().unwrap_or(""),
+                        r["user"]["login"].as_str().unwrap_or(""),
+                        cut(&r, 600)
+                    ),
                 ));
             }
         }
@@ -738,25 +821,30 @@ impl Forge for Gh {
             &format!("{base}/pulls/{}/comments?per_page=100", pr.number),
             None,
         )? {
-            parts.push(format!(
-                "[inline id={} reply_to={}] {} {}:{}: {}",
-                c["id"],
-                c["in_reply_to_id"],
-                c["user"]["login"].as_str().unwrap_or(""),
-                c["path"].as_str().unwrap_or(""),
-                c["line"],
-                cut(
-                    &c,
-                    if c["in_reply_to_id"].is_number() {
-                        900
-                    } else {
-                        300
-                    }
-                )
+            parts.push((
+                stamp(&c, "created_at", "updated_at"),
+                format!(
+                    "[inline id={} reply_to={}] {} {}:{}: {}",
+                    c["id"],
+                    c["in_reply_to_id"],
+                    c["user"]["login"].as_str().unwrap_or(""),
+                    c["path"].as_str().unwrap_or(""),
+                    c["line"],
+                    cut(
+                        &c,
+                        if c["in_reply_to_id"].is_number() {
+                            900
+                        } else {
+                            300
+                        }
+                    )
+                ),
             ));
         }
+        parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let lines: Vec<String> = parts.into_iter().map(|(_, line)| line).collect();
         Ok(crate::util::keep_last(
-            &parts.join("\n"),
+            &lines.join("\n"),
             super::DISCUSSION_CHARS,
         ))
     }
@@ -1575,5 +1663,81 @@ mod tests {
         acc.settings
             .insert("client_id".into(), toml::Value::String(" Iv1.corp ".into()));
         assert_eq!(client_id(&acc), "Iv1.corp");
+    }
+
+    #[test]
+    fn rejects_cross_origin_next_links_and_redacts_echoed_tokens() {
+        assert!(same_api_origin(
+            "https://git.corp.example/api/v3/repos/o/r/issues?page=2",
+            "https://git.corp.example/api/v3"
+        ));
+        assert!(!same_api_origin(
+            "https://evil.example/api/v3/repos/o/r?page=2",
+            "https://git.corp.example/api/v3"
+        ));
+        assert!(!same_api_origin(
+            "https://git.corp.example/api/v3evil/x?page=2",
+            "https://git.corp.example/api/v3"
+        ));
+        let f = fake::serve_with(vec![
+            (
+                "GET /repos/o/r/issues/3/comments?per_page=100",
+                200,
+                "[]".into(),
+                vec![("Link", "<https://evil.example/steal?page=2>; rel=\"next\"")],
+            ),
+            (
+                "GET /repos/o/r/pulls/3",
+                500,
+                "echoed ghp_secret123".into(),
+                vec![],
+            ),
+        ]);
+        crate::secrets::use_fake();
+        let g = Gh {
+            session: std::sync::Arc::new(Session::new("sec1", Hosts::at(&f.url), "cid")),
+            pat: Some("ghp_secret123".into()),
+        };
+        assert!(g
+            .get_all("repos/o/r/issues/3/comments?per_page=100", None)
+            .is_err());
+        let err = g.fetch_pr("o/r", 3).unwrap_err().to_string();
+        assert!(!err.contains("ghp_secret123"), "{err}");
+
+        let g2 = Gh {
+            session: std::sync::Arc::new(Session::new("sec1", Hosts::at(&f.url), "cid")),
+            pat: Some("ghp_other456".into()),
+        };
+        assert!(!std::sync::Arc::ptr_eq(&g.shared(), &g2.shared()));
+    }
+
+    #[test]
+    fn discussion_sorts_entries_chronologically_before_truncating() {
+        let f = fake::serve(vec![
+            (
+                "GET /repos/o/r/issues/3/comments",
+                200,
+                json!([{"created_at": "2026-01-03T00:00:00Z", "user": {"login": "c"}, "body": "newest"}])
+                    .to_string(),
+            ),
+            (
+                "GET /repos/o/r/pulls/3/reviews",
+                200,
+                json!([{"submitted_at": "2026-01-02T00:00:00Z", "state": "COMMENTED", "user": {"login": "b"}, "body": "middle"}])
+                    .to_string(),
+            ),
+            (
+                "GET /repos/o/r/pulls/3/comments",
+                200,
+                json!([{"id": 1, "created_at": "2026-01-01T00:00:00Z", "user": {"login": "a"}, "path": "x.rs", "line": 1, "body": "oldest"}])
+                    .to_string(),
+            ),
+        ]);
+        let g = gh(&f, "chrono");
+        let text = g.discussion(&pr()).unwrap();
+        let i_old = text.find("oldest").unwrap();
+        let i_mid = text.find("middle").unwrap();
+        let i_new = text.find("newest").unwrap();
+        assert!(i_old < i_mid && i_mid < i_new, "{text}");
     }
 }

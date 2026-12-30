@@ -16,7 +16,10 @@ export function FindingFeedback({ value, title }: { value: FeedbackView; title: 
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => { setView(value); }, [value.event, value.similar_prs]);
+  useEffect(() => { setView(value); }, [
+    value.event, value.similar_prs, value.regression, value.eligible,
+    value.label, value.evidence, value.guidance, value.expires,
+  ]);
   const change = async (action: string) => {
     setBusy(true);
     try {

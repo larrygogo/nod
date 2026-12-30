@@ -45,7 +45,6 @@ Rate verified consequences. Timing, concurrency, timeouts, retries and interrupt
 
 ## Output
 
-- `summary`: one or two sentences in English. State what changed and what you verified even when no issues remain.
 - `summary`: a one or two sentence verdict in English. When you found nothing, do not just say so: say what the change does and which points you checked (for example "switches to the table's own vertical scroll; checked that the table library takes a CSS string height and that merged cells still work"), so the reader knows what was verified.
 - `findings`: one item per issue. `path` is relative to the repository root; `line` is the line number in the changed file, preferably inside a diff hunk (an added or context line); attribute by causality even outside the diff. Cite the causal change, file, location, trigger and impact in the body. `title` is a one-line conclusion; `body` explains "What happens" and "Suggestion" in plain English, citing concrete functions, lines and call chains. `introduced_by_pr` is true for an issue the PR introduced and false for a pre-existing one; write it on every item.
 - `approve_recommended`: true only for a complete review with no PR-introduced high or medium finding.

@@ -47,40 +47,53 @@ impl FeishuClient {
         }
     }
 
-    fn agent() -> ureq::Agent {
-        ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .build()
+    fn redact(&self, text: &str, token: Option<&str>) -> String {
+        let mut out = text.to_string();
+        if !self.app_secret.is_empty() {
+            let enc = crate::forge::http::enc(&self.app_secret);
+            out = out.replace(&enc, "***").replace(&self.app_secret, "***");
+        }
+        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            let enc = crate::forge::http::enc(tok);
+            out = out.replace(&enc, "***").replace(tok, "***");
+        }
+        out
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>, auth: bool) -> Result<Value> {
         let url = format!("{}/open-apis{path}", self.domain);
-        let mut req = Self::agent()
+        let tok = if auth { Some(self.token()?) } else { None };
+        let mut req = crate::http_client::agent()
             .request(method, &url)
+            .timeout(Duration::from_secs(30))
             .set("Content-Type", "application/json; charset=utf-8");
-        if auth {
-            req = req.set("Authorization", &format!("Bearer {}", self.token()?));
+        if let Some(ref t) = tok {
+            req = req.set("Authorization", &format!("Bearer {t}"));
         }
         let resp = match body {
             Some(b) => req.send_json(b),
             None => req.call(),
         };
+        let label = path.split('?').next().unwrap_or(path);
         let v: Value = match resp {
             Ok(r) => r.into_json()?,
-            Err(ureq::Error::Status(_, r)) => r
+            Err(ureq::Error::Status(code, r)) => r
                 .into_json()
-                .unwrap_or(json!({"code": -1, "msg": "http error"})),
-            Err(e) => bail!("{method} {}: {e}", path.split('?').next().unwrap_or(path)),
+                .unwrap_or_else(|_| json!({"code": code, "msg": "http error"})),
+            Err(e) => bail!(
+                "{method} {label}: {}",
+                self.redact(&e.to_string(), tok.as_deref())
+            ),
         };
         if method == "PATCH" && v["code"].as_i64() == Some(230031) {
             return Err(ExpiredCard.into());
         }
         if v["code"].as_i64().unwrap_or(0) != 0 {
+            let msg = self.redact(v["msg"].as_str().unwrap_or(""), tok.as_deref());
             bail!(
-                "{method} {}: code={} {}",
-                path.split('?').next().unwrap_or(path),
+                "{method} {label}: code={} {}",
                 v["code"],
-                v["msg"].as_str().unwrap_or("")
+                truncate(&msg, 200)
             );
         }
         Ok(v)
@@ -112,7 +125,10 @@ impl FeishuClient {
             .ok_or_else(|| anyhow!("bad recipient {recipient:?}"))?;
         let d = self.call(
             "POST",
-            &format!("/im/v1/messages?receive_id_type={rtype}"),
+            &format!(
+                "/im/v1/messages?receive_id_type={}",
+                crate::forge::http::enc(rtype)
+            ),
             Some(
                 json!({"receive_id": rid, "msg_type": "interactive", "content": card.to_string()}),
             ),
@@ -127,7 +143,7 @@ impl FeishuClient {
     pub fn update_card(&self, message_id: &str, card: &Value) -> Result<()> {
         self.call(
             "PATCH",
-            &format!("/im/v1/messages/{message_id}"),
+            &format!("/im/v1/messages/{}", crate::forge::http::enc(message_id)),
             Some(json!({"content": card.to_string()})),
             true,
         )?;
@@ -1111,5 +1127,44 @@ mod tests {
         let n = FeishuNotifier::new(&cfg, "me");
         assert!(n.may_act(&ids("om_1", "oc_1", "ou_me"), &e));
         assert!(!n.may_act(&ids("om_1", "oc_1", "ou_other"), &e));
+    }
+
+    #[test]
+    fn encodes_message_ids_and_redacts_secrets_in_errors() {
+        let srv = crate::forge::http::fake::serve(vec![
+            (
+                "POST /open-apis/auth/v3/tenant_access_token/internal",
+                200,
+                json!({"code": 0, "tenant_access_token": "tok-secret", "expire": 7200}).to_string(),
+            ),
+            (
+                "PATCH /open-apis/im/v1/messages/om%2F1%3Fx%3D2",
+                400,
+                json!({"code": 99, "msg": "bad tok-secret and app-secret"}).to_string(),
+            ),
+            (
+                "POST /open-apis/im/v1/messages",
+                200,
+                json!({"code": 0, "data": {"message_id": "m1", "chat_id": "c1"}}).to_string(),
+            ),
+        ]);
+        let client = FeishuClient::new("cli_a", "app-secret", &srv.url);
+        let err = client
+            .update_card("om/1?x=2", &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("tok-secret") && !err.contains("app-secret"),
+            "{err}"
+        );
+        client.send_card("open_id:ou_1", &json!({})).unwrap();
+        assert!(srv
+            .seen
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .path
+            .ends_with("receive_id_type=open_id"));
     }
 }

@@ -35,8 +35,18 @@ impl Finding {
                 self.found_by.push(name);
             }
         }
+        let status_rank = |s: &str| match s {
+            "partially_fixed" | "disputed" => 2,
+            "still_open" => 1,
+            _ => 0,
+        };
         if self.issue_id.is_empty() && !other.issue_id.is_empty() {
             self.issue_id.clone_from(&other.issue_id);
+            self.status.clone_from(&other.status);
+        } else if !self.issue_id.is_empty()
+            && self.issue_id == other.issue_id
+            && status_rank(&other.status) > status_rank(&self.status)
+        {
             self.status.clone_from(&other.status);
         }
         !self.introduced_by_pr && super::blocks_approval(&other)
@@ -293,5 +303,17 @@ mod tests {
         v.findings = old.to_vec();
         v.findings[0].verification.clear();
         assert!(reconcile(&mut v, &[], false, false).is_err());
+    }
+
+    #[test]
+    fn merge_duplicate_preserves_followup_status_over_still_open() {
+        let mut winner = finding("high", true, 1);
+        winner.issue_id = "same-id".into();
+        winner.status = "still_open".into();
+        let mut loser = finding("medium", true, 1);
+        loser.issue_id = "same-id".into();
+        loser.status = "partially_fixed".into();
+        let _ = winner.merge_duplicate(loser);
+        assert_eq!(winner.status, "partially_fixed");
     }
 }

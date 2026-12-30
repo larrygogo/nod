@@ -51,7 +51,7 @@ export function daily(rows: Row[], days: number, now = Date.now() / 1000) {
       out[i].timed++;
       out[i].seconds += x.duration_s;
     }
-    if (x.event === "APPROVE" && !x.withdrawn) out[i].approved++;
+    if (x.event === "APPROVE" && !x.direct && !x.withdrawn) out[i].approved++;
     else if (x.event === "COMMENT") out[i].commented++;
   }
   return out;
@@ -106,10 +106,10 @@ function countedRows(all: Row[], since: Since): CountedRow[] {
 
 /** A row's failures: one per failed round (per engine that ran); a record from before failed rounds were kept has
  *  only its failed status, counted once for its engine's default model. */
-function failuresOf(r: CountedRow): { engine: string; model: string; error: string; at: number }[] {
+function failuresOf(r: CountedRow): { engine: string; model: string; error: string; at: number; tries: number }[] {
   const rounds = r.rounds.filter((x) => x.error && x.engine);
-  if (rounds.length > 0) return rounds.map((x) => ({ engine: x.engine, model: x.model ?? "", error: x.error ?? "", at: x.at }));
-  return r.legacyFailure && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at }] : [];
+  if (rounds.length > 0) return rounds.map((x) => ({ engine: x.engine, model: x.model ?? "", error: x.error ?? "", at: x.at, tries: x.tries || 1 }));
+  return r.legacyFailure && r.engine ? [{ engine: r.engine, model: "", error: r.error ?? "", at: r.at, tries: 1 }] : [];
 }
 
 /** What kind of trouble a failure was, in words a user acts on. A short, fixed list: the messages themselves vary
@@ -182,12 +182,12 @@ export function failureReasons(all: Row[], engine: string, model?: string, since
       const cause = failureCause(text);
       let g = groups.get(cause);
       if (!g) groups.set(cause, (g = { count: 0, last: -Infinity, latest: "", texts: new Map(), prs: new Map() }));
-      g.count++;
+      g.count += f.tries;
       if (f.at >= g.last) { g.last = f.at; g.latest = text; }
       const k = failureKind(text);
       const x = g.texts.get(k);
-      if (!x) g.texts.set(k, { text, count: 1, last: f.at });
-      else { x.count++; if (f.at >= x.last) { x.last = f.at; x.text = text; } }
+      if (!x) g.texts.set(k, { text, count: f.tries, last: f.at });
+      else { x.count += f.tries; if (f.at >= x.last) { x.last = f.at; x.text = text; } }
       const id = `${r.account}/${r.key}`;
       const pr = g.prs.get(id);
       if (!pr) g.prs.set(id, { account: r.account, key: r.key, title: r.title, at: f.at });
@@ -233,11 +233,11 @@ export function engineMetrics(all: Row[], since: Since = 0, byModel = false): En
     const prKey = `${r.account}/${r.key}`;
     for (const f of failuresOf(r)) {
       const m = get(f.engine, f.model);
-      m.failed++;
+      m.failed += f.tries;
       m.prSet.add(prKey);
     }
-    // Chronological AI-reviewed rounds (skip bare human direct-approve entries with no AI review content).
-    const aiRounds = [...r.rounds].reverse().filter((x) => (x.has_summary || x.summary || x.findings.length > 0) && (x.engine || r.engine));
+    // Chronological AI-reviewed rounds (skip bare human direct-approve entries, unposted rounds, and failed rounds).
+    const aiRounds = [...r.rounds].reverse().filter((x) => !!x.event && !x.error && (x.has_summary || x.summary || x.findings.length > 0) && (x.engine || r.engine));
     for (let i = 0; i < aiRounds.length; i++) {
       const x = aiRounds[i];
       const eid = x.engine || r.engine;

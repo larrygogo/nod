@@ -381,7 +381,7 @@ function EngineComparison() {
               const own = prefs.resets[k] ?? 0;
               return <Fragment key={k}>
                 <EngineRow m={x} label={modelName(x.engine, x.model ?? "")} since={own > since ? own : 0} withTokens={withTokens}
-                  onClick={() => go("reviews", `__engine:${m.engine}`)} whyOpen={why === k} onWhy={() => setWhy((w) => (w === k ? null : k))} />
+                  onClick={() => go("reviews", `__model:${m.engine}\n${x.model ?? ""}`)} whyOpen={why === k} onWhy={() => setWhy((w) => (w === k ? null : k))} />
                 {reasons(k, x.model ?? "")}
               </Fragment>;
             })}

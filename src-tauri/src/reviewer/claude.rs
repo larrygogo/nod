@@ -140,17 +140,26 @@ impl Engine for Claude {
             engine: "claude".into(),
             ..Default::default()
         };
-        let u = &res["usage"];
-        let fresh = u["input_tokens"].as_u64().unwrap_or(0)
-            + u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-        if let Some(read) = u["cache_read_input_tokens"].as_u64() {
-            v.meta.input_tokens = Some(fresh + read);
-            v.meta.cached_tokens = Some(read);
-            v.meta.output_tokens = u["output_tokens"].as_u64();
-        }
+        apply_usage(&mut v.meta, &res["usage"]);
         input.verify_for(cfg, &mut v)?;
         Ok(v)
     }
+}
+
+fn apply_usage(meta: &mut Meta, u: &Value) {
+    let input = u["input_tokens"].as_u64();
+    let created = u["cache_creation_input_tokens"].as_u64();
+    let read = u["cache_read_input_tokens"].as_u64();
+    if input.is_some() || created.is_some() || read.is_some() {
+        meta.input_tokens = Some(
+            input
+                .unwrap_or(0)
+                .saturating_add(created.unwrap_or(0))
+                .saturating_add(read.unwrap_or(0)),
+        );
+    }
+    meta.cached_tokens = read;
+    meta.output_tokens = u["output_tokens"].as_u64();
 }
 
 /// Why Claude Code gave up, from its `--output-format json` result. A failure with a message has it in `result` (kept
@@ -304,5 +313,47 @@ mod tests {
             super::super::classify(&text, 1_000_000.0),
             super::super::Trouble::Quota { until: Some(_) }
         ));
+    }
+
+    #[test]
+    fn usage_is_recorded_without_cache_read_tokens() {
+        let mut meta = Meta::default();
+        apply_usage(
+            &mut meta,
+            &json!({"input_tokens": 120, "output_tokens": 35}),
+        );
+        assert_eq!(meta.input_tokens, Some(120));
+        assert_eq!(meta.cached_tokens, None);
+        assert_eq!(meta.output_tokens, Some(35));
+
+        let mut meta = Meta::default();
+        apply_usage(
+            &mut meta,
+            &json!({"input_tokens": 10, "cache_creation_input_tokens": 40, "output_tokens": 5}),
+        );
+        assert_eq!(meta.input_tokens, Some(50));
+        assert_eq!(meta.cached_tokens, None);
+        assert_eq!(meta.output_tokens, Some(5));
+
+        let mut meta = Meta::default();
+        apply_usage(
+            &mut meta,
+            &json!({"input_tokens": 10, "cache_creation_input_tokens": 40, "cache_read_input_tokens": 500, "output_tokens": 25}),
+        );
+        assert_eq!(meta.input_tokens, Some(550));
+        assert_eq!(meta.cached_tokens, Some(500));
+        assert_eq!(meta.output_tokens, Some(25));
+
+        let mut meta = Meta::default();
+        apply_usage(&mut meta, &json!({"output_tokens": 9}));
+        assert_eq!(meta.input_tokens, None);
+        assert_eq!(meta.cached_tokens, None);
+        assert_eq!(meta.output_tokens, Some(9));
+
+        let mut meta = Meta::default();
+        apply_usage(&mut meta, &json!({}));
+        assert_eq!(meta.input_tokens, None);
+        assert_eq!(meta.cached_tokens, None);
+        assert_eq!(meta.output_tokens, None);
     }
 }

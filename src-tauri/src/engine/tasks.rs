@@ -324,7 +324,21 @@ impl Run {
 
     /// What a check looks at, for the window. Only for display: a failed write never stops a review.
     pub(super) fn describe(&self, phase: Phase, name: &str, note: &crate::review::TaskNote) {
-        let Ok(text) = serde_json::to_string(note) else {
+        // Task notes are model-derived and are exposed by the execution view. Keep
+        // this boundary safe even when an upstream JSON check was bypassed by an
+        // escaped value or a future caller constructs a note directly.
+        let note = crate::review::TaskNote {
+            title: safe_note_text(&note.title, 240),
+            focus: safe_note_text(&note.focus, 800),
+            count: note.count,
+            files: note
+                .files
+                .iter()
+                .map(|file| safe_note_text(file, 300))
+                .collect(),
+            result: safe_note_text(&note.result, 800),
+        };
+        let Ok(text) = serde_json::to_string(&note) else {
             return;
         };
         self.note(
@@ -603,7 +617,7 @@ impl Run {
         if let Some((task, input)) = prior {
             // Unreadable comments are an outage, not a change.
             let discussion = discussion.ok_or_else(|| {
-                crate::reviewer::TransientService(crate::i18n::t(
+                crate::reviewer::TransientService::new(crate::i18n::t(
                     &self.lang,
                     "review.discussion_unavailable",
                 ))
@@ -860,6 +874,14 @@ impl Run {
     }
 }
 
+fn safe_note_text(text: &str, max: usize) -> String {
+    if crate::sensitive::detect(text).is_empty() {
+        crate::util::truncate(text.trim(), max)
+    } else {
+        "[redacted]".into()
+    }
+}
+
 /// Missing or inconsistent execution records are a completion failure and
 /// must never fall through to the outage approval rule.
 pub(super) fn block(err: anyhow::Error) -> anyhow::Error {
@@ -1066,5 +1088,22 @@ impl Ticket {
         )?;
         ensure!(written == 1, "task was superseded");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_note_text;
+
+    #[test]
+    fn task_note_text_is_truncated_and_redacted() {
+        assert_eq!(safe_note_text("  focus  ", 20), "focus");
+        let truncated = safe_note_text(&"x".repeat(30), 20);
+        assert!(truncated.starts_with(&"x".repeat(20)));
+        assert!(truncated.len() <= 23);
+        assert_eq!(
+            safe_note_text("sk-abcdefghijklmnopqrstuvwxyz", 200),
+            "[redacted]"
+        );
     }
 }

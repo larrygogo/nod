@@ -215,7 +215,10 @@ impl Session<'_> {
                 },
             );
         }
+        // Route history remains shared so a failed model is not selected by
+        // the other lane. The attempt budget is per lane, however.
         let mut tried = vec![];
+        let mut attempts = [1usize; 2];
         loop {
             let broken = self.fill(plan, &mut slots, started)?;
             if broken.is_empty() {
@@ -225,7 +228,7 @@ impl Session<'_> {
             // tasks to the next route. The other lane keeps its results.
             let moved = broken.iter().find_map(|(i, b)| {
                 let lane = lane_of(&plan.jobs[*i]);
-                self.next_lane(plan, &slots, lane, b.remedy, &tried)
+                self.next_lane(plan, &slots, lane, b.remedy, &tried, attempts[lane])
                     .map(|next| (lane, next, &b.reason))
             });
             if let Some((lane, next, reason)) = moved {
@@ -244,12 +247,15 @@ impl Session<'_> {
                 if let Some(pair) = pair.as_mut() {
                     tried.push(std::mem::replace(&mut pair[lane], next));
                 }
+                attempts[lane] += 1;
                 continue;
             }
             let outage = broken.iter().find(|(_, b)| b.remedy == Remedy::Wait);
             if let Some((i, b)) = outage.filter(|_| self.pass.run.outage_pause().is_some()) {
                 let task = plan.jobs[*i].display(self.en);
-                return Err(reviewer::TransientService(format!("{task} · {}", b.reason)).into());
+                return Err(
+                    reviewer::TransientService::new(format!("{task} · {}", b.reason)).into(),
+                );
             }
             // Nothing more to try in time. Keep what the other tasks found.
             for (i, b) in broken {
@@ -319,6 +325,7 @@ impl Session<'_> {
         lane: usize,
         remedy: Remedy,
         tried: &[Pick],
+        attempts: usize,
     ) -> Option<Pick> {
         if remedy == Remedy::None {
             return None;
@@ -340,7 +347,7 @@ impl Session<'_> {
             }
         }
         // Finished and failed tasks need another attempt on the new route.
-        if again && tried.len() + 1 >= self.pass.cfg.review.max_attempts as usize {
+        if !lane_can_retry(attempts, self.pass.cfg.review.max_attempts, again) {
             return None;
         }
         next_route(self.pass.cfg, &self.order, &pair, lane, tried)
@@ -631,11 +638,23 @@ impl Session<'_> {
                     .findings
                     .iter()
                     .filter(|old| old.subject() == f.subject());
-                f.issue_id = match (same.next(), same.next()) {
-                    (Some(old), None) => old.identity(),
-                    _ => String::new(),
-                };
-                f.status = "new".into();
+                match (same.next(), same.next()) {
+                    (Some(old), None) => {
+                        f.issue_id = old.identity();
+                        f.status = if matches!(
+                            old.status.as_str(),
+                            "still_open" | "partially_fixed" | "disputed"
+                        ) {
+                            old.status.clone()
+                        } else {
+                            "still_open".into()
+                        };
+                    }
+                    _ => {
+                        f.issue_id.clear();
+                        f.status = "new".into();
+                    }
+                }
             }
             // Only the task that was given an issue can close it.
             v.resolved.retain(|r| ids.contains(&r.issue_id));
@@ -660,7 +679,12 @@ impl Session<'_> {
                     ask(limited, failed).map_err(|err| {
                         // Record a wait, so an outage does not use up attempts.
                         if remedy(&err, pass.run.deadline) == Remedy::Wait {
-                            reviewer::TransientService(format!("{err:#}")).into()
+                            err.downcast_ref::<reviewer::TransientService>()
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    reviewer::TransientService::new(format!("{err:#}"))
+                                })
+                                .into()
                         } else {
                             err
                         }
@@ -714,6 +738,10 @@ impl Session<'_> {
     }
 }
 
+fn lane_can_retry(attempts: usize, max_attempts: u32, again: bool) -> bool {
+    !again || attempts < max_attempts as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +790,14 @@ mod tests {
             Some(order[0].clone())
         );
         assert_eq!(next_route(&cfg, &order, &moved, 1, &order[..1]), None);
+    }
+
+    #[test]
+    fn one_lane_retry_does_not_consume_the_other_lane_budget() {
+        // Lane A has already used both allowed attempts. Lane B is still on
+        // its first attempt and must be allowed to switch independently.
+        assert!(!lane_can_retry(2, 2, true));
+        assert!(lane_can_retry(1, 2, true));
     }
 
     #[test]

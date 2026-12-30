@@ -111,6 +111,8 @@ fn needs_countercheck(f: &review::Finding) -> bool {
         .any(|term| text.contains(term))
 }
 
+const VERIFICATION_LIMIT: usize = 2000;
+
 pub(super) fn check_claims(plan: &Plan, v: &mut Verdict, en: bool) {
     if v.partial() {
         return;
@@ -133,7 +135,7 @@ pub(super) fn check_claims(plan: &Plan, v: &mut Verdict, en: bool) {
                 && quote.chars().any(char::is_alphanumeric)
                 && f.verification
                     .chars()
-                    .take(400)
+                    .take(VERIFICATION_LIMIT)
                     .collect::<String>()
                     .contains(quote)
         });
@@ -260,7 +262,7 @@ impl Session<'_> {
             .collect::<Vec<_>>();
         let findings=evidence.into_iter().flat_map(|v|&v.findings).enumerate().map(|(i,f)|json!({
             "id":format!("i{}",i+1),"path":f.path,"line":f.line,"title":truncate(&f.title,240),
-            "severity":f.severity,"verification":truncate(&f.verification,400),"challenge":needs_countercheck(f)
+            "severity":f.severity,"verification":truncate(&f.verification,VERIFICATION_LIMIT),"challenge":needs_countercheck(f)
         })).collect::<Vec<_>>();
         let mut data = json!({"member":"p1","head":pass.pr.head,"title":truncate(&pass.pr.title,300),
             "files":files,"completed":jobs,"evidence":findings,
@@ -327,6 +329,7 @@ impl Session<'_> {
             let mut tried = None;
             let mut errors = vec![];
             let mut outage = true;
+            let mut retry_at: Option<f64> = None;
             for attempt in 0..2 {
                 self.active()?;
                 let Some(pick) = candidate(cfg, &candidates, tried) else {
@@ -358,6 +361,12 @@ impl Session<'_> {
                     Ok(answer) => answer,
                     Err(err) => {
                         outage &= err.is::<reviewer::TransientService>();
+                        if let Some(service) = err.downcast_ref::<reviewer::TransientService>() {
+                            retry_at = match (retry_at, service.retry_at) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        }
                         errors.push(format!("{label} · {err}"));
                         continue;
                     }
@@ -387,7 +396,7 @@ impl Session<'_> {
             let needed = !cases.is_empty()
                 || pass.cfg.review.mode_for(&pass.pr.repo, &pass.engine.me) == ReviewMode::Multi;
             if outage && !errors.is_empty() && needed && pass.run.outage_pause().is_some() {
-                return Err(reviewer::TransientService(errors.join("\n")).into());
+                return Err(reviewer::TransientService::at(errors.join("\n"), retry_at).into());
             }
             // Keep reported usage even if both replies failed validation.
             // Never checkpoint, display or forward either invalid reply.
