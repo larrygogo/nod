@@ -14,6 +14,27 @@ import type {
 } from "./bindings";
 
 export interface Account { id: string; kind: string; url: string; enabled: boolean; token: string; settings?: Record<string, unknown> }
+export interface ReviewProfile {
+  id: string;
+  name: string;
+  description?: string;
+  repos?: string[];
+  mode: "single" | "smart" | "multi";
+  followup?: "off" | "same_targeted" | "other_targeted" | "dual_full";
+  callers?: "off" | "observe" | "on" | "required";
+  deletion_checks?: boolean;
+  smart?: { files: number; changed_lines: number; modules: number };
+  context_lines?: number;
+  engine?: string;
+  preferred_models?: Record<string, { engine: string; model: string }>;
+  timeout_min?: number;
+  max_requests?: number;
+  recheck_timeout_seconds?: number;
+  max_children?: number;
+  parallel_per_pr?: number;
+  max_replans?: number;
+  approve_mode?: "" | "auto" | "never";
+}
 // The configuration is edited as JSON; the Rust side validates it. Only the parts the window touches are typed.
 export interface Config {
   _geminiNative?: string[];
@@ -21,6 +42,8 @@ export interface Config {
   forges?: Account[];
   plugins?: Record<string, Record<string, unknown>>;
   review: Record<string, any> & { debug?: boolean; engines?: string[] | null; per_repo: { repo: string; engine: string }[] };
+  review_profiles?: ReviewProfile[];
+  default_profile?: string;
   scope: { repos: string[]; exclude_repos: string[]; authors?: string[]; exclude_authors?: string[]; team_requests: boolean };
   approve: { mode: string; repos: string[]; authors: string[]; exclude_repos: string[]; exclude_authors: string[]; always?: { repo: string; author: string }[] };
   daemon: { poll_seconds: number; refresh_seconds: number };

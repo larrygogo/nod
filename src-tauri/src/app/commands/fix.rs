@@ -1,6 +1,6 @@
 //! "Fix it" buttons on a failed check: open a terminal running the sign-in command, or the page that explains it.
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::doctor;
 
 /// What a fix button does.
@@ -123,7 +123,7 @@ pub(crate) fn fix_target(action: &str, cfg: &Config) -> Option<Fix> {
 /// Start a fix: one of a fixed set of commands, completed only from the saved configuration (the claude path).
 #[tauri::command]
 pub(crate) fn fix(action: String) -> Result<(), String> {
-    let c = config::load_saved(false).unwrap_or_default();
+    let c = crate::config_store::load_saved(false).unwrap_or_default();
     match fix_target(&action, &c) {
         Some(Fix::Terminal(cmd, env)) => open_terminal(&cmd, &env).map_err(|e| e.to_string()),
         Some(Fix::Url(url)) => {

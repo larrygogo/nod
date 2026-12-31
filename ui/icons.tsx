@@ -2,6 +2,7 @@
 import type { JSX } from "preact";
 import { brandMarks } from "./brands";
 import type { Avatar } from "./bindings";
+import { cx } from "./ui";
 
 const paths: Record<string, JSX.Element> = {
   home: <><path d="M3 10.2a2 2 0 0 1 .7-1.5l7-5.9a2 2 0 0 1 2.6 0l7 5.9a2 2 0 0 1 .7 1.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><path d="M9 21v-7a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7" /></>,
@@ -49,9 +50,9 @@ const paths: Record<string, JSX.Element> = {
   api: <><path d="M12 22v-5" /><path d="M9 8V2M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" /></>,
 };
 
-export function Icon({ name, size = 16 }: { name: keyof typeof paths | string; size?: number }) {
+export function Icon({ name, size = 16, class: cls }: { name: keyof typeof paths | string; size?: number; class?: string }) {
   return (
-    <svg class="icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    <svg data-icon="" class={cx("shrink-0 align-[-0.125em]", cls)} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
       stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       {paths[name] ?? paths.info}
     </svg>
@@ -67,11 +68,11 @@ function BrandMark({ icon, size }: { icon: string; size: number }) {
   const m = brandMarks[icon];
   const color = inkBrands.has(icon) ? "var(--text)" : m.color;
   const glyph = (s: number) => m.img
-    ? <img src={m.img} width={s} height={s} alt="" draggable={false} />
-    : <svg width={s} height={s} viewBox={m.viewBox ?? "0 0 24 24"} fill={color} fill-rule="evenodd" aria-hidden="true"><path d={m.path} /></svg>;
-  if (size < 24) return <span class="brand-mark" style={{ width: size, height: size }}>{glyph(Math.round(size * 0.9))}</span>;
+    ? <img src={m.img} width={s} height={s} alt="" draggable={false} class="block" />
+    : <svg width={s} height={s} viewBox={m.viewBox ?? "0 0 24 24"} fill={color} fill-rule="evenodd" aria-hidden="true" class="block"><path d={m.path} /></svg>;
+  if (size < 24) return <span class="inline-flex items-center justify-center shrink-0" style={{ width: size, height: size }}>{glyph(Math.round(size * 0.9))}</span>;
   return (
-    <span class="tile neutral" style={{ width: size, height: size, borderRadius: Math.round(size * 0.26) }}>
+    <span class="inline-grid place-items-center shrink-0 rounded-[8px] font-bold tracking-[-0.02em] text-text bg-surface-2 inset-ring" style={{ width: size, height: size, borderRadius: Math.round(size * 0.26) }}>
       {glyph(Math.round(size * 0.56))}
     </span>
   );
@@ -111,7 +112,7 @@ export const avatarText = (text: string) => Array.from(text.trim()).slice(0, 2).
 /** An API engine's own picture: the image, or up to two characters on a colour (solid) or in a coloured ring. */
 export function AvatarTile({ avatar, name, size }: { avatar: Avatar; name: string; size: number }) {
   const radius = Math.round(size * (size < 24 ? 0.28 : 0.26));
-  if (avatar.image) return <img class="tile avatar-img" src={avatar.image} alt="" width={size} height={size} style={{ width: size, height: size, borderRadius: radius, objectFit: "cover" }} />;
+  if (avatar.image) return <img class="inline-block shrink-0 rounded-[8px]" src={avatar.image} alt="" width={size} height={size} style={{ width: size, height: size, borderRadius: radius, objectFit: "cover" }} />;
   const text = avatarText(avatar.text || Array.from(name.trim())[0]?.toUpperCase() || "A");
   const paint = avatarPaint(avatar.color ?? "");
   const n = Array.from(text).length;
@@ -120,10 +121,10 @@ export function AvatarTile({ avatar, name, size }: { avatar: Avatar; name: strin
   const style = outline
     ? { width: size, height: size, borderRadius: radius, fontSize, color: inkOf(paint), boxShadow: `inset 0 0 0 ${size < 24 ? 1.25 : 1.5}px ${inkOf(paint)}`, background: "transparent" }
     : { width: size, height: size, borderRadius: radius, fontSize, color: "#fff", background: paint, boxShadow: "none" };
-  return <span class="tile avatar" style={style}>{text}</span>;
+  return <span class="inline-grid place-items-center shrink-0 rounded-[8px] font-bold tracking-[-0.02em] leading-none whitespace-nowrap overflow-hidden" style={style}>{text}</span>;
 }
 
-export function Tile({ icon, size = 32 }: { icon: string; size?: number }) {
+export function Tile({ icon, size = 32, class: cls }: { icon: string; size?: number; class?: string }) {
   if (brandMarks[icon]) return <BrandMark icon={icon} size={size} />;
   // "avatar:<engine>" — an API engine with a picture of its own (see withApis in api.ts)
   const own = icon.startsWith("avatar:") ? engineAvatars.get(icon.slice(7)) : undefined;
@@ -135,14 +136,25 @@ export function Tile({ icon, size = 32 }: { icon: string; size?: number }) {
   // small tiles switch to a solid fill with white ink and a larger letter, like a favicon.
   const small = size < 24;
   // the API engine has no brand: small, a bare plug in its colour, like the brand marks it sits beside
-  if (small && icon === "api") return <span class="brand-mark" style={{ width: size, height: size, color: c }}><Icon name="api" size={Math.round(size * 0.95)} /></span>;
+  if (small && icon === "api") return <span class={cx("inline-flex items-center justify-center shrink-0", cls)} style={{ width: size, height: size, color: c }}><Icon name="api" size={Math.round(size * 0.95)} /></span>;
   // a drawn glyph without a brand (the system notification's bell): small, bare in the text colour — a solid tile
   // of the text colour reads as a white box on the dark theme
-  if (small && (icon === "bell" || icon === "rules")) return <span class="brand-mark" style={{ width: size, height: size, color: "var(--text-2)" }}><Icon name={icon} size={Math.round(size * 0.95)} /></span>;
+  if (small && (icon === "bell" || icon === "rules")) return <span class={cx("inline-flex items-center justify-center shrink-0", cls)} style={{ width: size, height: size, color: "var(--text-2)" }}><Icon name={icon} size={Math.round(size * 0.95)} /></span>;
   const ratio = small ? [0.62, 0.48, 0.36][Math.min(txt.length, 3) - 1] ?? 0.36 : txt.length > 2 ? 0.3 : 0.4;
+  const isNeutral = !letter && (neutral.has(icon) || !brands[icon]);
   const style = { "--c": c, width: size, height: size, fontSize: size * ratio, borderRadius: Math.round(size * (small ? 0.28 : 0.26)) } as unknown as JSX.CSSProperties;
   return (
-    <span class={`tile${!letter && (neutral.has(icon) || !brands[icon]) ? " neutral" : ""}${small ? " sm" : ""}`} style={style}>
+    <span
+      class={cx(
+        "inline-grid place-items-center shrink-0 rounded-[8px] font-bold",
+        small ? "tracking-[-0.04em] shadow-none" : "tracking-[-0.02em]",
+        isNeutral
+          ? (small ? "text-surface bg-text" : "text-text bg-surface-2 inset-ring")
+          : (small ? "text-white bg-[var(--c)]" : "tile-tinted"),
+        cls,
+      )}
+      style={style}
+    >
       {icon === "bell" || icon === "rules" || icon === "api" ? <Icon name={icon} size={size * 0.55} /> : txt}
     </span>
   );

@@ -386,7 +386,7 @@ fn only_acknowledged_api_input_leaves_a_range_receipt() {
         serde_json::from_str::<Value>(&ranges).unwrap(),
         json!([{
             "path":"a.py", "source":"inline", "start":0, "end":patch.len(),
-            "sha256":crate::review_task::digest(&patch),
+            "sha256":crate::util::digest(&patch),
         }])
     );
     assert_eq!(

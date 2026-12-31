@@ -667,7 +667,7 @@ pub static ENTRY: Builtin = Builtin {
     default_host: "gitee.com",
     make: |acc, cfg| {
         std::sync::Arc::new(
-            Gitee::new(&acc.url, &acc.token())
+            Gitee::new(&acc.url, &crate::forge::account_token(acc))
                 .with_scope(&cfg.scope.repos, &cfg.scope.exclude_repos),
         )
     },

@@ -4,7 +4,8 @@ use super::{Engine, Store};
 use crate::config::Config;
 use crate::forge::Pr;
 use crate::review::{Previous, Verdict};
-use crate::review_task::{digest, Read, TaskBudget};
+use crate::review_context::{Read, TaskBudget};
+use crate::util::digest;
 use crate::util::now;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -93,7 +94,7 @@ impl Phase {
 #[derive(Clone)]
 pub(super) struct Run {
     store: Arc<Store>,
-    pub(super) protocols: Arc<crate::review_task::ProtocolFailures>,
+    pub(super) protocols: Arc<crate::review_context::ProtocolFailures>,
     pub id: String,
     generation: i64,
     pub(super) deadline: f64,
@@ -121,7 +122,8 @@ impl Store {
 impl Engine {
     pub(super) fn claim_run(&self, pr: &Pr, from_queue: bool) -> Result<Option<(Run, u32)>> {
         let key = pr.key();
-        let cfg = &self.cfg.review;
+        let repo_cfg = self.cfg.for_repo(&pr.repo, &self.me);
+        let cfg = &repo_cfg.review;
         let started = now();
         let until = started + cfg.timeout_min * 60.;
         let actor = digest(serde_json::to_vec(&(
@@ -916,7 +918,7 @@ impl std::fmt::Debug for Ticket {
 }
 
 impl TaskBudget for Ticket {
-    fn protocols(&self) -> Option<&crate::review_task::ProtocolFailures> {
+    fn protocols(&self) -> Option<&crate::review_context::ProtocolFailures> {
         Some(&self.run.protocols)
     }
 

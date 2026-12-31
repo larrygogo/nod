@@ -81,7 +81,7 @@ fn cached_from(c: &rusqlite::Connection, engine: &str, expected: Option<&str>) -
 pub fn cached(engine: &str) -> Option<Listed> {
     let c = crate::db::open().ok()?;
     let expected = if is_api_engine(engine) {
-        let cfg = crate::db::get(&c, "config").and_then(|t| crate::config::parse(&t).ok())?;
+        let cfg = crate::config_store::load_saved(false).ok()?;
         endpoint_fingerprint(&cfg, engine)
     } else {
         None

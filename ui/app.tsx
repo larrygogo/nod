@@ -7,7 +7,7 @@ import { StoreCtx, stateLabel, statusPillLabel, useStore, useUpdate, type Page, 
 import "./theme";
 import { Icon } from "./icons";
 import { ago, setLang, t, type Key } from "./i18n";
-import { Button, errText } from "./ui";
+import { Button, IconButton, Spinner, StatusDot, cx, errText } from "./ui";
 import { ReviewsPage } from "./pages/reviews";
 import { PluginsPage } from "./pages/plugins";
 import { SettingsPage } from "./pages/settings";
@@ -125,8 +125,8 @@ export function App() {
   const dirty = useMemo(() => cleared.length > 0
     || (!!(loaded && draft) && JSON.stringify(loaded.config) !== JSON.stringify(draft)), [loaded, draft, cleared]);
 
-  if (fatal) return <div class="fatal"><Icon name="alert" /> {fatal}</div>;
-  if (!ov || !loaded || !draft) return <div class="boot"><span class="spinner" /></div>;
+  if (fatal) return <div class="grid place-items-center h-screen text-text-2 gap-2"><Icon name="alert" /> {fatal}</div>;
+  if (!ov || !loaded || !draft) return <div class="grid place-items-center h-screen text-text-2 gap-2"><Spinner /></div>;
 
   const store: Store = {
     ov, loaded, draft, catalog: catalogFull, page, review, refresh, reloadConfig, toast, cleared,
@@ -138,9 +138,9 @@ export function App() {
   if (!ov.configured) {
     return (
       <StoreCtx.Provider value={store}>
-        <div class="frame">
+        <div class="flex flex-col h-screen bg-bg">
           <SetupTitleBar />
-          <div class="frame-body"><Setup /></div>
+          <div class="flex-1 min-h-0 overflow-hidden"><Setup /></div>
         </div>
       </StoreCtx.Provider>
     );
@@ -148,16 +148,22 @@ export function App() {
 
   return (
     <StoreCtx.Provider value={store}>
-      <div class="frame">
+      <div class="flex flex-col h-screen bg-bg">
         <TopBar />
-        <main class="main">
+        <main class="flex-1 min-h-0 overflow-hidden flex flex-col min-w-0">
           {page === "reviews" && <ReviewsPage />}
           {page === "plugins" && <PluginsPage />}
           {page === "settings" && <SettingsPage />}
         </main>
         {dirty && <SaveBar getEditSeq={() => editSeq.current} onReload={reloadConfig} />}
         {toastMsg && (
-          <div class={`toast ${toastMsg.tone}`} role="status">
+          <div
+            role="status"
+            class={cx(
+              "fixed bottom-[72px] right-5 z-[70] max-w-[400px] inline-flex items-center gap-2 px-[14px] py-[9px] rounded-md font-medium shadow-pop animate-rise-toast",
+              toastMsg.tone === "bad" ? "bg-bad text-white" : "bg-text text-surface",
+            )}
+          >
             <Icon name={toastMsg.tone === "bad" ? "alert" : "check-circle"} size={15} />
             <span>{toastMsg.text}</span>
           </div>
@@ -186,17 +192,18 @@ function WindowControls() {
     return () => off?.();
   }, []);
   const w = () => getCurrentWindow();
+  const capBtn = "grid place-items-center w-[42px] h-full p-0 border-0 bg-transparent text-text-2 cursor-default hover:bg-surface-2 hover:text-text active:bg-surface-3";
   return (
-    <div class="tb-controls">
-      <button class="tb-btn" aria-label={t("win.minimize")} title={t("win.minimize")} onClick={() => w().minimize()}>
+    <div class="flex h-full ml-1">
+      <button type="button" class={capBtn} aria-label={t("win.minimize")} title={t("win.minimize")} onClick={() => w().minimize()}>
         <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><path d="M1 5.5h8" /></svg>
       </button>
-      <button class="tb-btn" aria-label={t(max ? "win.restore" : "win.maximize")} title={t(max ? "win.restore" : "win.maximize")} onClick={() => w().toggleMaximize()}>
+      <button type="button" class={capBtn} aria-label={t(max ? "win.restore" : "win.maximize")} title={t(max ? "win.restore" : "win.maximize")} onClick={() => w().toggleMaximize()}>
         {max
           ? <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M2.5 2.5V1h6.5v6.5H7.5" /><rect x="1" y="2.5" width="6.5" height="6.5" rx="0.6" /></svg>
           : <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1" y="1" width="8" height="8" rx="0.6" /></svg>}
       </button>
-      <button class="tb-btn close" aria-label={t("win.close")} title={t("win.close")} onClick={() => w().close()}>
+      <button type="button" class={cx(capBtn, "hover:bg-[#dc2626]! hover:text-white! active:bg-[#b91c1c]! active:text-white!")} aria-label={t("win.close")} title={t("win.close")} onClick={() => w().close()}>
         <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>
       </button>
     </div>
@@ -207,9 +214,12 @@ function WindowControls() {
 function SetupTitleBar() {
   if (!ownTitleBar) return null;
   return (
-    <header class={`topbar setup-tb${isMac ? " mac" : ""}`} data-tauri-drag-region>
-      <div class="tb-setup-side" data-tauri-drag-region />
-      <div class="tb-fill" data-tauri-drag-region />
+    <header
+      class={cx("flex items-center shrink-0 h-9 bg-bg border-b-0 drag-region pl-0", isMac && "pl-[78px]")}
+      data-tauri-drag-region
+    >
+      <div class="w-[296px] h-full bg-pane-list border-r border-border shrink-0 max-[760px]:hidden" data-tauri-drag-region />
+      <div class="flex-1 min-w-4 h-full" data-tauri-drag-region />
       {!isMac && <WindowControls />}
     </header>
   );
@@ -226,22 +236,51 @@ function TopBar() {
   ];
   const drag = ownTitleBar ? true : undefined;
   return (
-    <header class={`topbar${isMac ? " mac" : ""}${!ownTitleBar ? " native" : ""}`} data-tauri-drag-region={drag}>
-      <div class="tb-left" data-tauri-drag-region={drag}>
-        <button class="tb-brand" onClick={() => go("reviews", null as unknown as string)} title="Nod" aria-label="Nod">
-          <img src="./logo.svg" alt="" />
+    <header
+      class={cx(
+        "flex items-center shrink-0 h-[var(--topbar-h)] bg-topbar border-b border-border drag-region pl-3",
+        isMac && "pl-[78px]",
+        !ownTitleBar && "pr-3",
+      )}
+      data-tauri-drag-region={drag}
+    >
+      <div class="flex items-center gap-[6px] min-w-0" data-tauri-drag-region={drag}>
+        <button
+          type="button"
+          class="inline-flex items-center justify-center gap-2 h-[30px] px-[5px] border-0 rounded-sm bg-transparent text-text font-sans font-semibold text-[14px] tracking-[-0.02em] cursor-pointer hover:bg-surface-2"
+          onClick={() => go("reviews", null as unknown as string)}
+          title="Nod"
+          aria-label="Nod"
+        >
+          <img src="./logo.svg" alt="" class="w-[22px] h-[22px] pointer-events-none rounded-[5px]" />
         </button>
       </div>
-      <div class="tb-fill" data-tauri-drag-region={drag} />
-      <div class="tb-right">
+      <div class="flex-1 min-w-4 h-full" data-tauri-drag-region={drag} />
+      <div class={cx("flex items-center gap-[6px] h-full", isMac && "pr-3")}>
         <UpdatePill />
-        <nav class="topnav" aria-label="Main">
-          {items.map(([id, icon, label]) => (
-            <button key={id} class={`nav${page === id ? " active" : ""}`} aria-current={page === id ? "page" : undefined}
-              aria-label={t(label)} title={t(label)} onClick={() => go(id)}>
-              <Icon name={icon} size={15} /><span>{t(label)}</span>
-            </button>
-          ))}
+        <nav class="flex items-center gap-[2px]" aria-label="Main">
+          {items.map(([id, icon, label]) => {
+            const active = page === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                aria-label={t(label)}
+                title={t(label)}
+                onClick={() => go(id)}
+                class={cx(
+                  "relative inline-flex items-center justify-center gap-[6px] w-auto h-8 px-[10px] max-[760px]:px-2 border-0 rounded-sm font-sans text-[13px] cursor-pointer whitespace-nowrap press-sm",
+                  active
+                    ? "bg-accent-bg text-accent-fg font-semibold [&_[data-icon]]:text-accent-fg"
+                    : "bg-transparent text-text-2 font-medium hover:bg-surface-2 hover:text-text [&_[data-icon]]:text-text-3 hover:[&_[data-icon]]:text-text-2",
+                )}
+              >
+                <Icon name={icon} size={15} class="transition-colors duration-120 ease-ui" />
+                <span>{t(label)}</span>
+              </button>
+            );
+          })}
         </nav>
         <StatusPill />
         {ownTitleBar && !isMac && <WindowControls />}
@@ -261,8 +300,15 @@ function UpdatePill() {
   };
   const label = `${t("up.available", { v: u.available })} · ${t("up.restart_hint")}`;
   return (
-    <button class="update-pill" disabled={u.installing} title={label} aria-label={label} onClick={install}>
-      {u.installing ? <span class="spinner" /> : <Icon name="download" size={14} />}
+    <button
+      type="button"
+      disabled={u.installing}
+      title={label}
+      aria-label={label}
+      onClick={install}
+      class="inline-flex items-center gap-[5px] h-7 px-[9px] border border-accent/26 rounded-full bg-accent-bg text-accent-fg font-sans text-[12px] font-medium cursor-pointer whitespace-nowrap press-sm hover:not-disabled:bg-accent/16 disabled:opacity-65 disabled:cursor-default"
+    >
+      {u.installing ? <Spinner size="sm" /> : <Icon name="download" size={14} />}
       <span>{u.installing ? t("up.installing") : `v${u.available}`}</span>
     </button>
   );
@@ -275,13 +321,27 @@ function StatusPill() {
   const paused = s.state === "paused";
   const detail = s.active > 0 ? t("status.active", { n: s.active }) : t("status.last_poll", { t: ago(s.last_poll) });
   const act = paused ? t("btn.resume") : t("btn.pause");
+  const toneCls = s.state === "paused"
+    ? "text-warn bg-warn-bg border-warn/32"
+    : s.state === "error"
+      ? "text-bad bg-bad-bg border-bad/32"
+      : "text-text-2 bg-surface border-border-strong";
   return (
-    <div class={`status-pill ${s.state}`} title={`${stateLabel(s)} · ${detail}`}>
-      <span class="dot" />
-      <span class="status-pill-label">{s.active > 0 ? t("status.active", { n: s.active }) : statusPillLabel(s)}</span>
-      <button class="status-pill-act" title={act} aria-label={act} onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}>
+    <div
+      class={cx("inline-flex items-center h-7 gap-[7px] pl-[10px] pr-[2px] ml-[6px] rounded-full border cursor-default text-[12px] font-medium overflow-hidden", toneCls)}
+      title={`${stateLabel(s)} · ${detail}`}
+    >
+      <StatusDot tone={s.state} ring size="xs" />
+      <span class="whitespace-nowrap tabular-nums max-[760px]:hidden">
+        {s.active > 0 ? t("status.active", { n: s.active }) : statusPillLabel(s)}
+      </span>
+      <IconButton
+        label={act}
+        onClick={async () => { await api.pause(!paused); setTimeout(refresh, 500); }}
+        class={cx("w-6! h-6! rounded-full!", s.state === "paused" && "text-warn!", s.state === "error" && "text-bad!")}
+      >
         <Icon name={paused ? "play" : "pause"} size={13} />
-      </button>
+      </IconButton>
     </div>
   );
 }
@@ -290,10 +350,17 @@ function SaveBar({ getEditSeq, onReload }: { getEditSeq: () => number; onReload:
   const { draft, toast, cleared } = useStore();
   const [err, setErr] = useState<string | null>(null);
   return (
-    <div class="savebar" role="region" aria-label={t("save.dirty")}>
-      <span class="savebar-msg"><span class="savebar-dot" /><span>{t("save.dirty")}</span></span>
-      {err && <span class="bad-text small ellipsis">{err}</span>}
-      <div class="grow" />
+    <div
+      role="region"
+      aria-label={t("save.dirty")}
+      class="fixed left-1/2 -translate-x-1/2 bottom-[18px] z-40 w-[min(600px,calc(100%-32px))] flex items-center gap-[10px] py-[9px] pl-[14px] pr-[10px] bg-surface rounded-[11px] shadow-pop animate-rise-center"
+    >
+      <span class="inline-flex items-center gap-2 font-medium whitespace-nowrap">
+        <span class="w-2 h-2 rounded-full bg-accent shadow-[0_0_0_3px_var(--accent-bg)] shrink-0" />
+        <span>{t("save.dirty")}</span>
+      </span>
+      {err && <span class="text-bad text-[12px] overflow-hidden text-ellipsis whitespace-nowrap block">{err}</span>}
+      <div class="flex-1 min-w-0" />
       <Button small kind="quiet" onClick={() => { setErr(null); return onReload(); }}>{t("btn.discard")}</Button>
       <Button small kind="primary" onClick={async () => {
         setErr(null);

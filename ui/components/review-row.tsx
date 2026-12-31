@@ -3,6 +3,7 @@ import { type Row } from "../api";
 import { ago, has, t, type Key as TKey } from "../i18n";
 import { isApproved, isOpen, needsYou } from "../derive";
 import { AuthorAvatar } from "./author-avatar";
+import { StateLabel, StatusDot, cx } from "../ui";
 
 /** Why a review waits on you, in words: Nod could not finish it, or it commented and did not approve (the first
  *  blocking reason says why), or an earlier approval still stands over a commit that did not pass. */
@@ -86,32 +87,51 @@ export function ReviewRow({ r, onClick, selected }: { r: Row; onClick: () => voi
   const tn = tone(r);
   const doneUnapproved = !isOpen(r) && !isApproved(r);
   const pr = r.pr_state !== "open" ? prState(r) : null;
-  // flagged in place (product rule): every row that waits on you says so on the right, the same as the overview's chip
   const needs = needsYou(r);
   const loud = needs || tn === "warn" || tn === "bad";
-  // in progress (reviewing, waiting for CI, queued) says which, in words: a turning ring alone does not tell them apart
   const right = !loud ? (tn === "busy" || tn === "good" || doneUnapproved ? { text: rowStatusLabel(r), tone: tn } : null)
     : r.earlier_approved && needs ? { text: needWhy(r).text, tone: "warn" }
     : f && f.tone && r.status !== "failed" ? { text: f.short, tone: f.tone }
     : { text: rowStatusLabel(r), tone: tn === "bad" ? "bad" : "warn" };
   const tip = [needs ? needWhy(r).hint : rowStatusLabel(r), f?.text, pr && !doneUnapproved ? pr.text : ""].filter(Boolean).join(" · ");
+  const prTone = pr?.tone === "good" ? "text-good" : pr?.tone === "merged" ? "text-merged" : pr?.tone === "bad" ? "text-bad" : "text-text-3";
   return (
-    <button class={`review-row${selected ? " selected" : ""}${doneUnapproved ? " settled" : ""}`} aria-current={selected}
-      onClick={onClick} title={`${r.title} · ${r.author} · ${ago(r.at)} · ${tip}`}>
-      <span class={`state-dot ${needs && tn === "good" ? "warn" : tn}`} aria-label={rowStatusLabel(r)} />
-      <span class="grow">
-        <span class="row-title ellipsis">{r.title || r.key}</span>
-        <span class="row-sub ellipsis"><Key k={r.key} />{r.author && <> · <AuthorAvatar account={r.account} author={r.author} size={14} inline />{r.author}</>}{pr && !doneUnapproved && <> · <span class={`pr-state ${pr.tone}`}>{pr.text}</span></>}</span>
+    <button
+      type="button"
+      data-review-row=""
+      aria-current={selected}
+      onClick={onClick}
+      title={`${r.title} · ${r.author} · ${ago(r.at)} · ${tip}`}
+      class={cx(
+        "relative grid grid-cols-[12px_minmax(0,1fr)_auto] items-center gap-x-[9px] gap-y-1 w-full min-h-[52px] px-[11px] py-[11px]",
+        "border rounded-[8px] text-inherit font-sans text-left cursor-pointer press-row",
+        selected
+          ? "bg-selected-bg border-border-strong shadow-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-[-2px] after:content-[''] after:absolute after:left-[-1px] after:top-[10px] after:bottom-[10px] after:w-[3px] after:rounded-r-[3px] after:bg-accent"
+          : "bg-transparent border-transparent hover:bg-surface-2",
+      )}
+    >
+      <StatusDot tone={needs && tn === "good" ? "warn" : tn} settled={doneUnapproved} aria-label={rowStatusLabel(r)} class="justify-self-center" />
+      <span class="contents">
+        <span class={cx("col-[2/-1] font-medium overflow-hidden text-ellipsis whitespace-nowrap block", doneUnapproved ? "text-text-2" : "text-text")}>
+          {r.title || r.key}
+        </span>
+        <span class="col-start-2 mt-0 text-text-3 text-[12px] tabular-nums overflow-hidden text-ellipsis whitespace-nowrap block">
+          <Key k={r.key} />
+          {r.author && <> · <AuthorAvatar account={r.account} author={r.author} size={14} inline />{r.author}</>}
+          {pr && !doneUnapproved && <> · <span class={cx("font-medium", prTone)}>{pr.text}</span></>}
+        </span>
       </span>
-      <span class="row-right">
-        {right ? <span class={`state-label ${right.tone}`}>{right.text}</span> : <span class="row-time">{ago(r.at)}</span>}
+      <span class="col-start-3 shrink-0 flex flex-col items-end gap-[2px]">
+        {right
+          ? <StateLabel tone={right.tone} class={right.tone === "busy" ? "font-medium" : "font-semibold"}>{right.text}</StateLabel>
+          : <span class="text-[12px] text-text-3 whitespace-nowrap">{ago(r.at)}</span>}
       </span>
     </button>
   );
 }
 
-/** "owner/repo#12": the owner is dropped in the narrow review list (CSS), so the PR number is not the part cut off. */
+/** "owner/repo#12": the owner is dropped in the narrow review list so the PR number is not cut off. */
 function Key({ k }: { k: string }) {
   const i = k.indexOf("/");
-  return i > 0 && k.indexOf("/", i + 1) < 0 ? <span title={k}><span class="key-owner">{k.slice(0, i + 1)}</span>{k.slice(i + 1)}</span> : <>{k}</>;
+  return i > 0 && k.indexOf("/", i + 1) < 0 ? <span title={k}><span class="hidden">{k.slice(0, i + 1)}</span>{k.slice(i + 1)}</span> : <>{k}</>;
 }

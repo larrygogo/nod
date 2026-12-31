@@ -11,6 +11,7 @@ mod architecture;
 mod bindings;
 mod catalog;
 mod config;
+mod config_store;
 mod daemon;
 mod db;
 #[cfg(windows)]
@@ -36,7 +37,7 @@ mod rename;
 mod review;
 #[cfg(feature = "review-bench")]
 mod review_bench;
-mod review_task;
+mod review_context;
 mod reviewer;
 mod secrets;
 mod sensitive;

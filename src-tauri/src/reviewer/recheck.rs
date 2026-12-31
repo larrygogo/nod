@@ -340,9 +340,9 @@ impl Plan {
             .tempdir_in(ctx)?;
         let root = dir.path();
         let mut task = String::from(if en {
-            "\n## Independent counterexample review\nOnly the selected files are in this supplemental diff. Trace each scenario to a real producer, caller or listener in the checkout. Check existing protections. These are hypotheses. Discard inapplicable ones. For each file without a finding, include a separate line in summary using the format \"path:line input -> result or guard\". Use the exact relative path and a right-side line from the supplied diff. Give a concrete input and state what happens or which guard prevents it. Anchor confirmed new findings on the relevant diff line. Do not resolve prior issues. If evidence is missing, set unable_reason.\n"
+            "\n## Independent counterexample review\nOnly the selected files are in this supplemental diff. Trace each scenario to a real producer, caller or listener in the checkout. Check existing protections. These are hypotheses. Discard inapplicable ones. For each file without a finding, include a separate line in summary using the format \"path:line input -> result or guard\". Use the exact relative path and a right-side line from the supplied diff. Give a concrete input and state what happens or which guard prevents it. Anchor confirmed new findings on the relevant diff line. Do not resolve prior issues. Set unable_reason for missing essential static evidence. Put optional runtime checks in verification_notes. These cannot replace a required trace.\n"
         } else {
-            "\n## 独立反例复核\n本轮补充材料仅含选中的文件。沿每个场景追踪检出代码中的实际写入者、调用方或监听器，核对已有保护。场景仅是假设，不适用的要排除。没有发现问题的文件在 summary 中各写一行，格式为「相对路径:行号 具体输入 -> 实际结果或保护条件」。用完整相对路径和本轮 diff 右侧的行号。确认的新问题定位到相关改动区块内，不处理历史问题。证据不足时填写 unable_reason。\n"
+            "\n## 独立反例复核\n本轮补充材料仅含选中的文件。沿每个场景追踪检出代码中的实际写入者、调用方或监听器，核对已有保护。场景仅是假设，不适用的要排除。没有发现问题的文件在 summary 中各写一行，格式为「相对路径:行号 具体输入 -> 实际结果或保护条件」。用完整相对路径和本轮 diff 右侧的行号。确认的新问题定位到相关改动区块内，不处理历史问题。缺少关键静态证据时填写 unable_reason。可选的运行验证建议写入 verification_notes，不能替代必需的逐文件调用链核查。\n"
         });
         let mut patch = String::new();
         let mut names = String::new();
@@ -500,6 +500,7 @@ impl Plan {
         );
         match result {
             Ok(second) => {
+                v.add_verification_notes(&second.verification_notes);
                 if strict {
                     v.meta.checks.push(if en {
                         format!("Independent recheck · {}", second.meta.model)
@@ -919,6 +920,43 @@ fn run() {
             assert_eq!(v.summary.contains("15"), i == 0);
             assert_eq!(!v.meta.unseen.is_empty(), i == 3);
             assert_eq!(v.meta.partial_usage, i == 1 || i == 3);
+        }
+    }
+
+    #[test]
+    fn optional_runtime_checks_survive_recheck_but_cannot_replace_a_trace() {
+        let (tmp, plan) = fixture();
+        let mut cfg = Config::default();
+        cfg.review.orchestration.followup = Some(crate::config::Followup::OtherTargeted);
+        for traced in [true, false] {
+            let mut v = clean();
+            v.verification_notes.push("Check release build".into());
+            plan.run(
+                &cfg,
+                &pr("alice"),
+                tmp.path(),
+                Instant::now(),
+                &mut v,
+                |_, _| {
+                    let mut second = clean();
+                    second.verification_notes.push("Simulate a timeout".into());
+                    if traced {
+                        second.summary = "a.py:1 retry -> unique index rejects duplicate".into();
+                    }
+                    Ok(second)
+                },
+            )
+            .unwrap();
+            if traced {
+                assert!(v.approve_recommended && !v.partial());
+                assert_eq!(
+                    v.verification_notes,
+                    ["Check release build", "Simulate a timeout"]
+                );
+            } else {
+                assert!(!v.approve_recommended && v.meta.has_coverage_gap());
+                assert_eq!(v.verification_notes, ["Check release build"]);
+            }
         }
     }
 

@@ -47,7 +47,7 @@ pub fn run() -> (Vec<String>, bool) {
         return (vec![], false);
     };
     // already set up (settings live in the database now; the files a carry-over drops are read in right after)
-    if crate::config::exists() {
+    if crate::config_store::exists() {
         return (vec![], false);
     }
     let r = carry_over(

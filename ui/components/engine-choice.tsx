@@ -4,7 +4,7 @@ import { api, engineOn, type ApiEndpoint, type ApiModel, type ModelList } from "
 import { useStore } from "../store";
 import { Icon } from "../icons";
 import { ago, t } from "../i18n";
-import { Select, errText } from "../ui";
+import { Field, INPUT_CLASS, IconButton, Select, Spinner, cx, errText } from "../ui";
 
 /** "1M", "256K": a context length in tokens, short. */
 export function ctxLabel(n?: number) {
@@ -34,18 +34,16 @@ export function EngineChoicePicker({ value, onChange }: { value: EngineChoice; o
   const p = engines.find((x) => x.id === value.engine);
   const hasModels = !!value.engine && (Object.values(MODEL_FIELDS).includes(value.engine) || value.engine === "api" || value.engine.startsWith("api:"));
   return (
-    <div class="engine-choice">
-      <div class="field">
-        <span class="field-label">{t("pick.engine")}</span>
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-[10px] items-start">
+      <Field label={t("pick.engine")} as="div">
         <Select value={value.engine} aria-label={t("pick.engine")} onChange={(engine) => onChange({ engine, model: "" })}
           options={[["", t("pick.engine_any")], ...on.map((x) => [x.id, x.name] as [string, string]),
             ...off.map((x) => [x.id, `${x.name} (${t("pl.disabled")})`] as [string, string])]} />
-      </div>
+      </Field>
       {hasModels && p && (
-        <div class="field">
-          <span class="field-label">{t("pick.model")}</span>
+        <Field label={t("pick.model")} as="div">
           <ModelPicker key={value.engine} engine={value.engine} engineName={p.name} value={value.model} onChange={(model) => onChange({ ...value, model })} />
-        </div>
+        </Field>
       )}
     </div>
   );
@@ -121,14 +119,14 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   useLayoutEffect(() => { if (!blankBase) sync(true); }, [engine]);
   useEffect(() => {
     if (!open) return;
-    listRef.current?.querySelector<HTMLLIElement>("li.hi")?.scrollIntoView({ block: "nearest" });
+    listRef.current?.querySelector<HTMLLIElement>("li[data-hi='true']")?.scrollIntoView({ block: "nearest" });
   }, [open, hi]);
   useEffect(() => {
     if (!open) return;
     search.current?.focus();
     const outside = (e: Event) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
     // fixed in place: anything that moves the field closes it
-    const away = (e: Event) => { if (!(e.target as Element)?.closest?.(".model-menu")) setOpen(false); };
+    const away = (e: Event) => { if (!(e.target as Element)?.closest?.("[data-menu='model']")) setOpen(false); };
     const resize = () => setOpen(false);
     document.addEventListener("mousedown", outside, true);
     document.addEventListener("scroll", away, true);
@@ -158,47 +156,100 @@ export function ModelPicker({ engine, value, onChange, engineName, required, qui
   const label = value ? (known?.name ? known.name : value) : required ? t("pick.choose") : t("pick.default", { name: engineName });
 
   return (
-    <div class="model-picker" ref={wrap}>
-      <div class="model-picker-row">
-        <button type="button" ref={trigger} class="input select-trigger" aria-haspopup="listbox" aria-expanded={open}
-          onClick={toggle} onKeyDown={(e) => { if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); } }}>
-          <span class="model-current">
-            <span class="model-label">{label}</span>
-            {value && known?.name && <span class="muted mono model-id">{value}</span>}
+    <div class="flex flex-col gap-[5px] relative min-w-0" ref={wrap}>
+      <div class="flex gap-[6px] items-center">
+        <button
+          type="button"
+          ref={trigger}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={toggle}
+          onKeyDown={(e) => { if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); } }}
+          class={cx(INPUT_CLASS, "flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer @container")}
+        >
+          <span class="flex items-baseline gap-2 flex-1 min-w-0 whitespace-nowrap overflow-hidden">
+            <span class="flex-[0_0_auto] max-w-full min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{label}</span>
+            {value && known?.name && (
+              <span class="text-text-2 font-mono text-[12px] flex-[0_1_auto] min-w-0 overflow-hidden text-ellipsis whitespace-nowrap @max-[320px]:hidden">
+                {value}
+              </span>
+            )}
           </span>
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" /></svg>
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            class={cx("shrink-0 text-text-3 transition-transform duration-150 ease-ui", open && "rotate-180")}
+          >
+            <path d="M3 4.5L6 7.5L9 4.5" />
+          </svg>
         </button>
-        <button type="button" class="icon-btn" title={t("pick.sync")} disabled={busy} onClick={() => sync()}>
-          {busy ? <span class="spinner" /> : <Icon name="refresh" size={15} />}
-        </button>
+        <IconButton
+          label={t("pick.sync")}
+          disabled={busy}
+          onClick={() => sync()}
+          class="w-8! h-8!"
+        >
+          {busy ? <Spinner /> : <Icon name="refresh" size={15} />}
+        </IconButton>
       </div>
       {open && (
-        <div class="model-menu" role="listbox"
-          style={{ left: pos.left, width: pos.width, ...(pos.up ? { bottom: window.innerHeight - pos.top } : { top: pos.top }) }}>
-          <input ref={search} class="input model-search" value={q} placeholder={t("pick.search", { n: models.length })}
-            onInput={(e) => { setQ((e.target as HTMLInputElement).value); setHi(0); }} onKeyDown={key} />
-          <ul ref={listRef}>
+        <div
+          data-menu="model"
+          role="listbox"
+          style={{ left: pos.left, width: pos.width, ...(pos.up ? { bottom: window.innerHeight - pos.top } : { top: pos.top }) }}
+          class="fixed z-[60] p-[6px] max-w-[calc(100vw-16px)] bg-surface rounded-[9px] shadow-pop"
+        >
+          <input
+            ref={search}
+            value={q}
+            placeholder={t("pick.search", { n: models.length })}
+            onInput={(e) => { setQ((e.target as HTMLInputElement).value); setHi(0); }}
+            onKeyDown={key}
+            class={cx(INPUT_CLASS, "mb-1")}
+          />
+          <ul ref={listRef} class="m-0 p-0 list-none max-h-[300px] overflow-auto">
             {shown.map((m, i) => (
-              <li key={m.id || "-"} role="option" aria-selected={m.id === value} class={i === hi ? "hi" : ""}
-                onMouseEnter={() => setHi(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>
-                <span class="model-names">
-                  <span class="ellipsis">{m.name || m.id}</span>
-                  {m.id && m.name && <span class="muted mono small ellipsis">{m.id}</span>}
+              <li
+                key={m.id || "-"}
+                role="option"
+                data-hi={i === hi ? "true" : undefined}
+                aria-selected={m.id === value}
+                onMouseEnter={() => setHi(i)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => pick(m)}
+                class={cx(
+                  "flex items-center gap-3 min-h-10 px-[9px] py-1 rounded-[6px] text-[13px] cursor-pointer",
+                  i === hi && "bg-surface-2",
+                  m.id === value ? "text-accent-fg font-medium" : "text-text",
+                )}
+              >
+                <span class="flex flex-col flex-1 min-w-0 leading-[1.3]">
+                  <span class="overflow-hidden text-ellipsis whitespace-nowrap block">{m.name || m.id}</span>
+                  {m.id && m.name && <span class="text-text-2 font-mono text-[12px] overflow-hidden text-ellipsis whitespace-nowrap block">{m.id}</span>}
                 </span>
-                {m.context ? <span class="muted small">{ctxLabel(m.context)}</span> : null}
-                {m.id === value && <Icon name="check" size={14} />}
+                {m.context ? <span class="text-text-2 text-[12px]">{ctxLabel(m.context)}</span> : null}
+                {m.id === value && <Icon name="check" size={14} class="shrink-0 text-accent-fg" />}
               </li>
             ))}
-            {shown.length === 0 && <li class="muted">{t("pick.none")}</li>}
+            {shown.length === 0 && <li class="flex items-center min-h-10 px-[9px] py-1 text-text-2">{t("pick.none")}</li>}
           </ul>
         </div>
       )}
-      {(!quiet || list?.error) && <span class={`muted small${list?.error ? " model-err" : ""}`}>
-        {busy && !list ? t("pick.syncing")
-          : list?.error ? t(models.length ? "pick.failed" : "pick.failed_none", { e: list.error })
-          : list ? t("pick.synced", { n: models.length, when: ago(list.at) })
-          : ""}
-      </span>}
+      {(!quiet || list?.error) && (
+        <span class={cx("text-[12px]", list?.error ? "text-bad" : "text-text-2")}>
+          {busy && !list ? t("pick.syncing")
+            : list?.error ? t(models.length ? "pick.failed" : "pick.failed_none", { e: list.error })
+            : list ? t("pick.synced", { n: models.length, when: ago(list.at) })
+            : ""}
+        </span>
+      )}
     </div>
   );
 }

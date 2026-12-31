@@ -179,11 +179,31 @@ pub struct Verdict {
     pub findings: Vec<Finding>,
     pub approve_recommended: bool,
     pub unable_reason: String,
+    /// Optional checks for CI or a human. Local to this round, never evidence or a vote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_notes: Vec<String>,
     #[serde(rename = "_meta", default)]
     pub meta: Meta,
 }
 
 impl Verdict {
+    /// Bound the combined list across batches, reviewers and rechecks. Scan before truncating.
+    pub(crate) fn add_verification_notes(&mut self, notes: &[String]) {
+        for note in notes {
+            if self.verification_notes.len() >= 12 {
+                break;
+            }
+            let note = note.trim();
+            if note.is_empty() || !crate::sensitive::detect(note).is_empty() {
+                continue;
+            }
+            let note = crate::util::truncate(note, 400);
+            if !self.verification_notes.contains(&note) {
+                self.verification_notes.push(note);
+            }
+        }
+    }
+
     /// A host-recorded disagreement is the only incomplete result eligible
     /// for a list vote. Independent failures must never hitch a ride on it.
     pub(crate) fn dispute_only(&self) -> bool {
@@ -197,12 +217,26 @@ impl Verdict {
     }
 
     pub(crate) fn allows_dispute_vote(&self, cfg: &Config, pr: &Pr, me: &str) -> bool {
+        let resolved;
+        let cfg = if cfg.has_profiles() {
+            resolved = cfg.for_repo(&pr.repo, me);
+            &resolved
+        } else {
+            cfg
+        };
         self.dispute_only()
             && always_approve(cfg, pr, me)
             && self.meta.required_policy == cfg.review.required_policy(&pr.repo, me)
     }
 
     pub fn satisfies_policy(&self, cfg: &Config, repo: &str, me: &str) -> bool {
+        let resolved;
+        let cfg = if cfg.has_profiles() {
+            resolved = cfg.for_repo(repo, me);
+            &resolved
+        } else {
+            cfg
+        };
         !cfg.review.required_checks(repo, me)
             || (self.meta.required_policy == cfg.review.required_policy(repo, me)
                 && !self.partial())
@@ -271,6 +305,8 @@ pub fn validate_verdict(v: &Value) -> Result<Verdict> {
         serde_json::from_value(v.clone()).map_err(|e| anyhow!("malformed verdict: {e}"))?;
     // Metadata, including coverage, is always populated by the adapter.
     verdict.meta = Meta::default();
+    let notes = std::mem::take(&mut verdict.verification_notes);
+    verdict.add_verification_notes(&notes);
     for f in &mut verdict.findings {
         // "High" and " high" mean high; anything else is still refused
         f.severity = f.severity.trim().to_lowercase();
@@ -623,6 +659,13 @@ pub fn decide(
     ci: &str,
     me: &str,
 ) -> (&'static str, Vec<String>) {
+    let resolved;
+    let cfg = if cfg.has_profiles() {
+        resolved = cfg.for_repo(&pr.repo, me);
+        &resolved
+    } else {
+        cfg
+    };
     if v.allows_dispute_vote(cfg, pr, me) {
         return ("APPROVE", vec![]);
     }
@@ -983,6 +1026,7 @@ pub mod tests {
             resolved: vec![],
             summary: "ok".into(),
             findings: vec![],
+            verification_notes: vec![],
             approve_recommended: true,
             unable_reason: String::new(),
             meta: Meta::default(),
@@ -1404,6 +1448,38 @@ pub mod tests {
     }
 
     #[test]
+    fn verification_notes_never_replace_a_vote_or_required_evidence() {
+        let c = Config::default();
+        let p = pr("alice");
+        let mut raw = serde_json::to_value(clean()).unwrap();
+        assert!(raw.get("verification_notes").is_none());
+        assert_eq!(validate_verdict(&raw).unwrap(), clean());
+        raw["verification_notes"] = json!([
+            " Check callback ",
+            "",
+            "Check callback",
+            format!("{} ghp_{}", "x".repeat(500), "a".repeat(40))
+        ]);
+        let mut v = validate_verdict(&raw).unwrap();
+        assert_eq!(v.verification_notes, ["Check callback"]);
+        assert!(!v.partial() && v.findings.is_empty());
+        assert_eq!(decide(&c, &p, &v, "success", "me").0, "APPROVE");
+        assert_eq!(decide(&c, &p, &v, "failure", "me").1, ["ci_failed"]);
+        let previous = finding("high", true, 1);
+        assert!(reconcile(&mut v, &[previous], |_| false, true).is_err());
+        v.approve_recommended = false;
+        assert_eq!(
+            decide(&c, &p, &v, "success", "me").1,
+            ["model_not_recommended"]
+        );
+        v.unable_reason = "Missing required source for the build step".into();
+        assert!(v.partial());
+        assert_eq!(decide(&c, &p, &v, "success", "me").0, "COMMENT");
+        raw["verification_notes"] = json!([false]);
+        assert!(validate_verdict(&raw).is_err());
+    }
+
+    #[test]
     fn validation() {
         let ok = json!({"summary": "s", "findings": [{"severity": "low", "path": "a", "line": 1, "title": "t", "body": "b", "introduced_by_pr": true}], "approve_recommended": true, "unable_reason": ""});
         assert!(validate_verdict(&ok).is_ok());
@@ -1504,6 +1580,15 @@ pub mod tests {
 
     #[test]
     fn prompts_render() {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        assert_eq!(
+            schema["properties"]["verification_notes"]["items"]["type"],
+            "string"
+        );
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("verification_notes")));
         for lang in ["zh-CN", "en"] {
             let c = Config {
                 language: lang.into(),
@@ -1519,6 +1604,12 @@ pub mod tests {
             );
             assert!(p.contains("acme/app#1") && p.contains("/tmp/ctx"));
             assert!(p.contains("Gitee") && p.contains("TOOLS-LINE"));
+            assert!(p.contains("verification_notes") && p.contains("CI"));
+            assert!(p.contains(if lang == "en" {
+                "static review"
+            } else {
+                "静态审查"
+            }));
             assert!(!p.contains("{repo}") && !p.contains("{discussion}") && !p.contains("{tools}"));
         }
     }
@@ -1649,5 +1740,52 @@ mod lenient_tests {
             assert!(validate_verdict(&base(f)).is_err());
         }
         assert!(validate_verdict(&json!({"summary": "s", "findings": []})).is_err());
+    }
+
+    #[test]
+    fn decide_honors_review_profile_approve_mode() {
+        let mut cfg = Config::default();
+        cfg.approve.mode = "auto".into();
+        cfg.default_profile = "daily".into();
+        cfg.review_profiles = vec![
+            config::ReviewProfile {
+                id: "daily".into(),
+                name: "Daily".into(),
+                approve_mode: "auto".into(),
+                ..Default::default()
+            },
+            config::ReviewProfile {
+                id: "strict".into(),
+                name: "Strict".into(),
+                repos: vec!["acme/*".into()],
+                approve_mode: "never".into(),
+                ..Default::default()
+            },
+        ];
+        let v = Verdict {
+            approve_recommended: true,
+            ..Default::default()
+        };
+        let pr = |repo: &str| Pr {
+            run_key: None,
+            repo: repo.into(),
+            number: 1,
+            title: "t".into(),
+            author: "alice".into(),
+            head: "abc".into(),
+            base: "main".into(),
+            base_sha: String::new(),
+            url: String::new(),
+            draft: false,
+            state: "open".into(),
+            body: String::new(),
+        };
+        assert_eq!(
+            decide(&cfg, &pr("other/repo"), &v, "success", "me").0,
+            "APPROVE"
+        );
+        let (event, reasons) = decide(&cfg, &pr("acme/core"), &v, "success", "me");
+        assert_eq!(event, "COMMENT");
+        assert!(reasons.contains(&"approve_disabled".into()));
     }
 }

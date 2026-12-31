@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Account, type DeviceCode, type GithubSession } from "../api";
 import { t } from "../i18n";
-import { Button, Note, errText } from "../ui";
+import { Button, Note, StatusDot, errText } from "../ui";
 
 /** Sign in with Nod's OAuth App: show a one-time code, open github.com/login/device, poll until the user approves.
  *  Same flow as GitHub Desktop and the GitHub CLI; nothing to paste back into Nod. */
@@ -68,17 +68,17 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
   const cancel = () => { run.current++; setCode(null); setBusy(false); };
 
   if (usingToken && !code) return <Note tone="info">{t("gh.using_token")}</Note>;
-  if (!session) return <p class="muted">…</p>;
+  if (!session) return <p class="text-text-2">…</p>;
   if (code) {
     return (
-      <div class="gh-device">
-        <p>{t("gh.enter_code")}</p>
-        <div class="gh-code-row">
-          <code class="gh-code">{code.user_code}</code>
+      <div class="flex flex-col gap-[10px]">
+        <p class="m-0">{t("gh.enter_code")}</p>
+        <div class="flex items-center gap-3">
+          <code class="font-mono font-semibold text-[24px] leading-[1.2] tracking-[0.12em] px-[14px] py-2 rounded-sm bg-surface-2 border border-border select-all">{code.user_code}</code>
           <Button small icon={copied ? "check" : undefined} onClick={() => copy(code.user_code)}>{copied ? t("gh.copied") : t("gh.copy")}</Button>
         </div>
-        <p class="muted small">{t("gh.waiting")}</p>
-        <div class="pane-actions">
+        <p class="text-text-2 text-[12px] m-0">{t("gh.waiting")}</p>
+        <div class="flex gap-2 flex-wrap items-center">
           <Button small icon="external" onClick={() => api.url(code.verification_uri)}>{t("gh.reopen")}</Button>
           <Button small kind="quiet" onClick={cancel}>{t("btn.cancel")}</Button>
         </div>
@@ -88,9 +88,9 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
   return (
     <>
       {session.signed_in ? (
-        <div class="gh-signed">
-          <span class="state-dot good" />
-          <span class="grow">{session.login ? <>{t("gh.signed_in_as")} <b>{session.login}</b></> : t("gh.signed_in")}</span>
+        <div class="flex items-center gap-[10px]">
+          <StatusDot tone="good" />
+          <span class="flex-1 min-w-0">{session.login ? <>{t("gh.signed_in_as")} <b>{session.login}</b></> : t("gh.signed_in")}</span>
           <Button small onClick={start} disabled={busy || !session.has_client_id}>{t("gh.switch")}</Button>
           <Button small kind="quiet" onClick={async () => { cancel(); await api.githubLogout(account).catch((e) => setErr(errText(e))); refresh(); }}>{t("gh.sign_out")}</Button>
         </div>
@@ -99,7 +99,7 @@ export function GithubSignIn({ account, usingToken, onSignedIn, onSession }: {
       ) : (
         <>
           <Button kind="primary" icon="key" busy={busy} onClick={start}>{t("gh.sign_in")}</Button>
-          <p class="muted small">{t("gh.sign_in_help")}</p>
+          <p class="text-text-2 text-[12px]">{t("gh.sign_in_help")}</p>
         </>
       )}
       {err && <Note tone="bad">{err}</Note>}

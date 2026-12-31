@@ -100,12 +100,23 @@ pub fn reconcile(
     v.resolved
         .retain(|r| seen.insert((r.issue_id.clone(), r.status.clone(), r.evidence.clone())));
     for r in &v.resolved {
+        let id = crate::util::truncate(r.issue_id.trim(), 64);
         ensure!(
-            ids.contains(&r.issue_id)
-                && accounted.insert(r.issue_id.clone())
-                && matches!(r.status.as_str(), "fixed" | "invalid")
-                && !r.evidence.trim().is_empty(),
-            "invalid or repeated resolution"
+            ids.contains(&r.issue_id),
+            "invalid or repeated resolution (unknown issue_id: {id})"
+        );
+        ensure!(
+            accounted.insert(r.issue_id.clone()),
+            "invalid or repeated resolution (duplicate issue_id: {id})"
+        );
+        ensure!(
+            matches!(r.status.as_str(), "fixed" | "invalid"),
+            "invalid or repeated resolution (invalid status: {} for issue_id: {id})",
+            crate::util::truncate(r.status.trim(), 32)
+        );
+        ensure!(
+            !r.evidence.trim().is_empty(),
+            "invalid or repeated resolution (empty evidence for issue_id: {id})"
         );
     }
     let mut active = HashSet::new();
@@ -119,7 +130,12 @@ pub fn reconcile(
                 f.issue_id = old.identity();
             }
         } else if let Some(old) = exact {
-            ensure!(old.identity() == f.issue_id, "conflicting issue IDs");
+            ensure!(
+                old.identity() == f.issue_id,
+                "conflicting issue IDs (got: {}, expected: {})",
+                crate::util::truncate(f.issue_id.trim(), 64),
+                old.identity()
+            );
         }
         let id = f.identity();
         ensure!(active.insert(id.clone()), "duplicate finding");
@@ -245,7 +261,11 @@ mod tests {
         v.findings = old.to_vec();
         v.findings[0].issue_id = old[1].identity();
         v.findings[1].issue_id = old[0].identity();
-        assert!(reconcile(&mut v, &old, false, true).is_err());
+        let err = reconcile(&mut v, &old, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("conflicting issue IDs"));
+        assert!(err.contains(&old[0].identity()) && err.contains(&old[1].identity()));
     }
 
     #[test]
@@ -281,7 +301,9 @@ mod tests {
             status: "fixed".into(),
             evidence: "The author replied.".into(),
         });
-        assert!(reconcile(&mut v, &old, true, true).is_err());
+        let err = reconcile(&mut v, &old, true, true).unwrap_err().to_string();
+        assert!(err.starts_with("invalid or repeated resolution"));
+        assert!(err.contains("discussion-123"));
     }
 
     #[test]

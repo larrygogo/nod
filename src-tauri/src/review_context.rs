@@ -1,5 +1,8 @@
-//! The host's runtime interface for a review attempt. This state never
-//! passes through the settings serializer or the model's verdict schema.
+//! Runtime-only review context shared by configuration and reviewer layers.
+//!
+//! These types never cross the settings serializer boundary. Keeping them outside
+//! `config` lets the persisted configuration model remain independent of review
+//! execution internals.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -16,8 +19,6 @@ pub(crate) enum Source {
     Surrounding { first: usize, last: usize },
 }
 
-/// Half-open byte offsets into the patch or the indicated source file. Never store text,
-/// marker tokens or an assertion about the model's reasoning.
 #[derive(Serialize)]
 pub(crate) struct Read<'a> {
     pub path: &'a str,
@@ -27,17 +28,11 @@ pub(crate) struct Read<'a> {
     pub sha256: String,
 }
 
-pub(crate) fn digest(data: impl AsRef<[u8]>) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(data.as_ref()))
-}
-
 pub(crate) trait TaskBudget: std::fmt::Debug + Send + Sync {
     fn protocols(&self) -> Option<&ProtocolFailures> {
         None
     }
     fn remaining(&self) -> Result<Duration>;
-    /// Whether the review still wants an answer. Checked during a wait.
     fn active(&self) -> Result<()> {
         self.remaining().map(|_| ())
     }
@@ -46,17 +41,12 @@ pub(crate) trait TaskBudget: std::fmt::Debug + Send + Sync {
     fn record_reads(&self, recheck: bool, reads: &[Read<'_>]) -> Result<()>;
 }
 
-/// A protocol rejection applies to this configured engine, never the relay
-/// host (which may serve several independent providers) or a future review.
 #[derive(Debug, Default)]
 pub(crate) struct ProtocolFailures(
     Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
 );
 
 impl ProtocolFailures {
-    // Some engines mix vendors behind a single API. Apply the native-only
-    // restriction to Gemini siblings, or just the rejected deployment when
-    // its family cannot be established.
     fn family(model: &str) -> &str {
         let name = model.rsplit('/').next().unwrap_or(model);
         if name.to_ascii_lowercase().starts_with("gemini-") {
@@ -94,18 +84,6 @@ impl ProtocolFailures {
     }
 }
 
-#[test]
-fn a_mixed_model_pool_keeps_unaffected_routes() {
-    let blocked = ProtocolFailures::default();
-    blocked.reject("api:a", "google/gemini-pro");
-    assert!(!blocked.allows("api:a", "gemini-fast"));
-    assert!(blocked.allows("api:a", "kimi"));
-    assert!(blocked.allows("api:b", "gemini-pro"));
-    assert!(ProtocolFailures::default().allows("api:a", "gemini-pro"));
-}
-
-/// Only in memory for the duration of the review. Never include the source
-/// text in debug logs or in the serialized task journal.
 pub(crate) struct Window {
     pub path: String,
     pub first: usize,
@@ -130,8 +108,6 @@ impl Window {
     }
 }
 
-/// A fresh instance per engine route. A failed model cannot acknowledge
-/// inputs on behalf of its fallback or provide its identity.
 #[derive(Default)]
 pub(crate) struct Inputs {
     pub windows: Arc<Vec<Window>>,
@@ -186,7 +162,7 @@ impl Inputs {
                     },
                     start: w.start,
                     end: w.start + w.text.len(),
-                    sha256: digest(&w.text),
+                    sha256: crate::util::digest(&w.text),
                 })
                 .collect();
             task.record_reads(false, &receipts)?;

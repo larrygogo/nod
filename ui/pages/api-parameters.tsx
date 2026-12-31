@@ -45,8 +45,8 @@ export function ApiParameters({ protocol, base, models, raw, onChange, children 
     values.forEach((v, i) => options.push([JSON.stringify(v), labels[i] ?? String(v)]));
     const selected = JSON.stringify(current) ?? "";
     if (!options.some(([v]) => v === selected)) options.push([selected, (en ? "Custom " : "自定义 ") + selected]);
-    fields.push(<div class="field" key={path}>
-      <span class="field-label">{label}</span>
+    fields.push(<div class="relative flex flex-col gap-[5px] min-w-0" key={path}>
+      <span class="text-text-2 text-[12px] font-medium">{label}</span>
       <Select value={selected} options={options} onChange={v => {
         const next = { ...params };
         const target: Params = sub ? { ...(object(parent) ? parent : {}) } : next;
@@ -94,12 +94,12 @@ export function ApiParameters({ protocol, base, models, raw, onChange, children 
   choice(en ? "Max output tokens" : "输出上限（Token）", limit, [1024, 2048, 4096, 8192, 16384, 32768]);
   const extra = Object.keys(params).filter(k => !managed.has(k));
   return <>
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 12 }}>
-      {parsed ? fields : <span class="muted small">{en ? "Enter a valid JSON object to use presets." : "请先将参数修正为有效的 JSON 对象，再使用快捷设置。"}</span>}
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(160px,1fr))] gap-3">
+      {parsed ? fields : <span class="text-text-2 text-[12px]">{en ? "Enter a valid JSON object to use presets." : "请先将参数修正为有效的 JSON 对象，再使用快捷设置。"}</span>}
     </div>
-    {showRelayHint && <span class="muted small">{en ? "Check that your endpoint supports this reasoning parameter" : "请确认接口支持此推理参数"} · {String([...managed][0])}</span>}
+    {showRelayHint && <span class="text-text-2 text-[12px]">{en ? "Check that your endpoint supports this reasoning parameter" : "请确认接口支持此推理参数"} · {String([...managed][0])}</span>}
     <details>
-      <summary class="muted small" style={{ cursor: "pointer" }}>{en ? "Advanced JSON" : "高级参数 JSON"}
+      <summary class="text-text-2 text-[12px] cursor-pointer">{en ? "Advanced JSON" : "高级参数 JSON"}
         {extra.length > 0 && " · " + extra.join(", ")}</summary>
       {children}
     </details>

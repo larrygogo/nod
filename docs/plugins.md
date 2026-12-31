@@ -101,6 +101,7 @@ failures (`kind = "alert"`); it remembers what was sent, so the plugin does not 
 - A targeted recheck uses a new `review.run` call with its own context, selected files and new markers. Start a fresh conversation and follow the scenarios in the supplied prompt.
   For each selected file without a finding, write a separate `path:line input -> outcome or guard` line in `summary`. Use the path relative to the checkout and a line on the right side of the diff. Set `unable_reason` when the required evidence is unavailable.
 - `prompt` is Nod's full review instruction in the user's language; `schema` is the verdict's JSON Schema.
+- `verification_notes` is optional. Each item names a concrete CI or human check related to the change. It does not replace coverage, findings, resolutions or `unable_reason`.
 - The verdict must match the schema exactly (`coverage`, `summary`, `resolved`, `findings[]` with `severity` high/medium/low/nit, `path`,
   `line`, `title`, `body`, `introduced_by_pr`, plus `approve_recommended`, `unable_reason`). Anything else counts as a
   failed review.

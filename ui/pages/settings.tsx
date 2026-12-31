@@ -1,17 +1,21 @@
-// Settings: general, approval rules, review scope, reviewing, files, about. Plugin settings live under Plugins.
+// Settings: general, review orchestration & rules, files, about. Plugin settings live under Plugins.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { ReviewQuality } from "../components/review-quality";
 import { Icon } from "../icons";
 import { useStore, useUpdate } from "../store";
-import { reviewChoices, setFollowup } from "../review-presets";
-import { ReviewGroup, ReviewModels, StrategyPicker } from "../components/review-strategy";
+import { reviewChoices, setFollowup } from "../settings/profile-domain";
+import { REVIEW_SELECT_WIDTH, ReviewGroup, ReviewModels, StrategyPicker } from "../components/review-strategy";
+import { ReviewProfiles } from "../components/review-profiles";
 import { getTheme, setTheme, type Theme } from "../theme";
 import { ago, setLang, t } from "../i18n";
-import { Badge, Card, TagInput, cleanLogin, cleanRepo, Note, Row, Section, Segmented, Select, Switch, Tabs, TextInput, Button, InfoTip } from "../ui";
+import {
+  Badge, Button, Card, INPUT_CLASS, INPUT_INVALID_CLASS, IconButton, InfoTip,
+  Note, POP_MENU_CLASS, Row, Section, Segmented, Select, Switch, Tabs, TagInput, TextInput,
+  cleanLogin, cleanRepo, cx,
+} from "../ui";
 
-/** Export and import the settings. They live in the local database; a file is only for carrying them elsewhere or
- *  keeping a copy. Import reads the file in the window (a plain file picker) and replaces the saved settings. */
+/** Export and import the settings (portable TOML backup). */
 function ConfigFile() {
   const { reloadConfig, toast } = useStore();
   const pick = () => {
@@ -54,7 +58,11 @@ function NumberInput({ value, onChange }: { value: number; onChange: (v: number)
   const [focused, setFocused] = useState(false);
   useEffect(() => { if (!focused) setText(String(value)); }, [value, focused]);
   return (
-    <input class="input" type="number" value={text}
+    <input
+      data-ui-input=""
+      type="number"
+      value={text}
+      class={cx(INPUT_CLASS, "tabular-nums")}
       onFocus={() => setFocused(true)}
       onBlur={() => {
         setFocused(false);
@@ -70,12 +78,12 @@ function NumberInput({ value, onChange }: { value: number; onChange: (v: number)
         if (trimmed === "") return;
         const n = Number(trimmed);
         if (Number.isFinite(n)) onChange(n);
-      }} />
+      }}
+    />
   );
 }
 
-/** One side of an always-approve rule: typed freely, checked and tidied (a pasted link becomes owner/repo) when the
- *  field is left. Empty means "any". */
+/** One side of an always-approve rule: validated when leaving the field. Empty means "any". */
 function RuleField({ value, kind, placeholder, suggest, onChange }: {
   value: string; kind: "repo" | "login"; placeholder: string; suggest: string[]; onChange: (v: string) => void;
 }) {
@@ -85,7 +93,6 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
   const [focus, setFocus] = useState(false);
   const [hi, setHi] = useState(-1);
   useEffect(() => { setText(value); setBad(false); }, [value]);
-  // the app's own suggestion menu, like TagInput's: the system <datalist> popup cannot be styled in the web view
   const q = text.trim().toLowerCase();
   const options = focus ? suggest.filter((x) => x.toLowerCase() !== q && (!q || x.toLowerCase().includes(q))).slice(0, 6) : [];
   const commit = (raw0 = text) => {
@@ -103,16 +110,31 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
     else if (e.key === "Enter") { e.preventDefault(); const o = hi >= 0 ? options[hi] : undefined; if (o) setText(o); commit(o ?? text); }
   };
   return (
-    <div class="tags-wrap">
-      <input class={`input mono${bad ? " invalid" : ""}`} value={text} placeholder={placeholder} spellcheck={false}
+    <div class="relative min-w-0 flex-auto w-full">
+      <input
+        value={text}
+        placeholder={placeholder}
+        spellcheck={false}
         title={bad ? t(kind === "repo" ? "tag.bad_repo" : "tag.bad_login", { x: text }) : undefined}
         onInput={(e) => { setText((e.target as HTMLInputElement).value); setBad(false); setHi(-1); setFocus(true); }}
-        onFocus={() => setFocus(true)} onBlur={() => { setFocus(false); commit(); }} onKeyDown={key} />
+        onFocus={() => setFocus(true)}
+        onBlur={() => { setFocus(false); commit(); }}
+        onKeyDown={key}
+        class={cx(INPUT_CLASS, "font-mono text-[12px]", bad && INPUT_INVALID_CLASS)}
+      />
       {options.length > 0 && (
-        <ul class="select-menu tags-menu" role="listbox">
+        <ul data-menu="tags" role="listbox" class={cx(POP_MENU_CLASS, "absolute! left-0 right-0 top-[calc(100%+4px)]")}>
           {options.map((o, i) => (
-            <li key={o} role="option" aria-selected={false} class={i === hi ? "hi" : ""} onMouseEnter={() => setHi(i)}
-              onMouseDown={(e) => { e.preventDefault(); setText(o); setFocus(false); commit(o); }}><span class="mono ellipsis">{o}</span></li>
+            <li
+              key={o}
+              role="option"
+              aria-selected={false}
+              onMouseEnter={() => setHi(i)}
+              onMouseDown={(e) => { e.preventDefault(); setText(o); setFocus(false); commit(o); }}
+              class={cx("flex items-center justify-between gap-[14px] h-[30px] px-[9px] rounded-[6px] text-[13px] text-text cursor-pointer", i === hi && "bg-surface-2")}
+            >
+              <span class="font-mono text-[12px] overflow-hidden text-ellipsis whitespace-nowrap block">{o}</span>
+            </li>
           ))}
         </ul>
       )}
@@ -120,32 +142,34 @@ function RuleField({ value, kind, placeholder, suggest, onChange }: {
   );
 }
 
-/** Always-approve rules: a repository and an author on one line, both must match; an empty side means any. */
+/** Always-approve rules: a repository and an author on one line; an empty side means any. */
 function AlwaysRules({ repoHints, loginHints }: { repoHints: string[]; loginHints: string[] }) {
   const { draft, edit } = useStore();
   const rules = draft.approve.always ?? [];
   const rowKeys = useRowKeys(rules.length);
   const set = (i: number, k: "repo" | "author", v: string) => edit((c) => { c.approve.always![i][k] = v; });
   return (
-    <div class="always">
+    <div class="flex flex-col gap-2 items-start w-full">
       {rules.length > 0 && (
-        <div class="always-row head muted small"><span>{t("set.always.repo")}</span><span /><span>{t("set.always.author")}</span><span /></div>
+        <div class="grid grid-cols-[1fr_auto_1fr_auto] gap-2 items-center w-full -mb-[2px] text-text-2 text-[12px]">
+          <span>{t("set.always.repo")}</span><span /><span>{t("set.always.author")}</span><span />
+        </div>
       )}
       {rules.map((r, i) => (
-        <div key={rowKeys.keys[i]} class="always-row">
+        <div key={rowKeys.keys[i]} class="grid grid-cols-[1fr_auto_1fr_auto] gap-2 items-center w-full">
           <RuleField kind="repo" value={r.repo} placeholder={t("set.always.any_repo")} suggest={repoHints} onChange={(v) => set(i, "repo", v)} />
-          <span class="muted small">{t("set.always.and")}</span>
+          <span class="text-text-2 text-[12px]">{t("set.always.and")}</span>
           <RuleField kind="login" value={r.author} placeholder={t("set.always.any_author")} suggest={loginHints} onChange={(v) => set(i, "author", v)} />
-          <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => { rowKeys.remove(i); edit((c) => { c.approve.always!.splice(i, 1); }); }}><Icon name="trash" /></button>
+          <IconButton icon="trash" label={t("btn.remove")} onClick={() => { rowKeys.remove(i); edit((c) => { c.approve.always!.splice(i, 1); }); }} />
         </div>
       ))}
-      {rules.length === 0 && <p class="muted small">{t("set.always.none")}</p>}
+      {rules.length === 0 && <p class="text-text-2 text-[12px]">{t("set.always.none")}</p>}
       <Button small icon="plus" onClick={() => edit((c) => { (c.approve.always ??= []).push({ repo: "", author: "" }); })}>{t("set.always.add")}</Button>
     </div>
   );
 }
 
-/** The update check: where it stands, a button to check now, and to install when there is something newer. */
+/** The update check: where it stands, a button to check now, and to install when newer. */
 function UpdateRow() {
   const { toast } = useStore();
   const [u, setU] = useUpdate();
@@ -173,9 +197,7 @@ function UpdateRow() {
 export function SettingsPage() {
   const { draft, edit, ov, loaded, refresh, toast } = useStore();
   const [theme, setThemeState] = useState<Theme>(getTheme());
-  // one group at a time: the page stays short and each group is one click away
   const [tab, setTab] = useState("general");
-  // names Nod has seen in its reviews, offered while typing
   const seenRepos = [...new Set(ov.rows.map((r) => r.key.split("#")[0]))];
   const policy = draft.review.orchestration;
   const { mode, followup, callers } = reviewChoices(draft.review);
@@ -194,55 +216,61 @@ export function SettingsPage() {
   const ruleKeys = useRowKeys(rules.length);
   const smart = mode === "smart" || rules.some((r) => r.mode === "smart");
   const team = smart || mode === "multi" || rules.some((r) => r.mode === "multi");
+  const hasProfiles = (draft.review_profiles?.length ?? 0) > 0;
   const repoHints = [...new Set([...seenRepos.map((r) => `${r.split("/")[0]}/*`), ...seenRepos, "@me/*"])];
   const loginHints = [...new Set([...ov.rows.map((r) => r.author).filter(Boolean), "@me", "dependabot[bot]", "renovate[bot]"])];
   const num = (path: (c: typeof draft) => number, set: (c: typeof draft, v: number) => void) =>
     <NumberInput value={path(draft)} onChange={(v) => edit((c) => set(c, v))} />;
   return (
-    <div class="page narrow tabbed">
-      <div class="page-inner">
-        <header class="page-head"><h1>{t("set.title")}</h1></header>
+    <div class="overflow-y-auto px-7 pt-6 pb-24 h-full gutter-stable">
+      <div class="flex flex-col gap-[18px] w-full max-w-[760px] mx-auto">
+        <header class="flex items-center justify-between gap-3"><h1>{t("set.title")}</h1></header>
         <Tabs value={tab} onChange={setTab} options={[
           ["general", t("set.general")],
           ["review", t("set.review")], ["about", t("set.about")],
         ]} />
         {loaded.error && (
           <Note tone="bad"><b>{t("set.broken")}</b><br />{t("set.broken_hint")}
-            <details><summary>{t("status.detail")}</summary><code class="small">{loaded.error}</code></details></Note>
+            <details><summary>{t("status.detail")}</summary><code class="text-[12px]">{loaded.error}</code></details></Note>
         )}
 
-        {tab === "general" && <Section title={t("set.general")}>
-          <Card>
-            <Row label={t("set.language")} tip={t("set.language_help")}>
-              <Select value={draft.language} options={[["zh-CN", "简体中文"], ["en", "English"]]}
-                onChange={(v) => { setLang(v); edit((c) => { c.language = v; }); }} />
-            </Row>
-            <Row label={t("set.theme")}>
-              <Segmented value={theme} onChange={(v) => { setTheme(v as Theme); setThemeState(v as Theme); }}
-                options={[["system", t("set.theme.system")], ["light", t("set.theme.light")], ["dark", t("set.theme.dark")]]} />
-            </Row>
-            <Row label={t("set.autostart")}>
-              <Switch on={ov.autostart} label={t("set.autostart")} onChange={async (v) => {
-                try { await api.autostart(v); } catch (e) { toast(String(e), "bad"); }
-                await refresh();
-              }} />
-            </Row>
-            <Row label={t("set.review_debug")} help={t("set.review_debug_help")}>
-              <Button kind="ghost" small icon="file" onClick={async () => {
-                try { await api.open("log"); } catch (e) { toast(String(e), "bad"); }
-              }}>{t("set.show_log")}</Button>
-              <Switch on={!!draft.review.debug} label={t("set.review_debug")}
-                onChange={(v) => edit((c) => { c.review.debug = v; })} />
-            </Row>
-          </Card>
-        </Section>}
+        {tab === "general" && (
+          <Section title={t("set.general")} hideHeader>
+            <Card>
+              <Row label={t("set.language")} tip={t("set.language_help")}>
+                <Select value={draft.language} options={[["zh-CN", "简体中文"], ["en", "English"]]}
+                  onChange={(v) => { setLang(v); edit((c) => { c.language = v; }); }} />
+              </Row>
+              <Row label={t("set.theme")}>
+                <Segmented value={theme} onChange={(v) => { setTheme(v as Theme); setThemeState(v as Theme); }}
+                  options={[["system", t("set.theme.system")], ["light", t("set.theme.light")], ["dark", t("set.theme.dark")]]} />
+              </Row>
+              <Row label={t("set.autostart")}>
+                <Switch on={ov.autostart} label={t("set.autostart")} onChange={async (v) => {
+                  try { await api.autostart(v); } catch (e) { toast(String(e), "bad"); }
+                  await refresh();
+                }} />
+              </Row>
+              <Row label={t("set.review_debug")} help={t("set.review_debug_help")}>
+                <Button kind="ghost" small icon="file" onClick={async () => {
+                  try { await api.open("log"); } catch (e) { toast(String(e), "bad"); }
+                }}>{t("set.show_log")}</Button>
+                <Switch on={!!draft.review.debug} label={t("set.review_debug")}
+                  onChange={(v) => edit((c) => { c.review.debug = v; })} />
+              </Row>
+            </Card>
+          </Section>
+        )}
 
         {tab === "review" && <>
-          <StrategyPicker team={team} changes={changes} summary={[
-            modes.find(([v]) => v === mode)?.[1] ?? mode,
-            followup === "off" ? `${t("set.targeted_recheck")} ${t("set.check_off")}` : followups.find(([v]) => v === followup)?.[1] ?? followup,
-            `${t("set.callers")} ${callerOptions.find(([v]) => v === callers)?.[1] ?? callers}`,
-          ]} />
+          <ReviewProfiles repoHints={repoHints} />
+          {!hasProfiles && (
+            <StrategyPicker team={team} changes={changes} summary={[
+              modes.find(([v]) => v === mode)?.[1] ?? mode,
+              followup === "off" ? `${t("set.targeted_recheck")} ${t("set.check_off")}` : followups.find(([v]) => v === followup)?.[1] ?? followup,
+              `${t("set.callers")} ${callerOptions.find(([v]) => v === callers)?.[1] ?? callers}`,
+            ]} />
+          )}
           <Card>
             <Row label={t("set.approve.on")} tip={t("set.approve.on_help")}>
               <Switch on={draft.approve.mode !== "never"} label={t("set.approve.on")}
@@ -255,77 +283,65 @@ export function SettingsPage() {
                 onChange={(v) => edit((c) => { c.review.progress_comment = v; })} />
             </Row>
           </Card>
-          <div class="review-groups">
-            <ReviewGroup id="review-strategy" icon="rules" title={t("strategy.policy")}
-                hint={t("strategy.rules", { n: rules.length })}>
-              <Row label={t("set.default_mode")} tip={t("set.review_mode_help")}>
-                <Select value={mode} options={modes} onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).mode = v; })} />
-              </Row>
-              <Row label={t("set.mode_rules")} tip={t("set.mode_rules_help")} wide>
-                <div class="always">
-                  {rules.map((r, i) => <div key={ruleKeys.keys[i]} class="always-row">
-                    <RuleField kind="repo" value={r.repo} placeholder="owner/repo" suggest={repoHints}
-                      onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].repo = v; })} />
-                    <span>→</span>
-                    <Select value={r.mode} options={modes} onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].mode = v; })} />
-                    <button class="icon-btn" aria-label={t("btn.remove")} onClick={() => { ruleKeys.remove(i); edit((c) => { c.review.orchestration.per_repo.splice(i, 1); }); }}><Icon name="trash" /></button>
-                  </div>)}
-                  <Button small icon="plus" onClick={() => edit((c) => { ((c.review.orchestration ??= {}).per_repo ??= []).push({ repo: "", mode }); })}>{t("set.mode_add")}</Button>
-                </div>
-              </Row>
-              {smart && <>
-                <Note>{t("set.smart_help")}</Note>
-                {([["files", 20, t("set.smart_files")], ["changed_lines", 800, t("set.smart_lines")], ["modules", 3, t("set.smart_modules")]] as const).map(([key, initial, label]) =>
-                  <Row key={key} label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
-                    (c, v) => { ((c.review.orchestration ??= {}).smart ??= {})[key] = v; })}</Row>)}
-              </>}
-              <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
-                <Select value={followup} options={followups} onChange={(v) => edit((c) => setFollowup(c.review, v))} />
-              </Row>
-              {followup === "dual_full" && <Note>{t("set.dual_help")}</Note>}
-              {followup !== "off" && followup !== "dual_full" && (
-                <Row label={t("set.deletions")} tip={t("set.deletions_help")}>
-                  <Switch on={!!policy?.deletion_checks} label={t("set.deletions")}
-                    onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).deletion_checks = v; })} />
+          <div class="grid gap-[9px] min-w-0">
+            {!hasProfiles && <>
+              <ReviewGroup id="review-strategy" icon="rules" title={t("strategy.policy")}
+                  hint={t("strategy.rules", { n: rules.length })}>
+                <Row label={t("set.default_mode")} tip={t("set.review_mode_help")}>
+                  <Select value={mode} options={modes} class={REVIEW_SELECT_WIDTH}
+                    onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).mode = v; })} />
                 </Row>
-              )}
-              {followup !== "off" && followup !== "dual_full" && (
-                <Row label={t("set.recheck_timeout")} help={t("set.recheck_timeout_help")}>
-                  {num((c) => c.review.recheck_timeout_seconds, (c, v) => { c.review.recheck_timeout_seconds = v; })}
+                <Row label={t("set.mode_rules")} tip={t("set.mode_rules_help")} wide>
+                  <div class="flex flex-col gap-2 items-start w-full">
+                    {rules.map((r, i) => <div key={ruleKeys.keys[i]} class="grid grid-cols-[1fr_auto_1fr_auto] gap-2 items-center w-full">
+                      <RuleField kind="repo" value={r.repo} placeholder="owner/repo" suggest={repoHints}
+                        onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].repo = v; })} />
+                      <span>→</span>
+                      <Select value={r.mode} options={modes} onChange={(v) => edit((c) => { c.review.orchestration.per_repo[i].mode = v; })} />
+                      <IconButton icon="trash" label={t("btn.remove")} onClick={() => { ruleKeys.remove(i); edit((c) => { c.review.orchestration.per_repo.splice(i, 1); }); }} />
+                    </div>)}
+                    <Button small icon="plus" onClick={() => edit((c) => { ((c.review.orchestration ??= {}).per_repo ??= []).push({ repo: "", mode }); })}>{t("set.mode_add")}</Button>
+                  </div>
                 </Row>
-              )}
-              <Row label={t("set.callers")} tip={t("set.callers_help")}>
-                <Select value={callers} options={callerOptions}
-                  onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).callers = v; })} />
-              </Row>
-              {callers !== "off" && <Row label={t("set.context_lines")} tip={t("set.context_lines_help")}>
-                {num((c) => c.review.orchestration?.context_lines ?? 20, (c, v) => { (c.review.orchestration ??= {}).context_lines = v; })}
-              </Row>}
-              {(team || callers === "required" || followup === "other_targeted" || followup === "dual_full") && <Note tone="warn">
-                {t("set.required_notice", { n: draft.approve.always?.length ?? 0 })}
-              </Note>}
-            </ReviewGroup>
-            <ReviewModels team={team} />
-            <ReviewGroup icon="settings" title={t("strategy.runtime")}
-                hint={t("strategy.budget", { m: draft.review.timeout_min, n: draft.review.max_requests || t("strategy.unlimited") })}>
-              <Row label={t("set.timeout")} tip={t("set.timeout_help")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
-              <Row label={t("set.max_requests")} tip={t("set.max_requests_help")}>{num((c) => c.review.max_requests ?? 0, (c, v) => { c.review.max_requests = v; })}</Row>
-              {(team || followup === "dual_full" || draft.review.quality?.length > 0) && <>
-                {([["max_children", 6, t("set.children")], ["parallel_per_pr", 3, t("set.parallel_pr")],
-                  ["parallel_total", 4, t("set.parallel_total")], ["max_replans", 2, t("set.replans")]] as const).map(([key, initial, label]) =>
-                  <Row key={key} label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
-                    (c, v) => { (c.review.orchestration ??= {})[key] = v; })}</Row>)}
-              </>}
-              <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
-              <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
-              <Row label={t("set.rereview")}>{num((c) => c.review.rereview_days, (c, v) => { c.review.rereview_days = v; })}</Row>
-              <Row label={t("set.poll")}>{num((c) => c.daemon.poll_seconds, (c, v) => { c.daemon.poll_seconds = v; })}</Row>
-              <Row label={t("set.refresh")}>{num((c) => c.daemon.refresh_seconds, (c, v) => { c.daemon.refresh_seconds = v; })}</Row>
-            </ReviewGroup>
+                {smart && <>
+                  <Note>{t("set.smart_help")}</Note>
+                  {([["files", 20, t("set.smart_files")], ["changed_lines", 800, t("set.smart_lines")], ["modules", 3, t("set.smart_modules")]] as const).map(([key, initial, label]) =>
+                    <Row key={key} label={label}>{num((c) => c.review.orchestration?.smart?.[key] ?? initial,
+                      (c, v) => { ((c.review.orchestration ??= {}).smart ??= {})[key] = v; })}</Row>)}
+                </>}
+                <Row label={t("set.targeted_recheck")} tip={t("set.targeted_recheck_help")}>
+                  <Select value={followup} options={followups} class={REVIEW_SELECT_WIDTH}
+                    onChange={(v) => edit((c) => setFollowup(c.review, v))} />
+                </Row>
+                {followup === "dual_full" && <Note>{t("set.dual_help")}</Note>}
+                {followup !== "off" && followup !== "dual_full" && (
+                  <Row label={t("set.deletions")} tip={t("set.deletions_help")}>
+                    <Switch on={!!policy?.deletion_checks} label={t("set.deletions")}
+                      onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).deletion_checks = v; })} />
+                  </Row>
+                )}
+                {followup !== "off" && followup !== "dual_full" && (
+                  <Row label={t("set.recheck_timeout")} help={t("set.recheck_timeout_help")}>
+                    {num((c) => c.review.recheck_timeout_seconds, (c, v) => { c.review.recheck_timeout_seconds = v; })}
+                  </Row>
+                )}
+                <Row label={t("set.callers")} tip={t("set.callers_help")}>
+                  <Select value={callers} options={callerOptions} class={REVIEW_SELECT_WIDTH}
+                    onChange={(v) => edit((c) => { (c.review.orchestration ??= {}).callers = v; })} />
+                </Row>
+                {callers !== "off" && <Row label={t("set.context_lines")} tip={t("set.context_lines_help")}>
+                  {num((c) => c.review.orchestration?.context_lines ?? 20, (c, v) => { (c.review.orchestration ??= {}).context_lines = v; })}
+                </Row>}
+                {(team || callers === "required" || followup === "other_targeted" || followup === "dual_full") && <Note tone="warn">
+                  {t("set.required_notice", { n: draft.approve.always?.length ?? 0 })}
+                </Note>}
+              </ReviewGroup>
+              <ReviewModels team={team} />
+            </>}
             <ReviewGroup icon="filter" title={t("set.scope")} hint={t("strategy.filters", { n: [
                 draft.scope.repos, draft.scope.authors, draft.scope.exclude_repos, draft.scope.exclude_authors,
               ].reduce((n, list) => n + (list?.length ?? 0), 0) })}>
-              <p class="muted small">{t("set.scope_help")}</p>
+              <p class="text-text-2 text-[12px]">{t("set.scope_help")}</p>
               <Lists verb="review" repoHints={repoHints} loginHints={loginHints} value={{
                 repos: draft.scope.repos, authors: draft.scope.authors ?? [],
                 exclude_repos: draft.scope.exclude_repos, exclude_authors: draft.scope.exclude_authors ?? [],
@@ -344,20 +360,40 @@ export function SettingsPage() {
                 <Row label={t("set.ci_wait")}>{num((c) => c.review.ci_wait_max_min, (c, v) => { c.review.ci_wait_max_min = v; })}</Row>
                 <Row label={t("set.ci_grace")} tip={t("set.ci_grace_help")}>{num((c) => c.review.ci_none_grace_min, (c, v) => { c.review.ci_none_grace_min = v; })}</Row>
               </>}
-              <Section title={t("set.always")} tip={t("set.always_help")}>
-                <Card>
-                  {/* what "always" gives up, one per line, in the same shape as the approval rules above */}
-                  <div class="approve-rules always-note">
-                    <div class="approve-rules-title">{t("set.always.title")}</div>
-                    <ul>{(["set.always.findings", "set.always.ci", "set.always.failed", "set.always.switch"] as const).map((k) =>
-                      <li key={k}><Icon name="alert" size={13} />{t(k)}</li>)}
-                      <li class="still"><Icon name="info" size={13} />{t("set.always.still")}</li></ul>
+              <Section title={t("set.always")} tip={t("set.always_help")} class="mt-[18px]">
+                <Card padding="none" class="shadow-none! border-0!">
+                  <div class="px-[14px] py-3 rounded-sm bg-warn-bg border border-warn/18 mt-0 mb-3">
+                    <div class="text-text-2 text-[12px] font-medium mb-2">{t("set.always.title")}</div>
+                    <ul class="list-none m-0 p-0 grid grid-cols-1 gap-[5px]">
+                      {(["set.always.findings", "set.always.ci", "set.always.failed", "set.always.switch"] as const).map((k) => (
+                        <li key={k} class="flex items-baseline gap-[7px] text-[12.5px]">
+                          <Icon name="alert" size={13} class="relative top-[2px] text-warn shrink-0" />{t(k)}
+                        </li>
+                      ))}
+                      <li class="flex items-baseline gap-[7px] text-[12.5px] text-text-2">
+                        <Icon name="info" size={13} class="relative top-[2px] text-text-3 shrink-0" />{t("set.always.still")}
+                      </li>
+                    </ul>
                   </div>
                   <AlwaysRules repoHints={repoHints} loginHints={loginHints} />
                 </Card>
               </Section>
             </ReviewGroup>
-            <ReviewGroup icon="file" title={t("set.comments")} hint={t("set.footer")}>
+            <ReviewGroup icon="settings" title={t("profile.global_runtime")}
+                hint={t("profile.global_runtime_hint")}>
+              <Row label={t("set.timeout")} tip={t("set.timeout_help")}>{num((c) => c.review.timeout_min, (c, v) => { c.review.timeout_min = v; })}</Row>
+              <Row label={t("set.max_requests")} tip={t("set.max_requests_help")}>{num((c) => c.review.max_requests ?? 0, (c, v) => { c.review.max_requests = v; })}</Row>
+              {(team || followup === "dual_full" || hasProfiles || draft.review.quality?.length > 0) && <>
+                {([["max_children", 6, t("set.children")], ["parallel_per_pr", 3, t("set.parallel_pr")],
+                  ["parallel_total", 4, t("set.parallel_total")], ["max_replans", 2, t("set.replans")]] as const).map(([key, initial, label]) =>
+                  <Row key={key} label={label}>{num((c) => c.review.orchestration?.[key] ?? initial,
+                    (c, v) => { (c.review.orchestration ??= {})[key] = v; })}</Row>)}
+              </>}
+              <Row label={t("set.attempts")}>{num((c) => c.review.max_attempts, (c, v) => { c.review.max_attempts = v; })}</Row>
+              <Row label={t("set.concurrency")}>{num((c) => c.review.concurrency, (c, v) => { c.review.concurrency = v; })}</Row>
+              <Row label={t("set.rereview")}>{num((c) => c.review.rereview_days, (c, v) => { c.review.rereview_days = v; })}</Row>
+              <Row label={t("set.poll")}>{num((c) => c.daemon.poll_seconds, (c, v) => { c.daemon.poll_seconds = v; })}</Row>
+              <Row label={t("set.refresh")}>{num((c) => c.daemon.refresh_seconds, (c, v) => { c.daemon.refresh_seconds = v; })}</Row>
               <Row label={t("set.footer")}>
                 <Switch on={draft.review.footer_enabled !== false} label={t("set.footer")}
                   onChange={(v) => edit((c) => { c.review.footer_enabled = v; })} />
@@ -373,29 +409,29 @@ export function SettingsPage() {
         </>}
 
         {tab === "about" && <>
-        <Section title={t("set.about")}>
-          <Card>
-            <div class="row about-brand-row">
-              <div class="about-brand">
-                <img src="./logo.svg" class="about-logo" alt="" />
-                <div>
-                  <div class="about-title"><span>Nod</span><Badge tone="cap">v{ov.version}</Badge></div>
-                  <div class="muted small">{t("set.version", { v: ov.version })}</div>
+          <Section title={t("set.about")} hideHeader>
+            <Card>
+              <div class="flex gap-4 items-center justify-between pt-[2px] pb-[14px] border-b border-border">
+                <div class="flex items-center gap-3">
+                  <img src="./logo.svg" alt="" class="w-[34px] h-[34px] rounded-[8px]" />
+                  <div>
+                    <div class="flex items-center gap-2 text-[15px] font-semibold"><span>Nod</span><Badge tone="cap">v{ov.version}</Badge></div>
+                    <div class="text-text-2 text-[12px]">{t("set.version", { v: ov.version })}</div>
+                  </div>
                 </div>
+                <Button kind="ghost" small icon="external" onClick={() => api.url("https://github.com/larrygogo/nod")}>GitHub</Button>
               </div>
-              <Button kind="ghost" small icon="external" onClick={() => api.url("https://github.com/larrygogo/nod")}>GitHub</Button>
-            </div>
-            <UpdateRow />
-          </Card>
-        </Section>
+              <UpdateRow />
+            </Card>
+          </Section>
 
-        <Section title={t("set.files")}>
-          <Card class="row-buttons">
-            <ConfigFile />
-            <Button icon="folder" onClick={() => api.open("data")}>{t("set.open_data")}</Button>
-            <Button icon="file" onClick={() => api.open("log")}>{t("set.open_log")}</Button>
-          </Card>
-        </Section>
+          <Section title={t("set.files")} class="mt-[6px]">
+            <Card class="flex gap-2 flex-wrap">
+              <ConfigFile />
+              <Button icon="folder" onClick={() => api.open("data")}>{t("set.open_data")}</Button>
+              <Button icon="file" onClick={() => api.open("log")}>{t("set.open_log")}</Button>
+            </Card>
+          </Section>
         </>}
       </div>
     </div>
@@ -404,18 +440,12 @@ export function SettingsPage() {
 
 type ListKey = "repos" | "authors" | "exclude_repos" | "exclude_authors";
 
-/** "a、b 等 3 个仓库" / "a, b and 1 more": a list short enough for one sentence. Chinese counts all of them, English
- *  the rest. */
 function few(xs: string[], kind: "repo" | "login") {
   const head = xs.slice(0, 2).join(t("set.sum.sep"));
   return xs.length > 2 ? t(kind === "repo" ? "set.sum.more_repos" : "set.sum.more_authors", { x: head, n: xs.length, rest: xs.length - 2 }) : head;
 }
-/** No space between a Chinese word and the particle after it ("3 个仓库里"), one after a name ("my-org/* 里"). */
 const tidy = (x: string) => x.replace(/([一-鿿]) (里|提)/g, "$1$2");
 
-/** The four lists that narrow a rule (which PRs get reviewed, which get approved), read out as one sentence first:
- *  four empty fields say nothing until you work out that empty means "everything". Then the fields themselves, as a
- *  grid of repository/author by only/never, so the two that pair up sit side by side. */
 function Lists({ verb, value, onChange, repoHints, loginHints }: {
   verb: "review" | "approve"; value: Record<ListKey, string[]>; onChange: (k: ListKey, v: string[]) => void;
   repoHints: string[]; loginHints: string[];
@@ -431,27 +461,39 @@ function Lists({ verb, value, onChange, repoHints, loginHints }: {
       onChange={(v) => onChange(k, v)} />
   );
   return (
-    <div class="lists">
-      {/* the sentence only once a list is filled in: four empty fields already read "any" from their placeholders */}
-      {(what || skip) && <div class="title-line"><p class="lists-sum">{line}</p><InfoTip text={t("set.list_help")} /></div>}
-      <div class="lists-grid">
-        <span /><span class="muted small">{t("set.list.repo")}</span><span class="muted small">{t("set.list.author")}</span>
-        <span class="lists-label">{t(`set.list.only_${verb}`)}</span>
+    <div class="flex flex-col gap-[10px] py-[10px] first:pt-0 border-b border-border">
+      {(what || skip) && (
+        <div class="flex items-center">
+          <p class="m-0 px-[11px] py-2 rounded-sm bg-bg border border-border font-medium text-[12.5px] text-text">{line}</p>
+          <InfoTip text={t("set.list_help")} />
+        </div>
+      )}
+      <div class="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] gap-x-[10px] gap-y-2 items-center">
+        <span />
+        <span class="text-text-2 text-[12px] pl-[2px]">{t("set.list.repo")}</span>
+        <span class="text-text-2 text-[12px] pl-[2px]">{t("set.list.author")}</span>
+        <span class="text-text-2 text-[12.5px] whitespace-nowrap">{t(`set.list.only_${verb}`)}</span>
         {field("repos", "repo", t("set.list.any_repo"))}{field("authors", "login", t("set.list.any_author"))}
-        <span class="lists-label">{t(`set.list.never_${verb}`)}</span>
+        <span class="text-text-2 text-[12.5px] whitespace-nowrap">{t(`set.list.never_${verb}`)}</span>
         {field("exclude_repos", "repo", t("set.list.none"))}{field("exclude_authors", "login", t("set.list.none"))}
       </div>
     </div>
   );
 }
 
-/** The fixed approval rules (review::decide in src-tauri/src/review.rs), one per line, so they can be counted at a glance. */
+/** The fixed approval rules (review::decide in src-tauri/src/review.rs). */
 function ApproveRules() {
   const rules = ["set.rule.high", "set.rule.medium", "set.rule.engine", "set.rule.ci", "set.rule.own", "set.rule.lists"] as const;
   return (
-    <div class="approve-rules">
-      <div class="approve-rules-title">{t("set.rule.title")}</div>
-      <ul>{rules.map((k) => <li key={k}><Icon name="check" size={13} />{t(k)}</li>)}</ul>
+    <div class="px-[14px] py-3 rounded-sm bg-bg border border-border mt-[10px] mb-1">
+      <div class="text-text-2 text-[12px] font-medium mb-2">{t("set.rule.title")}</div>
+      <ul class="list-none m-0 p-0 grid gap-[5px]">
+        {rules.map((k) => (
+          <li key={k} class="flex items-center gap-[7px] text-[12.5px]">
+            <Icon name="check" size={13} class="text-good shrink-0" />{t(k)}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

@@ -15,13 +15,13 @@ use crate::secrets::{forget, get, set};
 
 /// Runtime settings with secrets filled in. Account checks happen at the point of use.
 pub fn load() -> Result<Config> {
-    if !crate::config::exists() {
+    if !crate::config_store::exists() {
         return Err(anyhow!(
             "no configuration yet; finish the setup in the Nod window first"
         ));
     }
     // validated only once the secrets are in: the saved settings hold none of those the keychain keeps
-    let mut c = crate::config::load_saved(false)?;
+    let mut c = crate::config_store::load_saved(false)?;
     hydrate(&mut c);
     c.isolate_invalid_channels();
     let mut c = c.validate_shared()?;
@@ -377,7 +377,7 @@ mod tests {
         let mut back = crate::config::parse(&text).unwrap();
         hydrate(&mut back);
         assert_eq!(back.notify.feishu.app_secret, "s3cret");
-        assert_eq!(back.forges[0].token(), "gitee-tok-1");
+        assert_eq!(crate::forge::account_token(&back.forges[0]), "gitee-tok-1");
         // the window sends blanks for secrets it was not shown: they are kept
         let mut from_window = redacted(&back);
         from_window.language = "en".into();
@@ -522,7 +522,7 @@ app_secret = ""
 recipient = "email:me@example.com"
 "#;
         let (disk, _) = stash(&crate::config::parse(text).unwrap(), &Config::default());
-        crate::config::save(&disk).unwrap();
+        crate::config_store::save(&disk).unwrap();
         fake_put("notify.feishu.app_secret", "S");
         let c = load().unwrap();
         assert_eq!(c.notify.feishu.app_secret, "S");

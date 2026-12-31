@@ -1,8 +1,12 @@
 //! Append-only local annotations. There is no forge, approval or delivery
 //! handle here. Only an explicit second decision creates a time-limited hint.
 use crate::{
-    config::quality::Quality, db, forge, record::Entry, review, review_task::digest,
-    reviewer::api_tools::FileDiff, util::now,
+    config::quality::Quality,
+    db, forge,
+    record::Entry,
+    review,
+    reviewer::api_tools::FileDiff,
+    util::{digest, now},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};

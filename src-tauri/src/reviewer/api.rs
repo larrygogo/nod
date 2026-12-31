@@ -65,6 +65,35 @@ pub(crate) fn native_gemini_hint(
     None
 }
 
+// OpenAI-compatible relays can reject function tools with the default
+// `reasoning_effort` on Chat Completions and ask callers to use /v1/responses.
+pub(crate) fn openai_responses_hint(
+    a: &crate::config::ApiEngine,
+    code: u16,
+    text: &str,
+) -> Option<&'static str> {
+    if !matches!(code, 400 | 422) || !matches!(a.protocol.as_str(), "" | "openai") {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v["error"]["message"].as_str())
+        .unwrap_or(text)
+        .to_ascii_lowercase();
+    let param = parsed
+        .as_ref()
+        .and_then(|v| v["error"]["param"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mentions_effort = param == "reasoning_effort" || message.contains("reasoning_effort");
+    let mentions_tools_or_responses = message.contains("function tools")
+        || message.contains("tools conflict")
+        || message.contains("/v1/responses")
+        || message.contains("responses");
+    (mentions_effort && mentions_tools_or_responses).then_some("api.openai_responses")
+}
+
 #[derive(Debug)]
 struct NativeProtocolError(String);
 
@@ -439,13 +468,13 @@ fn message_for_batch(
         }
         .to_owned()
             + r#"
-{summary:string,approve_recommended:boolean,unable_reason:string,findings:[{issue_id:string,status:string,verification:string,severity:high|medium|low|nit,path:string,line:integer,title:string,body:string,introduced_by_pr:boolean}],resolved:[{issue_id:string,status:fixed|invalid,evidence:string}]}"#,
+{summary:string,approve_recommended:boolean,unable_reason:string,verification_notes:[string],findings:[{issue_id:string,status:string,verification:string,severity:high|medium|low|nit,path:string,line:integer,title:string,body:string,introduced_by_pr:boolean}],resolved:[{issue_id:string,status:fixed|invalid,evidence:string}]}"#,
         read("diffstat.txt").trim(),
         read("commits.txt").trim(),
     );
     if let Some(inputs) = &cfg.inputs {
         if !inputs.windows.is_empty() {
-            user.push_str(crate::review_task::Inputs::instruction(en));
+            user.push_str(crate::review_context::Inputs::instruction(en));
             for w in inputs.windows.iter() {
                 user.push_str(&w.render());
             }
@@ -549,7 +578,7 @@ fn batch_banner(en: bool, b: &BatchSpec<'_>) -> String {
             "## Large-PR batch review ({}/{}: {})\n\n\
              This PR is too large for one context window, so Nod split the review into {} module batches and will merge your verdicts.\n\
              - Focus this pass on the files included below (and any listed as left out for this batch). You may still use read_file, search, or get_diff on other files when tracing callers or contracts across modules.\n\
-             - Do NOT set unable_reason merely because other batches are reviewed separately; only set unable_reason if files in THIS batch cannot be verified.\n\
+             - Other batches are reviewed separately. Reserve unable_reason for missing static evidence in THIS batch. Suggest runtime checks in verification_notes.\n\
              - If there are earlier Nod findings (`PREVIOUS_REVIEW`), classify only the ones whose files belong to this batch (or were not yet covered); avoid contradicting verdicts from earlier batches.\n",
             b.index + 1,
             b.total,
@@ -561,7 +590,7 @@ fn batch_banner(en: bool, b: &BatchSpec<'_>) -> String {
             "## 大 PR 分批审查（第 {}/{} 批：{}）\n\n\
              这个 PR 超出单轮上下文容量，Nod 已按模块拆成 {} 批依次审查，最终会自动合并各批结论。\n\
              - 本批重点审查下方附上的文件（以及本批未附列表里的文件）。追踪跨模块调用链或接口契约时，仍可用 read_file / search / get_diff 查其他文件。\n\
-             - 不要因为其他批次的文件未在本批附上就写 unable_reason；只有本批范围内的文件无法核实时才填 unable_reason。\n\
+             - 其他批次另行审查。只有本批缺少关键静态证据时才填 unable_reason。运行验证建议放入 verification_notes。\n\
              - 若存在上一轮 Nod 历史问题（`PREVIOUS_REVIEW`），重点核实并归类属于本批文件的历史问题，避免与前面批次的归类冲突。\n",
             b.index + 1,
             b.total,
@@ -856,13 +885,12 @@ pub(crate) fn lead(
                 super::TransientService::at("HTTP 429", retry_at).into()
             }
             PostError::Http(err) => match *err {
-                ureq::Error::Status(code @ (400 | 405), response) => {
-                    if let Some(hint) = native_gemini_hint(
-                        &c.review.api,
-                        code,
-                        &response.into_string().unwrap_or_default(),
-                    ) {
+                ureq::Error::Status(code @ (400 | 405 | 422), response) => {
+                    let body = response.into_string().unwrap_or_default();
+                    if let Some(hint) = native_gemini_hint(&c.review.api, code, &body) {
                         native_protocol_error(&c, code, hint)
+                    } else if let Some(hint) = openai_responses_hint(&c.review.api, code, &body) {
+                        anyhow!("HTTP {code} · {}", crate::i18n::t(&c.language, hint))
                     } else {
                         anyhow!("HTTP {code}")
                     }
@@ -952,15 +980,16 @@ pub(super) fn probe(a: &crate::config::ApiEngine, lang: &str) -> Result<()> {
                 403 => "probe.access",
                 404 => "probe.not_found",
                 429 => "probe.limit",
-                400 | 405 => {
-                    native_gemini_hint(a, code, &response.into_string().unwrap_or_default())
-                        .unwrap_or(if code == 400 {
+                400 | 405 | 422 => {
+                    let body = response.into_string().unwrap_or_default();
+                    native_gemini_hint(a, code, &body)
+                        .or_else(|| openai_responses_hint(a, code, &body))
+                        .unwrap_or(if matches!(code, 400 | 422) {
                             "probe.params"
                         } else {
                             "probe.rejected"
                         })
                 }
-                422 => "probe.params",
                 _ => "probe.rejected",
             };
             bail!("HTTP {code} · {}", t(lang, key));
@@ -1071,7 +1100,7 @@ fn rate_limit_at(header: Option<&str>, body: &str) -> Option<f64> {
 /// Endpoints with one address and key share a limit, whatever the model. Hold their requests together,
 /// or each parallel task would use up the next minute's requests finding out for itself.
 fn limit_key(a: &crate::config::ApiEngine) -> String {
-    crate::review_task::digest(format!("{}\n{}", a.base_url.trim_end_matches('/'), a.key))
+    crate::util::digest(format!("{}\n{}", a.base_url.trim_end_matches('/'), a.key))
 }
 
 fn held() -> &'static Mutex<HashMap<String, Instant>> {
@@ -1733,7 +1762,8 @@ impl Talk<'_> {
 
     /// A request was answered and not cut: what it held reached the model.
     fn delivered(&mut self) -> Result<()> {
-        use crate::review_task::{digest, Read, Source};
+        use crate::review_context::{Read, Source};
+        use crate::util::digest;
         let mut reads = Vec::new();
         let first_range = self.seen_ranges.len();
         for c in self.calls.iter_mut().filter(|c| !c.removed && !c.delivered) {
@@ -2010,6 +2040,7 @@ fn merge_batch_outcomes(
     let mut seen_resolved = std::collections::HashSet::new();
     let mut summaries: Vec<String> = Vec::new();
     let mut unable_reasons: Vec<String> = Vec::new();
+    let mut merged = Verdict::default();
     let mut approve_recommended = true;
     let mut requests = 0u64;
     let mut input = 0u64;
@@ -2033,6 +2064,7 @@ fn merge_batch_outcomes(
         partial_usage |= o.partial_usage;
         combined_seen.extend(o.seen);
         missing_ranges.extend(o.missing_ranges);
+        merged.add_verification_notes(&o.verdict.verification_notes);
         approve_recommended &= o.verdict.approve_recommended;
         let s = o.verdict.summary.trim();
         if !s.is_empty() {
@@ -2096,13 +2128,12 @@ fn merge_batch_outcomes(
 
     Outcome {
         verdict: Verdict {
-            coverage: vec![],
             resolved,
             summary,
             findings,
             approve_recommended,
             unable_reason,
-            meta: Default::default(),
+            ..merged
         },
         model,
         requests,
@@ -2418,6 +2449,9 @@ fn converse(
                     if let Some(hint) = native_gemini_hint(&cfg.review.api, code, &text) {
                         return Err(native_protocol_error(cfg, code, hint));
                     }
+                    if let Some(hint) = openai_responses_hint(&cfg.review.api, code, &text) {
+                        bail!("HTTP {code} · {}", crate::i18n::t(&cfg.language, hint));
+                    }
                     if too_long(code, &text) {
                         t.narrow(after_refusal(&text, sent), &key)?;
                         retry("context_limit");
@@ -2666,9 +2700,9 @@ fn converse(
                     || json!({"request": requests, "covered_turns": covered_turns}),
                 );
                 t.msgs.push(json!({"role":"user", "content": if en {
-                    "All assigned diffs have been delivered. Give the JSON verdict now using the evidence collected. Report essential missing context in unable_reason. Omit unverified claims."
+                    "All assigned diffs have been delivered. Give the JSON verdict now using the evidence collected. Reserve unable_reason for missing essential static evidence. Put optional runtime checks in verification_notes."
                 } else {
-                    "已送达全部分配的补丁。请根据已有证据给出 JSON 结论，关键证据缺失时填写 unable_reason，排除未经证实的推测。"
+                    "已送达全部分配的补丁。请根据已有证据给出 JSON 结论，缺少关键静态证据时填写 unable_reason，运行验证建议放入 verification_notes。"
                 }}));
             } else if stale >= STALE_TURNS && !closing {
                 crate::warn!(
@@ -2689,9 +2723,9 @@ fn converse(
                 );
                 let hint = if remaining.is_empty() {
                     if en {
-                        "Check which changed files and earlier issues still need evidence. If coverage is complete, give the concise JSON verdict now. Otherwise batch independent lookups for the remaining questions in one turn. Use existing results for facts already checked. Record essential gaps in unable_reason.".to_string()
+                        "Check which changed files and earlier issues still need evidence. If coverage is complete, give the concise JSON verdict now. Otherwise batch independent lookups for the remaining questions in one turn. Use existing results for facts already checked. Record essential static gaps in unable_reason and runtime checks in verification_notes.".to_string()
                     } else {
-                        "核对还有哪些改动文件和历史问题缺证据。已覆盖就直接给精简 JSON 结论。还有具体疑点时，把独立查询放在同一轮，已核实的事实复用已有结果。影响判断的证据缺口写入 unable_reason。".to_string()
+                        "核对还有哪些改动文件和历史问题缺证据。已覆盖就直接给精简 JSON 结论。还有具体疑点时，把独立查询放在同一轮，已核实的事实复用已有结果。关键静态证据缺口写入 unable_reason，运行验证建议放入 verification_notes。".to_string()
                     }
                 } else {
                     let sample = format_unseen_sample(&remaining, &t.missing_ranges(), en);
@@ -3384,6 +3418,51 @@ mod tests {
         assert_eq!(bodies(&f).len(), 3);
     }
 
+    #[test]
+    fn reasoning_effort_tool_conflict_hints_openai_responses_without_echoing_secrets() {
+        let rejected = json!({"error":{
+            "param":"reasoning_effort",
+            "message":"On this model, function tools conflict with the default 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses supports your model and settings. sk-test"
+        }}).to_string();
+        let mut api = crate::config::ApiEngine {
+            protocol: "openai".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            openai_responses_hint(&api, 400, &rejected),
+            Some("api.openai_responses")
+        );
+        api.protocol.clear();
+        assert_eq!(
+            openai_responses_hint(&api, 422, &rejected),
+            Some("api.openai_responses")
+        );
+        api.protocol = "openai-responses".into();
+        assert_eq!(openai_responses_hint(&api, 400, &rejected), None);
+        api.protocol = "openai".into();
+        assert_eq!(
+            openai_responses_hint(&api, 400, r#"{"error":{"message":"bad model"}}"#),
+            None
+        );
+
+        let f = fake::serve(vec![(ROUTE, 400, rejected.clone()), (ROUTE, 400, rejected)]);
+        let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
+        let cfg = config(&f.url, 0);
+        let review = Api
+            .ask(&cfg, &pr("a"), &wt, &ctx, "", "GitHub")
+            .unwrap_err();
+        let test = probe(&cfg.review.api, "zh-CN").unwrap_err();
+        let expected_en = crate::i18n::t("en", "api.openai_responses");
+        let expected_zh = crate::i18n::t("zh-CN", "api.openai_responses");
+        assert!(review.to_string().contains("HTTP 400"));
+        assert!(review.to_string().contains(&expected_en));
+        assert!(!review.to_string().contains("sk-test"));
+        assert!(test.to_string().contains("HTTP 400"));
+        assert!(test.to_string().contains(&expected_zh));
+        assert!(!test.to_string().contains("sk-test"));
+        assert_eq!(bodies(&f).len(), 2);
+    }
+
     fn stream(chunks: &[Value]) -> fake::Route<'static> {
         let mut body = String::from(": keep-alive\r\n\r\n");
         for chunk in chunks {
@@ -4041,6 +4120,31 @@ mod tests {
     }
 
     #[test]
+    fn static_review_can_suggest_a_runtime_check_without_another_request() {
+        let answer = json!({
+            "summary":"Checked the build workflow", "findings":[], "resolved":[],
+            "approve_recommended":true, "unable_reason":"",
+            "verification_notes":["Confirm that CI uploads the Xcode archive"]
+        });
+        let f = fake::serve(vec![(ROUTE, 200, reply(&answer.to_string()))]);
+        let (_d, wt, ctx) = setup(&diff_of("ci/release.yml", 3));
+        let v = Api
+            .ask(&config(&f.url, 0), &pr("alice"), &wt, &ctx, "", "GitHub")
+            .unwrap();
+        assert!(v.approve_recommended && !v.partial() && v.findings.is_empty());
+        assert_eq!(
+            v.verification_notes,
+            ["Confirm that CI uploads the Xcode archive"]
+        );
+        let requests = bodies(&f);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("verification_notes:[string]"));
+    }
+
+    #[test]
     fn a_small_change_goes_whole_into_the_message_and_tools_are_offered() {
         let f = fake::serve(vec![(ROUTE, 200, reply(&verdict(true)))]);
         let (_d, wt, ctx) = setup(&diff_of("src/main.rs", 3));
@@ -4442,7 +4546,7 @@ mod tests {
         fs::write(wt.join("src/long.rs"), lines).unwrap();
         // with a long description, src/big.rs (one page of about 4 KB) does not go into the first message
         let mut p = pr("alice");
-        p.body = "x".repeat(5500);
+        p.body = "x".repeat(5300);
         let v = Api
             .ask(&config(&f.url, 24), &p, &wt, &ctx, "", "GitHub")
             .unwrap();
@@ -4685,7 +4789,7 @@ mod tests {
         // a long description leaves no room for the diffs in the first message; each diff is one page
         let mut p = pr("alice");
         // padding tuned so the rest of the window holds one diff: shrink it when the review prompt grows
-        p.body = "x".repeat(3100);
+        p.body = "x".repeat(2900);
         let v = Api
             .ask(&config(&f.url, 20), &p, &wt, &ctx, "", "GitHub")
             .unwrap();
@@ -4732,7 +4836,7 @@ mod tests {
         let (_d, wt, ctx) = setup(&diff);
         let mut p = pr("alice");
         // padding tuned so the rest of the window holds one diff: shrink it when the review prompt grows
-        p.body = "x".repeat(3100);
+        p.body = "x".repeat(2900);
         let v = Api
             .ask(&config(&f.url, 20), &p, &wt, &ctx, "", "GitHub")
             .unwrap();
@@ -4939,7 +5043,7 @@ mod tests {
             (ROUTE, 200, reply(&verdict(true))),
         ]);
         let mut p = pr("alice");
-        p.body = "背景说明。".repeat(200); // 3 KB
+        p.body = "背景说明。".repeat(180); // 3 KB
         let cfg = config(&f.url, 16);
         let v = Api.ask(&cfg, &p, &wt, &ctx, "", "GitHub").unwrap();
         let b = bodies(&f);
@@ -5946,6 +6050,7 @@ approve_recommended: {} unable: {:?}",
                 coverage: vec![],
                 resolved: vec![],
                 summary: "batch 1".into(),
+                verification_notes: vec!["Verify SDK callback".into()],
                 findings: vec![open_finding],
                 approve_recommended: false,
                 unable_reason: String::new(),
@@ -5978,6 +6083,7 @@ approve_recommended: {} unable: {:?}",
                     },
                 ],
                 summary: "batch 2".into(),
+                verification_notes: vec!["Verify SDK callback".into(), "Check archive".into()],
                 findings: vec![dup_finding],
                 approve_recommended: true,
                 unable_reason: String::new(),
@@ -6003,6 +6109,11 @@ approve_recommended: {} unable: {:?}",
         );
         assert_eq!(merged.verdict.findings.len(), 1);
         assert_eq!(merged.verdict.findings[0].issue_id, "id-1");
+        assert_eq!(
+            merged.verdict.verification_notes,
+            ["Verify SDK callback", "Check archive"]
+        );
+        assert!(!merged.verdict.approve_recommended);
         assert_eq!(merged.verdict.resolved.len(), 1);
         assert_eq!(merged.verdict.resolved[0].issue_id, "id-2");
     }

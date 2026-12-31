@@ -14,6 +14,12 @@ use anyhow::{bail, Context, Result};
 
 use crate::paths;
 
+/// Stable SHA-256 identity for review policy and runtime evidence.
+pub(crate) fn digest(data: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data.as_ref()))
+}
+
 // ---------------------------------------------------------------- logging
 
 struct Logger {

@@ -95,8 +95,9 @@ impl Engine {
                 Stage::Early => false,
                 Stage::Direct => !latest.author.eq_ignore_ascii_case(&self.me),
                 Stage::Fallback => {
-                    !self.cfg.review.required_checks(&latest.repo, &self.me)
-                        && review::always_approve(&self.cfg, &latest, &self.me)
+                    let repo_cfg = self.cfg.for_repo(&latest.repo, &self.me);
+                    !repo_cfg.review.required_checks(&latest.repo, &self.me)
+                        && review::always_approve(&repo_cfg, &latest, &self.me)
                 }
                 Stage::Final => {
                     let verdict = e.verdict.as_ref().context("missing review verdict")?;

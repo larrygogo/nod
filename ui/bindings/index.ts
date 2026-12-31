@@ -134,7 +134,11 @@ run_id: string,
 /**
  * The commit, short.
  */
-sha: string, at: number, engine: string, summary: string, event: string | null, url: string | null, comment_url: string | null, direct: boolean, withdrawn: boolean, model: string, error: string | null, tries: number, findings: Array<FindingView>,
+sha: string, at: number, engine: string, summary: string,
+/**
+ * Advisory checks for this run, included only when the detail view needs them.
+ */
+verification_notes?: Array<string>, event: string | null, url: string | null, comment_url: string | null, direct: boolean, withdrawn: boolean, model: string, error: string | null, tries: number, findings: Array<FindingView>,
 /**
  * Input tokens of the review, how many of them came from the endpoint's prompt cache, and its output tokens; none
  * = not known.

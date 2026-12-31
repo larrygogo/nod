@@ -140,7 +140,7 @@ fn set_paused_file(p: bool) {
 }
 
 pub fn configured() -> bool {
-    config::exists()
+    crate::config_store::exists()
 }
 
 /// The worker's command line: this same program with the internal worker argument.

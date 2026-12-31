@@ -5,6 +5,26 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-31
+
+### Added
+
+- Named review profiles with repository pattern binding, per-profile engine, model, timeout, request limit, and approval overrides, plus automatic migration from legacy global and per-repository settings.
+- Static review `verification_notes` for checks left to CI or manual confirmation. Notes stay attached to each round without counting as findings or blocking automatic approval on their own.
+- PR author avatars in the Reviews list and author filter menu (#39).
+
+### Changed
+
+- Migrated frontend styling to Tailwind CSS v4 with a single global stylesheet (`ui/styles.css`) and refreshed the Overview, Reviews, Plugins, Settings, and Setup interfaces.
+- Separated configuration persistence (`config_store`) and runtime review context (`review_context`) from the configuration domain layer.
+
+### Fixed
+
+- Stop infinite retry loops when the remote PR ref repeatedly disagrees with host metadata during checkout (`HeadMoved`). Nod now refreshes PR metadata first, marks closed PRs as closed, resets the retry counter when the host head or base moves, and fails with a clear error and coverage hold after 3 consecutive mismatches while logging short expected vs. fetched SHAs.
+- Detect HTTP 400/422 OpenAI Chat Completions errors caused by `reasoning_effort` conflicting with function tools and return a fixed actionable hint to switch to the OpenAI Responses protocol without echoing upstream response bodies or triggering the Gemini native protocol banner.
+- Include truncated `issue_id` and status details in `invalid or repeated resolution` and `conflicting issue IDs` errors, and classify `conflicting issue IDs` as a reply validation error in the UI.
+- Fixed author dropdown clipping in Reviews (#39) and included follow-up display, review pipeline, security adapter, and statistics fixes (#40).
+
 ## [0.1.15] - 2026-12-25
 
 ### Added

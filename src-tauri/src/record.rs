@@ -46,6 +46,8 @@ pub struct Round {
     pub at: f64,
     pub engine: String,
     pub summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verification_notes: Vec<String>,
     pub findings: Vec<review::Finding>,
     pub resolved: Vec<review::Resolution>,
     /// The comments posted ahead of an approval that waited for CI.
@@ -241,6 +243,9 @@ pub struct Entry {
     /// Times the engine said it is out of quota (or rate limited) for this commit. These do not use up attempts.
     #[serde(skip_serializing_if = "is_zero")]
     pub waits: u32,
+    /// Consecutive checkout retries when the remote PR ref disagreed with host metadata.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub head_moved_retries: u32,
     /// The commit whose review comments are already on the code host, posted while the approval waits for CI.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comment_sha: String,
@@ -313,6 +318,7 @@ impl Entry {
     pub fn select_revision(&mut self, pr: &crate::forge::Pr) {
         if !self.matches_pr(pr) {
             self.coverage_blocked = false;
+            self.head_moved_retries = 0;
         }
         self.sha.clone_from(&pr.head);
         self.base_ref.clone_from(&pr.base);
@@ -460,6 +466,7 @@ impl Entry {
         self.attempts = 0;
         self.post_attempts = 0;
         self.waits = 0;
+        self.head_moved_retries = 0;
         self.debounce_until = 0.;
         self.retry_at = 0.0;
         self.error = None;

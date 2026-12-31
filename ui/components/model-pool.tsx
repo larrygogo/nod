@@ -5,7 +5,7 @@ import { api, enabledEngines, getPath, poolOf, setPath, setPool, type ApiEndpoin
 import { useStore } from "../store";
 import { Icon } from "../icons";
 import { t } from "../i18n";
-import { InfoTip } from "../ui";
+import { INPUT_CLASS, IconButton, InfoTip, LinkButton, Spinner, cx } from "../ui";
 import { MODEL_FIELDS, ModelPicker } from "./engine-choice";
 
 /** Where `engine` keeps the model it is set to use. */
@@ -53,7 +53,7 @@ export function savePool(c: Config, engine: string, list: PoolModel[]) {
 export function WeightInput({ value, onChange, disabled, label, min = 0, title }: {
   value: number; onChange: (n: number) => void; disabled?: boolean; label: string; min?: number; title?: string;
 }) {
-  return <input class="input" type="number" min={min} max={100} value={value} disabled={disabled} aria-label={label} title={title}
+  return <input class={cx(INPUT_CLASS, "text-right tabular-nums")} type="number" min={min} max={100} value={value} disabled={disabled} aria-label={label} title={title}
     onInput={(e) => {
       const el = e.target as HTMLInputElement;
       if (el.value === "") return; // typing over the number: wait for a digit
@@ -91,17 +91,19 @@ export function ModelTest({ engine, model, endpoint, children }: {
   const name = model || t("ov.eng.default_model");
   const title = missing ? t("pool.test_missing") : t("pool.test_help", { model: name });
   return <>
-    <div class="model-actions">
-      <button class="link small" disabled={busy || missing} onClick={test} title={title}
+    <div class="flex items-center gap-[2px] h-8">
+      <LinkButton small class="w-9 h-7 justify-center" disabled={busy || missing} onClick={test} title={title}
         aria-label={busy ? t("pool.testing", { model: name }) : title} aria-busy={busy}>
-        {busy ? <span class="spinner" /> : t("pool.test")}
-      </button>
+        {busy ? <Spinner /> : t("pool.test")}
+      </LinkButton>
       {children}
     </div>
-    {result && !busy && <div class={`model-test-result small ${result.error === undefined ? "good" : "bad"}`} role="status">
-      <Icon name={result.error === undefined ? "check-circle" : "alert"} size={14} />
-      {result.error === undefined ? t("pool.test_ok", { ms: result.ms }) : t("pool.test_failed", { ms: result.ms, error: result.error })}
-    </div>}
+    {result && !busy && (
+      <div class={cx("col-span-full flex items-center gap-[6px] wrap-anywhere pb-1 text-[12px]", result.error === undefined ? "text-good" : "text-bad")} role="status">
+        <Icon name={result.error === undefined ? "check-circle" : "alert"} size={14} />
+        {result.error === undefined ? t("pool.test_ok", { ms: result.ms }) : t("pool.test_failed", { ms: result.ms, error: result.error })}
+      </div>
+    )}
   </>;
 }
 
@@ -115,33 +117,32 @@ export function ModelPool({ engine, engineName }: { engine: string; engineName: 
   // at least one model keeps a weight: an engine switched on with every weight at 0 would still review with its own model
   const put = (list: PoolModel[]) => { if (list.some((m) => m.weight > 0)) edit((c) => savePool(c, engine, list)); };
   return (
-    <div class="field pool">
-      <span class="field-label">{t("pool.title")}</span>
-      <InfoTip text={t("pool.help")} />
-      <div class="pool-grid">
-        <span class="muted small">{t("pick.model")}</span>
-        <span class="muted small">{t("pool.weight")}</span>
-        <span class="muted small" title={t("pool.chance_help")}>{t("pool.chance")}</span>
+    <div class="relative col-span-full flex flex-col gap-[6px] min-w-0">
+      <span class="text-text-2 text-[12px] font-medium">{t("pool.title")}</span>
+      <InfoTip text={t("pool.help")} class="absolute! top-[1px] right-0 ml-0" />
+      <div class="grid grid-cols-[minmax(0,1fr)_64px_44px_auto] gap-x-2 gap-y-[6px] items-start">
+        <span class="text-text-2 text-[12px]">{t("pick.model")}</span>
+        <span class="text-text-2 text-[12px]">{t("pool.weight")}</span>
+        <span class="text-text-2 text-[12px]" title={t("pool.chance_help")}>{t("pool.chance")}</span>
         <span />
         {rows.map((r, i) => {
-          // the last model with a weight stays in: an engine switched on always reviews with something
           const last = r.weight > 0 && rows.filter((x) => x.weight > 0).length === 1;
           return (
-          <div class="pool-row" key={`${i}`}>
+          <div class="contents" key={`${i}`}>
             <ModelPicker engine={engine} engineName={engineName} value={r.model} quiet
               onChange={(v) => put(rows.map((x, j) => (j === i ? { ...x, model: v } : x)))} />
             <WeightInput value={r.weight} label={t("pool.weight")} min={last ? 1 : 0} title={last ? t("pool.last") : undefined}
               onChange={(w) => put(rows.map((x, j) => (j === i ? { ...x, weight: w } : x)))} />
-            <span class={`pool-chance${r.weight ? "" : " muted"}`} title={off ? t("pool.off") : t("pool.chance_help")}>{off ? "—" : chanceOf(draft, engine, r.weight) || "—"}</span>
+            <span class={cx("h-[30px] inline-flex items-center justify-end tabular-nums text-[12.5px]", !r.weight && "text-text-2")} title={off ? t("pool.off") : t("pool.chance_help")}>{off ? "—" : chanceOf(draft, engine, r.weight) || "—"}</span>
             <ModelTest engine={engine} model={r.model}>
-              {rows.length > 1 && <button class="icon-btn" aria-label={t("btn.remove")} title={last ? t("pool.last") : t("btn.remove")} disabled={last}
-                onClick={() => put(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>}
+              {rows.length > 1 && <IconButton icon="trash" label={t("btn.remove")} title={last ? t("pool.last") : t("btn.remove")} disabled={last}
+                onClick={() => put(rows.filter((_, j) => j !== i))} />}
             </ModelTest>
           </div>
           );
         })}
       </div>
-      <button class="link small api-add-model" onClick={() => put([...rows, { model: "", weight: 1 }])}><Icon name="plus" size={13} />{t("pool.add")}</button>
+      <LinkButton small class="gap-1! self-start mt-[2px]" onClick={() => put([...rows, { model: "", weight: 1 }])}><Icon name="plus" size={13} />{t("pool.add")}</LinkButton>
     </div>
   );
 }

@@ -7,6 +7,7 @@
     "summary": {"type": "string"},
     "approve_recommended": {"type": "boolean"},
     "unable_reason": {"type": "string"},
+    "verification_notes": {"type": "array", "items": {"type": "string"}},
     "resolved": {
       "type": "array",
       "items": {

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+mod profile;
 pub(crate) mod quality;
+pub use profile::ReviewProfile;
 
 pub const LANGUAGES: [&str; 2] = ["zh-CN", "en"];
 pub const APPROVE_MODES: [&str; 2] = ["auto", "never"];
@@ -213,7 +215,7 @@ impl Review {
             serde_json::to_vec(&(1, effective, self.followup()))
         }
         .expect("review policy contains only settings");
-        crate::review_task::digest(data)
+        crate::util::digest(data)
     }
 }
 
@@ -814,14 +816,6 @@ impl ForgeAccount {
     pub fn secret_name(&self) -> String {
         format!("forge.{}.token", self.id)
     }
-
-    /// The account's token (keychain, or the saved settings as a fallback).
-    pub fn token(&self) -> String {
-        if !self.token.is_empty() {
-            return self.token.clone();
-        }
-        crate::secrets::get(&self.secret_name()).unwrap_or_default()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -835,6 +829,12 @@ pub struct Config {
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
     pub plugins: toml::Table,
     pub review: Review,
+    /// Named review profiles bound to repositories; when empty, top-level [review] / [approve] apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_profiles: Vec<ReviewProfile>,
+    /// Default profile ID used when no repository pattern matches; empty falls back to globals.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_profile: String,
     pub scope: Scope,
     pub approve: Approve,
     pub daemon: Daemon,
@@ -851,11 +851,14 @@ pub struct Config {
     /// Runtime only: the model picked with `engine_first`; empty = the engine's models drawn as usual.
     #[serde(skip)]
     pub model_first: String,
+    /// Runtime only: active profile ID applied by `for_repo`.
+    #[serde(skip)]
+    pub active_profile: String,
     /// Bound only for the duration of one scheduled task.
     #[serde(skip)]
-    pub(crate) task: Option<std::sync::Arc<dyn crate::review_task::TaskBudget>>,
+    pub(crate) task: Option<std::sync::Arc<dyn crate::review_context::TaskBudget>>,
     #[serde(skip)]
-    pub(crate) inputs: Option<std::sync::Arc<crate::review_task::Inputs>>,
+    pub(crate) inputs: Option<std::sync::Arc<crate::review_context::Inputs>>,
     #[serde(skip)]
     pub(crate) assignment: String,
 }
@@ -867,6 +870,8 @@ impl Default for Config {
             forges: vec![],
             plugins: toml::Table::new(),
             review: Review::default(),
+            review_profiles: vec![],
+            default_profile: String::new(),
             scope: Scope::default(),
             approve: Approve::default(),
             daemon: Daemon::default(),
@@ -875,6 +880,7 @@ impl Default for Config {
             test_direct_button_on_own_pr: false,
             engine_first: String::new(),
             model_first: String::new(),
+            active_profile: String::new(),
             task: None,
             inputs: None,
             assignment: String::new(),
@@ -954,6 +960,7 @@ impl Config {
         for e in [&mut r.engine, &mut r.fallback]
             .into_iter()
             .chain(r.per_repo.iter_mut().map(|x| &mut x.engine))
+            .chain(self.review_profiles.iter_mut().map(|p| &mut p.engine))
         {
             if e == "gemini" {
                 *e = "antigravity".into();
@@ -1323,6 +1330,102 @@ impl Config {
                 ));
             }
         }
+        let mut profile_ids = std::collections::HashSet::new();
+        if self.review_profiles.len() > 64 {
+            errs.push("review_profiles: at most 64 profiles".into());
+        }
+        for (i, p) in self.review_profiles.iter().enumerate() {
+            let tag = format!("review_profiles[{}]", i + 1);
+            let id_ok = !p.id.is_empty()
+                && p.id.len() <= 64
+                && p.id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !id_ok || !profile_ids.insert(&p.id) {
+                errs.push(format!(
+                    "{tag}: id {:?} must be unique ASCII alphanumeric, '-' or '_'",
+                    p.id
+                ));
+            }
+            if p.name.trim().is_empty() || p.name.len() > 64 || p.name.chars().any(char::is_control)
+            {
+                errs.push(format!("{tag}: name must be non-empty (up to 64 bytes)"));
+            }
+            for pat in &p.repos {
+                if !is_repo_pattern(pat) {
+                    errs.push(format!(
+                        "{tag}: {:?} is not a valid repository pattern",
+                        pat
+                    ));
+                }
+            }
+            if !p.engine.is_empty() && !engine_ok(&p.engine) {
+                errs.push(format!("{tag}: engine {:?} is not configured", p.engine));
+            }
+            if !p.approve_mode.is_empty() && !APPROVE_MODES.contains(&p.approve_mode.as_str()) {
+                errs.push(format!(
+                    "{tag}: approve_mode must be one of {APPROVE_MODES:?} or empty"
+                ));
+            }
+            if p.preferred_models.iter().any(|(role, pick)| {
+                !matches!(
+                    role.as_str(),
+                    "lead" | "module" | "bugs" | "verify" | "contract" | "quality"
+                ) || pick.engine.trim().is_empty()
+                    || pick.engine.chars().any(char::is_control)
+                    || pick.model.chars().any(char::is_control)
+            }) {
+                errs.push(format!(
+                    "{tag}: preferred_models contains an invalid role or model"
+                ));
+            }
+            if let Some(s) = &p.smart {
+                if [s.files, s.changed_lines, s.modules].contains(&0) {
+                    errs.push(format!("{tag}: smart thresholds must be >= 1"));
+                }
+            }
+            if let Some(lines) = p.context_lines {
+                if !(1..=100).contains(&lines) {
+                    errs.push(format!("{tag}: context_lines must be between 1 and 100"));
+                }
+            }
+            if let Some(v) = p.timeout_min {
+                if !v.is_finite() || v < 0.0 {
+                    errs.push(format!("{tag}: timeout_min must be >= 0"));
+                }
+            }
+            if let Some(v) = p.recheck_timeout_seconds {
+                if v < 15 {
+                    errs.push(format!("{tag}: recheck_timeout_seconds must be >= 15"));
+                }
+            }
+            let max_children = p
+                .max_children
+                .unwrap_or(self.review.orchestration.max_children);
+            let parallel_per_pr = p
+                .parallel_per_pr
+                .unwrap_or(self.review.orchestration.parallel_per_pr);
+            let max_replans = p
+                .max_replans
+                .unwrap_or(self.review.orchestration.max_replans);
+            if !(1..=32).contains(&max_children)
+                || !(1..=8).contains(&parallel_per_pr)
+                || parallel_per_pr > max_children
+                || max_replans > 3
+            {
+                errs.push(format!("{tag}: max_children 1..32, parallel_per_pr 1..8 (at most max_children), max_replans 0..3"));
+            }
+            let eff_followup = p.followup.unwrap_or_else(|| self.review.followup());
+            if eff_followup == Followup::DualFull && max_children < 2 {
+                errs.push(format!("{tag}: dual_full requires max_children >= 2"));
+            }
+        }
+        if !self.default_profile.is_empty() && !profile_ids.contains(&self.default_profile) {
+            errs.push(format!(
+                "default_profile {:?} does not match any review profile id",
+                self.default_profile
+            ));
+        }
         if !self.forges.is_empty() && !self.forges.iter().any(|a| a.enabled) {
             errs.push("forges: enable at least one code host account".into());
         }
@@ -1412,29 +1515,6 @@ pub fn load_from(path: &Path, validate: bool) -> Result<Config> {
     }
 }
 
-/// The saved configuration (from the database), as stored: defaults when there is none yet.
-pub fn load_saved(validate: bool) -> Result<Config> {
-    let Some(text) = crate::db::config_text() else {
-        if validate {
-            return Err(anyhow!(
-                "no configuration yet; finish the setup in the Nod window first"
-            ));
-        }
-        return Ok(Config::default());
-    };
-    let cfg = parse(&text).map_err(|e| anyhow!("saved configuration: {e}"))?;
-    if validate {
-        cfg.validate()
-    } else {
-        Ok(cfg)
-    }
-}
-
-/// Whether a configuration was saved.
-pub fn exists() -> bool {
-    crate::db::config_text().is_some()
-}
-
 /// The configuration as TOML: how it is stored, and what "Export" writes.
 pub fn dumps(cfg: &Config) -> String {
     format!(
@@ -1442,11 +1522,6 @@ pub fn dumps(cfg: &Config) -> String {
 {}",
         toml::to_string_pretty(cfg).unwrap_or_default()
     )
-}
-
-/// Save the configuration to the database.
-pub fn save(cfg: &Config) -> Result<()> {
-    crate::db::save_config_text(&dumps(cfg))
 }
 
 #[cfg(test)]
@@ -2018,5 +2093,111 @@ max_diff_kb = 64
                 assert!(base.validate_account(&acc(bad)).is_err(), "{kind} {bad:?}");
             }
         }
+    }
+
+    #[test]
+    fn review_profiles_roundtrip_resolve_and_validate() {
+        let legacy = parse("[review]\ntimeout_min = 12")
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(!legacy.has_profiles());
+        assert!(!dumps(&legacy).contains("review_profiles"));
+        assert!(!dumps(&legacy).contains("default_profile"));
+
+        let text = r#"
+default_profile = "daily"
+
+[review]
+engines = ["claude", "codex", "api"]
+timeout_min = 20
+[review.api]
+base_url = "https://example.com/v1"
+model = "lead-m"
+
+[[review_profiles]]
+id = "daily"
+name = "Daily"
+mode = "single"
+followup = "same_targeted"
+callers = "off"
+
+[[review_profiles]]
+id = "core"
+name = "Core Strict"
+repos = ["acme/*", "group/sub/repo"]
+mode = "multi"
+followup = "dual_full"
+callers = "required"
+engine = "codex"
+timeout_min = 45
+max_requests = 30
+max_children = 4
+parallel_per_pr = 2
+approve_mode = "never"
+[review_profiles.preferred_models]
+lead = { engine = "api", model = "lead-m" }
+"#;
+        let cfg = parse(text).unwrap().validate().unwrap();
+        assert!(cfg.has_profiles());
+        assert_eq!(
+            parse(&dumps(&cfg)).unwrap().review_profiles,
+            cfg.review_profiles
+        );
+
+        // Matched repo uses `core`
+        let core = cfg.for_repo("acme/api", "me");
+        assert_eq!(core.active_profile, "core");
+        assert!(!core.has_profiles());
+        assert_eq!(core.review.orchestration.mode, ReviewMode::Multi);
+        assert_eq!(core.review.followup(), Followup::DualFull);
+        assert_eq!(core.review.orchestration.callers, Callers::Required);
+        assert_eq!(core.review.timeout_min, 45.0);
+        assert_eq!(core.review.max_requests, 30);
+        assert_eq!(core.review.orchestration.max_children, 4);
+        assert_eq!(core.review.orchestration.parallel_per_pr, 2);
+        assert_eq!(core.approve.mode, "never");
+        assert_eq!(core.review.per_repo[0].engine, "codex");
+        assert_eq!(
+            core.review.orchestration.preferred_models["lead"].model,
+            "lead-m"
+        );
+        // Idempotent when called again on resolved config
+        assert_eq!(core.for_repo("acme/api", "me").active_profile, "core");
+        assert_eq!(core.for_repo("other/repo", "me").approve.mode, "never");
+
+        // Multi-segment GitLab subgroup repo matches
+        assert_eq!(cfg.for_repo("group/sub/repo", "me").active_profile, "core");
+
+        // Unmatched repo falls back to default_profile (`daily`)
+        let daily = cfg.for_repo("other/repo", "me");
+        assert_eq!(daily.active_profile, "daily");
+        assert_eq!(daily.review.orchestration.mode, ReviewMode::Single);
+        assert_eq!(daily.review.timeout_min, 20.0);
+        assert_eq!(daily.approve.mode, "auto");
+
+        // Validation catches bad ids, duplicates, missing default, bad repos, dual_full room, parallel > max_children
+        for bad in [
+            "default_profile = \"missing\"\n[[review_profiles]]\nid = \"a\"\nname = \"A\"",
+            "[[review_profiles]]\nid = \"bad id\"\nname = \"A\"",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\n[[review_profiles]]\nid = \"a\"\nname = \"B\"",
+            "[[review_profiles]]\nid = \"a\"\nname = \"\"",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\nrepos = [\"invalid\"]",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\napprove_mode = \"yolo\"",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\nfollowup = \"dual_full\"\nmax_children = 1\nparallel_per_pr = 1",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\nmax_children = 2\nparallel_per_pr = 4",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\ntimeout_min = -1",
+            "[[review_profiles]]\nid = \"a\"\nname = \"A\"\nengine = \"nonexistent\"",
+        ] {
+            assert!(parse(bad).and_then(Config::validate).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn upgrade_rewrites_legacy_gemini_engine_in_review_profiles() {
+        let mut cfg =
+            parse("[[review_profiles]]\nid = \"p\"\nname = \"P\"\nengine = \"gemini\"").unwrap();
+        cfg.upgrade();
+        assert_eq!(cfg.review_profiles[0].engine, "antigravity");
     }
 }

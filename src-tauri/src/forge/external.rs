@@ -24,7 +24,7 @@ impl ExternalForge {
         let m = external::find(name)?;
         let mut settings = serde_json::to_value(&acc.settings).unwrap_or(json!({}));
         settings["url"] = json!(acc.url);
-        settings["token"] = json!(acc.token());
+        settings["token"] = json!(crate::forge::account_token(acc));
         Ok(Self::from_host(Host::new(m, settings, "en"), &acc.url))
     }
 

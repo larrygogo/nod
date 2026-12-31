@@ -3,7 +3,7 @@
 use super::api_tools::{is_low_value, is_secondary_path, FileDiff, Tools};
 use crate::config::{Callers, Config};
 use crate::review::Verdict;
-use crate::review_task::{Inputs, Window};
+use crate::review_context::{Inputs, Window};
 use regex_lite::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

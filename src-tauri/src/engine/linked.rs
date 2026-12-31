@@ -10,8 +10,7 @@ use crate::{
         linked::{ContractEdge, ContractFact, LinkedMember, LinkedPlan, LinkedReview},
         Entry,
     },
-    review_task::digest,
-    util::now,
+    util::{digest, now},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::params;

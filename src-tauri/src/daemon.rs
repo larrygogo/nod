@@ -742,12 +742,12 @@ impl Daemon {
             }
             // Same button on the same card is one event, even if the
             // transport delivers it twice. No card action can approve a hint.
-            let actor = crate::review_task::digest(serde_json::to_vec(&(
+            let actor = crate::util::digest(serde_json::to_vec(&(
                 &ids.open_id,
                 &ids.union_id,
                 &ids.user_id,
             ))?);
-            let id = crate::review_task::digest(serde_json::to_vec(&(
+            let id = crate::util::digest(serde_json::to_vec(&(
                 &self.account,
                 &ids.message_id,
                 run,

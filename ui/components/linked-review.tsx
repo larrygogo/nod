@@ -3,7 +3,7 @@ import { api, type Row } from "../api";
 import type { LinkedPreview, LinkedReview } from "../bindings";
 import { t, has } from "../i18n";
 import { useStore } from "../store";
-import { Button, Dialog, Select, TextInput, Note, errText } from "../ui";
+import { Button, Dialog, LinkButton, Note, Select, TextArea, TextInput, cx, errText } from "../ui";
 
 function label(name: string) {
   const key = "link." + name;
@@ -67,28 +67,28 @@ export function LinkedDialog({ initial, group, onBack, onClose }: DialogProps) {
     </Button>
   </>}>
     <Note>{t("link.about")}</Note>
-    <fieldset class="linked-input" disabled={busy || !!waiting}>
-      <span class="small muted">{t("link.account")}</span>
+    <fieldset class="grid gap-[10px] min-w-0 wrap-anywhere p-0 m-0 border-0" disabled={busy || !!waiting}>
+      <span class="text-[12px] text-text-2">{t("link.account")}</span>
       {group || accounts.length < 2 ? <strong>{account || "—"}</strong> :
         <Select value={account} options={accounts.map(a => [a,a])} onChange={v => { reset(); setAccount(v); }} />}
-      <label>{t("link.links")}
-        <textarea rows={3} class="input mono" value={raw} readOnly={!!group} aria-label={t("link.links")}
-          placeholder={"org/api#41\norg/sdk#89"} onInput={e => { reset(); setRaw(e.currentTarget.value); }} />
+      <label class="grid gap-[5px] min-w-0 wrap-anywhere">{t("link.links")}
+        <TextArea rows={3} mono value={raw} readOnly={!!group} aria-label={t("link.links")}
+          placeholder={"org/api#41\norg/sdk#89"} class="min-h-[66px]" onInput={v => { reset(); setRaw(v); }} />
       </label>
-      <label>{t("link.fields")}
+      <label class="grid gap-[5px] min-w-0 wrap-anywhere">{t("link.fields")}
         <TextInput value={fields} placeholder="amount, status" aria-label={t("link.fields")}
           onInput={v => { reset(); setFields(v); }} />
       </label>
     </fieldset>
-    <p class="small muted">{t("link.limits")}</p>
-    {result && <div class="linked-members">
-      {result.plan.members.map((m,i) => <div class="linked-member" key={m.key}>
-        {!result.issues.length && <span class="small muted">{t(i ? "link.in" : "link.out")}</span>}
-        <bdi class="mono">{m.key}</bdi>
-        <span class="small mono" title={m.head}>{m.head.slice(0,8)} → {m.base}</span>
+    <p class="text-[12px] text-text-2">{t("link.limits")}</p>
+    {result && <div class="grid gap-[10px] min-w-0 wrap-anywhere px-3 py-[10px] bg-surface-2 rounded-sm">
+      {result.plan.members.map((m,i) => <div class="flex items-baseline gap-x-[10px] gap-y-[5px] flex-wrap" key={m.key}>
+        {!result.issues.length && <span class="text-[12px] text-text-2">{t(i ? "link.in" : "link.out")}</span>}
+        <bdi class="font-mono text-[12px]">{m.key}</bdi>
+        <span class="text-[12px] font-mono ms-auto" title={m.head}>{m.head.slice(0,8)} → {m.base}</span>
       </div>)}
     </div>}
-    {!!result?.plan.criteria?.length && <p class="small">{t("link.criteria")} · {result.plan.criteria.join(", ")}</p>}
+    {!!result?.plan.criteria?.length && <p class="text-[12px]">{t("link.criteria")} · {result.plan.criteria.join(", ")}</p>}
     {result?.issues.map(msg => <Note tone="warn">{msg}</Note>)}
     {ready && !waiting && <Note tone="warn">{t("link.cost")}</Note>}
     {error && <Note tone="bad">{error}</Note>}
@@ -112,28 +112,29 @@ export function LinkedPanel({ row }: { row: Row }) {
     catch (e) { setError(errText(e)); }
     setRelease(false);
   };
-  return <section class="linked-panel">
-    <div class="linked-bar"><strong>{t("link.comment_only")}</strong>
-      <span class={"small " + (retryable && group.state !== "posted" ? "warn" : "muted")}>{label(group.state)}</span>
+  return <section class="grid gap-[10px] min-w-0 wrap-anywhere my-3 p-[14px] border border-border rounded-sm">
+    <div class="flex items-baseline gap-x-[10px] gap-y-[5px] flex-wrap">
+      <strong>{t("link.comment_only")}</strong>
+      <span class={cx("text-[12px]", retryable && group.state !== "posted" ? "text-warn" : "text-text-2")}>{label(group.state)}</span>
     </div>
-    {!!group.plan.criteria?.length && <div class="small">{t("link.criteria")} · {group.plan.criteria.join(", ")}</div>}
-    <div class="linked-members">
+    {!!group.plan.criteria?.length && <div class="text-[12px]">{t("link.criteria")} · {group.plan.criteria.join(", ")}</div>}
+    <div class="grid gap-[10px] min-w-0 wrap-anywhere px-3 py-[10px] bg-surface-2 rounded-sm">
       {group.plan.members.map((member, i) => {
         const peer = row.linked_members.find(([key]) => key === member.key);
         const facts = peer?.[2] ?? [];
         return <div key={member.key}>
-          <div class="linked-member">
-            <span class="small muted">{t(i ? "link.in" : "link.out")}</span>
-            <button class="link mono" onClick={() => go("reviews", row.account + "/" + member.key)}>{member.key}</button>
-            <span class="small muted" title={member.head}>{member.head.slice(0,8)} · {memberStatus(peer?.[1] ?? "stale")}</span>
+          <div class="flex items-baseline gap-x-[10px] gap-y-[5px] flex-wrap">
+            <span class="text-[12px] text-text-2">{t(i ? "link.in" : "link.out")}</span>
+            <LinkButton mono class="text-start wrap-anywhere" onClick={() => go("reviews", row.account + "/" + member.key)}>{member.key}</LinkButton>
+            <span class="text-[12px] text-text-2 ms-auto" title={member.head}>{member.head.slice(0,8)} · {memberStatus(peer?.[1] ?? "stale")}</span>
           </div>
           {group.plan.fields.map(field => {
             const f = facts.find(v => v.field === field);
             const edge = group.edges.find(e => e.consumer === member.key && e.field === field);
-            return <div class="small linked-fact" key={field}>
-              <span class="mono">{field} · {f && f.previous?.length && f.changed ? f.previous.join(" | ") + " → " : ""}{f ? f.types.join(" | ") : "—"}</span>
-              {f && <bdi class="muted mono">{f.path}:{f.line}</bdi>}
-              {edge && <strong class={edge.result === "incompatible" || edge.order === "bridge" ? "bad" : "muted"}>
+            return <div class="text-[12px] flex items-baseline gap-x-[10px] gap-y-[5px] flex-wrap mt-1" key={field}>
+              <span class="font-mono text-[12px]">{field} · {f && f.previous?.length && f.changed ? f.previous.join(" | ") + " → " : ""}{f ? f.types.join(" | ") : "—"}</span>
+              {f && <bdi class="text-text-2 font-mono text-[12px]">{f.path}:{f.line}</bdi>}
+              {edge && <strong class={cx("ms-auto", edge.result === "incompatible" || edge.order === "bridge" ? "text-bad" : "text-text-2")}>
                 {label(edge.result)}{edge.order && " · " + label(edge.order)}
               </strong>}
             </div>;
@@ -141,8 +142,8 @@ export function LinkedPanel({ row }: { row: Row }) {
         </div>;
       })}
     </div>
-    <div class="small muted">{t("link.local")}</div>
-    <div class="linked-bar">
+    <div class="text-[12px] text-text-2">{t("link.local")}</div>
+    <div class="flex items-baseline gap-x-[10px] gap-y-[5px] flex-wrap">
       {retryable && <Button small icon="refresh" disabled={!!ticket} onClick={() => setRebuild(true)}>{t("link.rebuild")}</Button>}
       <Button small kind="quiet" disabled={!!ticket} onClick={() => setRelease(true)}>{t("link.release")}</Button>
     </div>

@@ -83,6 +83,7 @@ struct World {
     dismissed: Vec<u64>,
     updates: Vec<(String, String)>,
     claude_fail: bool,
+    head_moved: bool,
     use_api: bool,
     asked: Vec<String>,
     discussions: Vec<String>,
@@ -295,6 +296,9 @@ impl Reviewer for Fake {
         since: Option<crate::reviewer::ReviewPoint<'_>>,
     ) -> Result<(PathBuf, PathBuf)> {
         self.w().since.push(since.map(|r| r.head.to_owned()));
+        if self.w().head_moved {
+            anyhow::bail!(crate::reviewer::HeadMoved);
+        }
         if let Some(router) = self.router() {
             return router.checkout(pr, since);
         }
@@ -800,6 +804,30 @@ fn every_review_is_a_round_of_its_own() {
     assert!(!r[1].findings.is_empty());
     // the newer commit was checked out to build on the first review
     assert_eq!(f.w().since, vec![None, Some(HEAD.to_string())]);
+}
+
+#[test]
+fn runtime_checks_stay_local_and_follow_the_normal_ci_gate() {
+    let (f, en, _dir) = setup();
+    let mut v = clean();
+    let note = "Check the APNs callback on a device";
+    v.verification_notes = vec![note.into()];
+    f.w().verdict = Some(v);
+    f.w().ci = "pending".into();
+    en.review_one(&f.pr());
+    let entry = e(&en);
+    assert_eq!(entry.status, "awaiting_ci");
+    assert!(f.w().posts.is_empty());
+    assert_eq!(entry.reasons, ["ci_pending"]);
+    let round = entry.reviewed_before("next").unwrap();
+    assert_eq!(round.verification_notes, [note]);
+    assert!(round.findings.is_empty() && !round.unable);
+
+    f.w().ci = "success".into();
+    en.finish_safe("o/r#1");
+    assert_eq!(f.w().posts, ["APPROVE"]);
+    assert!(!f.w().bodies[0].to_string().contains(note));
+    assert_eq!(e(&en).rounds[0].verification_notes, [note]);
 }
 
 #[test]
@@ -3565,4 +3593,59 @@ fn repeated_automatic_pushes_wait_for_one_stable_head_without_spending_requests(
     d.work_one(&f.pr());
     assert_eq!(f.w().asked.len(), 1);
     assert_eq!(e(&engine).sha, "cccccccc");
+}
+
+#[test]
+fn repeated_head_moved_stops_after_max_retries_and_handles_moved_or_closed_pr() {
+    let (f, en, _dir) = setup();
+    let pr = f.pr();
+    f.w().head_moved = true;
+
+    for expected_tries in 1..crate::engine::HEAD_MOVED_MAX_RETRIES {
+        en.review_one(&pr);
+        let entry = e(&en);
+        assert_eq!(entry.status, "retry");
+        assert_eq!(entry.head_moved_retries, expected_tries);
+        assert_eq!(entry.attempts, 0);
+        assert_eq!(entry.waits, 0);
+        assert!(entry.error.is_none());
+        en.store.with("o/r#1", |e| e.retry_at = 0.0);
+    }
+
+    en.review_one(&pr);
+    let entry = e(&en);
+    let expected_msg = crate::i18n::t(&en.cfg.language, "review.head_moved");
+    assert_eq!(entry.status, "failed");
+    assert_eq!(
+        entry.head_moved_retries,
+        crate::engine::HEAD_MOVED_MAX_RETRIES
+    );
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.waits, 0);
+    assert!(entry.coverage_blocked);
+    assert_eq!(entry.error.as_deref(), Some(expected_msg.as_str()));
+    assert_eq!(entry.rounds.len(), 1);
+    assert_eq!(
+        entry.rounds[0].error.as_deref(),
+        Some(expected_msg.as_str())
+    );
+
+    // If the host metadata already moved, reset the consecutive counter and retry.
+    en.store.with("o/r#1", |e| {
+        e.reset_for_retry();
+        e.head_moved_retries = 2;
+    });
+    f.w().pr_head = "bbbbbbbb".into();
+    en.review_one(&pr);
+    let entry = e(&en);
+    assert_eq!(entry.status, "retry");
+    assert_eq!(entry.head_moved_retries, 0);
+    assert_eq!(entry.attempts, 0);
+    assert!(entry.error.is_none());
+
+    // If the PR closed while head changed during checkout, mark it closed.
+    en.store.with("o/r#1", |e| e.retry_at = 0.0);
+    f.w().pr_state = "closed".into();
+    en.review_one(&pr);
+    assert_eq!(e(&en).status, "closed");
 }

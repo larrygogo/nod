@@ -103,6 +103,30 @@ fn smart_thresholds_and_ordered_repo_rules() {
 }
 
 #[test]
+fn lead_summary_preserves_optional_checks_from_both_lanes_without_granting_coverage() {
+    let mut plan = Plan::fixed(1, true);
+    plan.summary = Some("Static review complete".into());
+    let mut a = clean();
+    let mut b = clean();
+    a.meta.actual_models.push("alpha".into());
+    b.meta.actual_models.push("beta".into());
+    a.verification_notes = vec!["Check SDK behavior".into()];
+    b.verification_notes = vec!["Check SDK behavior".into(), "Try a release build".into()];
+    let v = merge::combine(&plan, &[a.clone(), b.clone()], true, true);
+    assert!(v.approve_recommended && !v.partial() && v.findings.is_empty());
+    assert_eq!(
+        v.verification_notes,
+        ["Check SDK behavior", "Try a release build"]
+    );
+    assert_eq!(v.summary, "Static review complete");
+
+    b.meta.unseen.push("missing.rs".into());
+    let held = merge::combine(&plan, &[a, b], true, true);
+    assert!(held.partial() && !held.approve_recommended);
+    assert_eq!(held.verification_notes, v.verification_notes);
+}
+
+#[test]
 fn lead_cannot_delete_downgrade_or_override_a_reviewer() {
     let mut p = Plan::fixed(1, true);
     p.summary = Some("Everything fine".into());

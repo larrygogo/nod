@@ -42,6 +42,7 @@ fn safe_persisted_error(text: &str) -> String {
         "api.native_gemini",
         "api.gemini_relay_rejected",
         "api.gemini_route",
+        "api.openai_responses",
     ]
     .into_iter()
     .flat_map(|key| [t("zh-CN", key), t("en", key)])
@@ -258,6 +259,9 @@ pub fn card_kind(event: &str, reasons: &[String]) -> &'static str {
 
 /// Pause before trying again after an ordinary error, so a passing hiccup does not use up both attempts at once.
 pub const RETRY_PAUSE_S: f64 = 60.0;
+
+/// Maximum consecutive `HeadMoved` checkout retries before stopping instead of looping until the run deadline.
+pub const HEAD_MOVED_MAX_RETRIES: u32 = 3;
 
 /// Wait after the `n`th "out of quota" without a reset time: 15 minutes, doubling, at most 6 hours.
 pub fn quota_backoff(n: u32) -> f64 {
@@ -581,7 +585,8 @@ impl Engine {
                         crate::reviewer::draw::pool_of(&self.cfg, &p.engine).len() + 1
                     });
                     let runs = (units + picked).max(1) as f64;
-                    e.started_at + runs * self.cfg.review.timeout_min * 60.0
+                    let timeout_min = self.cfg.for_repo(&pr.repo, &self.me).review.timeout_min;
+                    e.started_at + runs * timeout_min * 60.0
                 });
                 if now() < deadline + 600.0 {
                     continue;
@@ -639,9 +644,11 @@ impl Engine {
             &pr.head[..8.min(pr.head.len())]
         );
         trace::emit(pr, "review.start", || {
+            let repo_cfg = self.cfg.for_repo(&pr.repo, &self.me);
             json!({
                 "attempt": attempts, "dry_run": self.cfg.dry_run,
-                "timeout_min": self.cfg.review.timeout_min
+                "profile": repo_cfg.active_profile,
+                "timeout_min": repo_cfg.review.timeout_min
             })
         });
         let comment = run.time_left().ok().and_then(|_| {
@@ -797,19 +804,19 @@ impl Engine {
             }
             let before = entry.reviewed_before(&pr.head);
             let checkout_started = std::time::Instant::now();
+            let repo_cfg = self.cfg.for_repo(&pr.repo, &self.me);
             let (w, ctx) = self.reviewer.checkout(
                 pr,
                 before
                     .filter(|_| {
                         entry.linked.is_none()
-                            && !self.cfg.review.required_checks(&pr.repo, &self.me)
-                            && !self
-                                .cfg
+                            && !repo_cfg.review.required_checks(&pr.repo, &self.me)
+                            && !repo_cfg
                                 .review
                                 .quality_for(&pr.repo)
                                 .is_some_and(|q| q.formal())
-                            && self.cfg.review.orchestration.callers != crate::config::Callers::On
-                            && !self.cfg.review.orchestration.deletion_checks
+                            && repo_cfg.review.orchestration.callers != crate::config::Callers::On
+                            && !repo_cfg.review.orchestration.deletion_checks
                     })
                     .filter(|r| r.base_ref == pr.base)
                     .map(|r| crate::reviewer::ReviewPoint {
@@ -873,9 +880,9 @@ impl Engine {
             {
                 Some(p) => {
                     info!("{key}: {} picked for this review", p.engine);
-                    crate::reviewer::registry::with_pick(&self.cfg, &p.engine, &p.model)
+                    crate::reviewer::registry::with_pick(&repo_cfg, &p.engine, &p.model)
                 }
-                None => self.cfg.clone(),
+                None => repo_cfg.clone(),
             };
             // the window shows which engine and model are at it
             let started = |name: &str, model: &str| {
@@ -994,6 +1001,7 @@ impl Engine {
                             match recheck {
                                 Ok(mut updated) => {
                                     if updated.partial() && updated.findings.is_empty() {
+                                        updated.add_verification_notes(&v.verification_notes);
                                         updated.findings = v.findings;
                                         updated.summary = format!("{retained}\n{}", v.summary);
                                         updated.resolved.clear();
@@ -1080,6 +1088,7 @@ impl Engine {
                         engine: v.meta.engine.clone(),
                         model: v.meta.model.clone(),
                         summary: v.summary.clone(),
+                        verification_notes: v.verification_notes.clone(),
                         findings: v.findings.clone(),
                         resolved: v.resolved.clone(),
                         unseen: v.meta.unseen.clone(),
@@ -1101,6 +1110,7 @@ impl Engine {
                     e.verdict = Some(v);
                     e.verdict_sha = pr.head.clone();
                     e.waits = 0;
+                    e.head_moved_retries = 0;
                     e.retry_at = 0.0;
                     e.error = manual.clone();
                     if e.note.as_ref().is_some_and(|n| n.kind == "wait") {
@@ -1154,18 +1164,71 @@ impl Engine {
                     return;
                 }
                 if err.is::<crate::reviewer::HeadMoved>() {
-                    // No model ran. Wait for fresh PR metadata instead of retrying
-                    // the same checkout or falling through to always-approve.
-                    self.store.with(&key, |e| {
-                        if e.matches_pr(pr) && e.status == "reviewing" && !e.aborted {
+                    // Check whether the host already moved on (or closed the PR)
+                    // before retrying the same revision.
+                    let refreshed = self.forge.fetch_pr(&pr.repo, pr.number).ok();
+                    let closed = refreshed.as_ref().is_some_and(|p| p.state != "open");
+                    let host_moved = refreshed
+                        .as_ref()
+                        .is_some_and(|p| p.head != pr.head || p.base != pr.base);
+                    if closed {
+                        let _ = run.commit(&key, |e| {
+                            if e.matches_pr(pr) && e.run_id == run_id && !e.aborted {
+                                e.mark_closed();
+                            }
+                        });
+                        info!("{key}: PR closed while head changed during checkout");
+                        return;
+                    }
+                    let repo_cfg = self.cfg.for_repo(&pr.repo, &self.me);
+                    let primary = self.reviewer.primary(&repo_cfg, pr);
+                    let msg = t(self.lang(), "review.head_moved");
+                    let outcome = run.commit(&key, |e| {
+                        if !e.matches_pr(pr) || e.run_id != run_id || e.aborted {
+                            return None;
+                        }
+                        if host_moved {
+                            e.head_moved_retries = 0;
+                            e.attempts = e.attempts.saturating_sub(1);
+                            e.status = "retry".into();
+                            e.retry_at = (now() + RETRY_PAUSE_S).min(run.deadline);
+                            e.error = None;
+                            return Some((false, 0));
+                        }
+                        e.head_moved_retries = e.head_moved_retries.saturating_add(1);
+                        let tries = e.head_moved_retries;
+                        if tries < HEAD_MOVED_MAX_RETRIES && now() + RETRY_PAUSE_S < run.deadline {
                             e.attempts = e.attempts.saturating_sub(1);
                             e.status = "retry".into();
                             e.retry_at = now() + RETRY_PAUSE_S;
                             e.error = None;
+                            Some((false, tries))
+                        } else {
+                            e.coverage_blocked = true;
+                            e.status = "failed".into();
+                            e.error = Some(msg.clone());
+                            e.record_failure(&pr.head, &primary.engine, &primary.model, &msg);
+                            Some((true, tries))
                         }
                     });
-                    self.store.save();
-                    info!("{key}: PR head changed during checkout, waiting for fresh metadata");
+                    match outcome {
+                        Ok(Some((true, tries))) => {
+                            error!(
+                                "{key}: PR head still disagrees after {tries} attempt(s): {msg}"
+                            );
+                            self.coverage_hold(pr, &msg);
+                        }
+                        Ok(Some((false, 0))) => {
+                            info!("{key}: PR head changed during checkout, waiting for fresh metadata");
+                        }
+                        Ok(Some((false, tries))) => {
+                            info!(
+                                "{key}: PR head changed during checkout ({tries}/{HEAD_MOVED_MAX_RETRIES}), waiting for fresh metadata"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => error!("{key}: could not persist head-moved retry: {err:#}"),
+                    }
                     return;
                 }
                 let text = format!("{err:#}");
@@ -1240,8 +1303,9 @@ impl Engine {
                 });
                 // Every failed review leaves a round: per engine that ran, or, when none got to run (the checkout
                 // failed), one for the engine that would have.
+                let repo_cfg = self.cfg.for_repo(&pr.repo, &self.me);
                 if failed.is_empty() {
-                    let primary = self.reviewer.primary(&self.cfg, pr);
+                    let primary = self.reviewer.primary(&repo_cfg, pr);
                     failed.push(crate::reviewer::Failed {
                         engine: primary.engine,
                         model: primary.model,
@@ -1253,7 +1317,7 @@ impl Engine {
                         return None;
                     }
                     e.coverage_blocked |=
-                        coverage_failure || self.cfg.review.required_checks(&pr.repo, &self.me);
+                        coverage_failure || repo_cfg.review.required_checks(&pr.repo, &self.me);
                     for f in &failed {
                         e.record_failure(
                             &pr.head,
@@ -2193,6 +2257,13 @@ mod persistence_tests {
         assert_eq!(
             safe_persisted_error(&format!("HTTP 400 · {hint}: secret upstream body")),
             format!("HTTP 400 · {hint}")
+        );
+        let responses_hint = crate::i18n::t("zh-CN", "api.openai_responses");
+        assert_eq!(
+            safe_persisted_error(&format!(
+                "HTTP 400 · {responses_hint}: secret upstream body"
+            )),
+            format!("HTTP 400 · {responses_hint}")
         );
         assert_eq!(
             safe_persisted_error("cannot reach the API: https://relay.example/v1/chat"),

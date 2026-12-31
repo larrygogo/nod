@@ -69,8 +69,33 @@ with a detail pane). What we took and why:
 ## Tokens
 
 Colours, type, spacing, radius, elevation and motion are in [`DESIGN.md`](../DESIGN.md) at the repository root (the
-[DESIGN.md format](https://github.com/google-labs-code/design.md), which design tools and coding agents read); the values
-themselves live in `ui/styles.css`.
+[DESIGN.md format](https://github.com/google-labs-code/design.md), which design tools and coding agents read). Tailwind
+CSS v4 is the sole global CSS standard: tokens and base rules live only in `ui/styles.css`, and component/page styles
+live inside encapsulated TSX components.
+
+## Feature layers
+
+Configuration and review features follow three boundaries.
+
+- **Configuration domain** — `src-tauri/src/config/` owns the persisted model, legacy upgrades, repository matching and
+  profile resolution. `config.rs` aggregates the public configuration API. `config/profile.rs` owns named profile data
+  and expansion into an effective repository configuration. Its serde-skipped task and input handles use the shared
+  `review_context` primitive during execution. The persisted configuration remains independent of the database,
+  keychain and review adapters.
+- **Adapters and runtime context** — `src-tauri/src/config_store.rs` is the database adapter for loading and saving
+  settings. `src-tauri/src/review_context.rs` owns task budgets, source windows and protocol failures that exist only
+  during a review. `forge::account_token` resolves code-host credentials at the forge boundary.
+- **Review application** — `src-tauri/src/review.rs`, `src-tauri/src/engine/` and `src-tauri/src/reviewer/` consume an
+  effective configuration and run the review pipeline. Runtime code resolves a repository profile before it evaluates
+  policy, model selection or delivery conditions.
+- **UI domain and presentation** — `ui/settings/profile-domain.ts` contains pure profile, preset and model-capability
+  functions. `ui/components/review-profiles.tsx` and `ui/pages/settings.tsx` render and edit through those functions.
+  `ui/review-presets.ts` remains a compatibility export for existing callers.
+
+New profile rules belong in the configuration domain, persistence stays in `config_store`, review execution stays in
+the application layer, and UI modules should depend on domain helpers through typed callbacks instead of duplicating
+matching or migration logic. Lower layers may be used by the layers above them. Storage and credential adapters do not
+reach back into configuration or review execution.
 
 ## Writing
 

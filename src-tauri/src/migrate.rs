@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::paths;
 
 const OLD_REASONS: [(&str, &str); 10] = [
@@ -314,7 +314,7 @@ pub fn run(old_dir: Option<&Path>) -> Result<Vec<String>> {
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
 
-    config::save(&cfg)?;
+    crate::config_store::save(&cfg)?;
     msgs.push("saved the settings".into());
     move_data(&old_data, &paths::data_dir(), &mut msgs)?;
     let n = convert_reasons(&paths::data_dir().join("state.json"))?;

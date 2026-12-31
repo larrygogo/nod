@@ -130,9 +130,11 @@ components:
 
 # Nod
 
-How Nod looks and behaves. The CSS variables in `ui/styles.css` are the source of truth for values; this file names
-them, says what each is for and records the rules that keep screens consistent. Information architecture, window
-behaviour and writing are in `docs/design.md`. Read both before changing the interface.
+How Nod looks and behaves. Tailwind CSS v4 is the sole global CSS standard: `ui/styles.css` is the only stylesheet
+in the repository (design tokens, `@theme inline` mapping, base browser rules, and minimal `@utility` helpers).
+Component and page styles live inside encapsulated TSX primitives (`ui/ui.tsx` and `ui/components/`), never in extra
+`.css` files. Information architecture, window behaviour and writing are in `docs/design.md`. Read both before changing
+the interface.
 
 ## Overview
 

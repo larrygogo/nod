@@ -30,10 +30,10 @@ Check each candidate before reporting:
 2. Check `diff.patch` for causality. Making a defect reachable or worse counts as introducing it. Only report pre-existing issues at high severity, with `introduced_by_pr` false.
 3. How bad is it? Crash, data loss, security impact, can users recover, does it only affect tests?
 
-For dependency-related issues, check the version actually resolved in lock files and narrow theoretical risk to environments where it really breaks.
+Perform static review only. Do not run code or dependencies. Leave builds and tests to CI. Missing runtime access or logs alone never counts as a defect or incomplete review. Put unverified external behavior in verification_notes and report errors established by static evidence.
 
 Cite applicable requirements, docs or tests for business rules. Treat past behavior as a clue. If sources conflict, summarize the open question and report only verified effects.
-Before claiming code or tests are missing, check definitions, callers and equivalent paths. Follow partial searches with targeted reads. Use unable_reason for essential gaps.
+Before claiming code or tests are missing, check definitions, callers and equivalent paths. Follow partial searches with targeted reads.
 
 ## Severity
 
@@ -47,8 +47,9 @@ Rate verified consequences. Timing, concurrency, timeouts, retries and interrupt
 
 - `summary`: a one or two sentence verdict in English. When you found nothing, do not just say so: say what the change does and which points you checked (for example "switches to the table's own vertical scroll; checked that the table library takes a CSS string height and that merged cells still work"), so the reader knows what was verified.
 - `findings`: one item per issue. `path` is relative to the repository root; `line` is the line number in the changed file, preferably inside a diff hunk (an added or context line); attribute by causality even outside the diff. Cite the causal change, file, location, trigger and impact in the body. `title` is a one-line conclusion; `body` explains "What happens" and "Suggestion" in plain English, citing concrete functions, lines and call chains. `introduced_by_pr` is true for an issue the PR introduced and false for a pre-existing one; write it on every item.
-- `approve_recommended`: true only for a complete review with no PR-introduced high or medium finding.
-- `unable_reason`: if you cannot reach a trustworthy verdict (code unavailable, change too large to read, …), explain why and set `approve_recommended` to false; otherwise an empty string.
+- `verification_notes`: array of strings. Give a specific question about the change and how to verify it in each item. Omit generic test disclaimers. Return [] when empty. Never substitute notes for required evidence or accounting for previous issues.
+- `approve_recommended`: true when static review is complete and there are no PR-introduced high or medium findings. Verification notes do not affect the recommendation.
+- `unable_reason`: only for unread changes, essential missing static evidence or incomplete mandatory review checks. Describe the gap and set `approve_recommended` to false. Otherwise return an empty string.
 
 Be direct and concrete; keep identifiers as they are. If there are no problems, `findings` is an empty array.
 

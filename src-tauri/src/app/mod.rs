@@ -1,7 +1,6 @@
 //! The desktop app: start-up, the window, the tray menu's actions and the status loop. The commands the window calls
 //! are in `commands`, by subject.
 
-use crate::config;
 use crate::supervisor::{self, Status, Supervisor};
 use crate::{legacy, osnotify, paths, tray, util};
 use std::sync::{Arc, Mutex};
@@ -28,7 +27,7 @@ pub struct AppState {
 const UI_ZOOM: f64 = 1.15;
 
 pub(crate) fn lang() -> String {
-    config::load_saved(false)
+    crate::config_store::load_saved(false)
         .map(|c| c.language)
         .unwrap_or_else(|_| "zh-CN".into())
 }

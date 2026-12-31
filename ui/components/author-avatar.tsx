@@ -1,6 +1,7 @@
 // Cached PR author avatar fetched through the Rust backend (so CSP stays `img-src 'self' data:`).
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
+import { cx } from "../ui";
 
 const MAX_CONCURRENT = 4;
 const MISS_TTL_MS = 60_000;
@@ -57,8 +58,8 @@ function loadAvatar(account: string, author: string): Promise<string | null> {
   return task;
 }
 
-export function AuthorAvatar({ account, author, size = 16, inline = false }: {
-  account: string; author: string; size?: number; inline?: boolean;
+export function AuthorAvatar({ account, author, size = 16, inline = false, class: cls }: {
+  account: string; author: string; size?: number; inline?: boolean; class?: string;
 }) {
   const key = account && author ? `${account}\0${author.toLowerCase()}` : "";
   const [src, setSrc] = useState<string | null>(() => (key ? hits.get(key) ?? null : null));
@@ -75,7 +76,18 @@ export function AuthorAvatar({ account, author, size = 16, inline = false }: {
 
   if (!src) return null;
   return (
-    <img class={`author-avatar${inline ? " inline" : ""}`} src={src} alt=""
-      width={size} height={size} style={{ width: size, height: size }} onError={() => setSrc(null)} />
+    <img
+      src={src}
+      alt=""
+      width={size}
+      height={size}
+      style={{ width: size, height: size }}
+      onError={() => setSrc(null)}
+      class={cx(
+        "rounded-full object-cover shrink-0 inset-ring",
+        inline && "inline-block align-[-2.5px] mr-1",
+        cls,
+      )}
+    />
   );
 }

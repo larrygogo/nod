@@ -176,7 +176,16 @@ impl Workspace {
             env,
         )?;
         let fetched = git(&["rev-parse", "--verify", &head], mirror, 60, env)?;
-        anyhow::ensure!(fetched.trim() == pr.head, HeadMoved);
+        let fetched = fetched.trim();
+        if fetched != pr.head {
+            crate::debug!(
+                "{}: expected PR head {}, fetched {}",
+                pr.key(),
+                &pr.head[..8.min(pr.head.len())],
+                &fetched[..8.min(fetched.len())]
+            );
+            anyhow::bail!(HeadMoved);
+        }
         let tip = git(&["rev-parse", "--verify", &target], mirror, 60, env)?;
         let tip = tip.trim();
         anyhow::ensure!(!tip.is_empty(), "unable to resolve target branch");

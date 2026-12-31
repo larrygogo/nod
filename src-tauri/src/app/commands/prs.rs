@@ -1,6 +1,5 @@
 //! Acting on pull requests from the window: approve or withdraw by hand, review one by hand, a dry run.
 
-use crate::config;
 use crate::engine::linked::{self, LinkedPreview};
 use crate::record::Entry;
 use crate::supervisor;
@@ -76,7 +75,7 @@ pub(crate) async fn track_pr(
     engine: Option<String>,
     model: Option<String>,
 ) -> Result<String, String> {
-    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+    let c = crate::config_store::load_saved(false).map_err(|e| format!("{e:#}"))?;
     let mut routing = c.clone();
     if let Some(id) = account {
         let selected = c
@@ -108,7 +107,8 @@ pub(crate) async fn track_pr(
         tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
             // Only look up a stored token for the saved account, never for an edited plugin form.
             if acc2.kind == "gitlab" {
-                acc2.token = acc2.token();
+                let token = crate::forge::account_token(&acc2);
+                acc2.token = token;
             }
             let forge = crate::forge::make(&acc2, &cc).map_err(|e| format!("{e:#}"))?;
             let p = forge.fetch_pr(&r2, n).map_err(|e| format!("{e:#}"))?;
@@ -163,7 +163,7 @@ pub(crate) async fn track_pr(
 
 #[tauri::command]
 pub(crate) async fn dry_run(pr: String) -> Result<Value, String> {
-    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+    let c = crate::config_store::load_saved(false).map_err(|e| format!("{e:#}"))?;
     let (acc, r, n) = crate::forge::resolve(&c, &pr).map_err(|e| format!("{e:#}"))?;
     let key = format!("{r}#{n}");
     let text = pr.trim().to_string();

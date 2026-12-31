@@ -1,7 +1,7 @@
 //! A different engine name or a different configured deployment is not
 //! evidence of independence. Compare all model IDs observed on each route.
 use super::{draw, engine_named, registry, Config, Pick, Pr, Verdict};
-use crate::review_task::Inputs;
+use crate::review_context::Inputs;
 use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
 use std::path::Path;

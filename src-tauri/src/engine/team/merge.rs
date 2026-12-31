@@ -99,6 +99,7 @@ pub(super) fn assess(plan: &Plan, results: &[Verdict], dual: bool, en: bool) -> 
         out.meta.no_approve |= v.meta.no_approve;
         out.meta.unseen.extend(v.meta.unseen.clone());
         out.meta.unseen_minor.extend(v.meta.unseen_minor.clone());
+        out.add_verification_notes(&v.verification_notes);
         out.approve_recommended &= v.approve_recommended
             && !v.meta.no_approve
             && !v.findings.iter().any(review::blocks_approval);

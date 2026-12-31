@@ -57,6 +57,9 @@ test("only a review split into separate checks has a process to show", () => {
 test("a failed review says why in plain words", () => {
   for (const [error, kind] of [
     ["invalid or repeated resolution", "rv.fail_reply"],
+    ["invalid or repeated resolution (unknown issue_id: abc123)", "rv.fail_reply"],
+    ["conflicting issue IDs (got: abc123, expected: def456)", "rv.fail_reply"],
+    ["HTTP 400 · 当前模型在 Chat Completions 协议下无法同时使用工具调用与默认 reasoning_effort", "rv.http_error"],
     ["the reply was cut off at the model's output limit: the verdict is not valid JSON", "rv.fail_cut"],
     ["the API returned HTTP 502: <html>", "rv.http_5xx"],
     ["the API returned HTTP 401: invalid api key", "rv.http_auth"],

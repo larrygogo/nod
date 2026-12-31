@@ -347,7 +347,7 @@ pub static ENTRY: Builtin = Builtin {
     id: "gitea",
     name: "Gitea",
     default_host: "",
-    make: |acc, _cfg| std::sync::Arc::new(Gitea::new(&acc.url, &acc.token())),
+    make: |acc, _cfg| std::sync::Arc::new(Gitea::new(&acc.url, &crate::forge::account_token(acc))),
     plugin,
 };
 

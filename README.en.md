@@ -105,6 +105,8 @@ Reviewing the same commit again or following a partial verdict triggers a full r
 
 Nod checks the patch against Git’s independent list of changed files. The API engine tracks the diff ranges delivered to the model. Command-line engines and external reviewers must return the current read markers for each file and long section. This helps detect skipped sections. It cannot establish whether the model understood the changes.
 
+Static review can list checks for CI or a person, such as SDK behavior, build artifacts or a device flow. These verification notes do not count as findings or block automatic approval on their own. Missing code coverage or essential static evidence still holds publication and approval.
+
 When a complete first pass recommends approval with no blocking issues, Nod checks additions for specific risks involving retried writes, deduplication keys, missing measurements, state counts and hover or keyboard focus. By default Nod opens a fresh review with the same engine and model settings. It omits the first verdict and asks for a concrete input, outcome or guard tied to a line in the selected diff. Enable **Check removed guards** under **Settings → Reviewing → Review policy and repositories** to check removed query filters, row limits, locks and idempotency checks. A match only prompts investigation.
 
 **Different model** uses enabled models and compares the IDs reported in API responses or Claude Code usage. Map deployment aliases to a common ID in `model_aliases`. Missing IDs, overlapping identities, rechecks over the limit or incomplete required evidence hold automatic approval, including *Always approve* rules. When no risk matches, Nod skips the second model.

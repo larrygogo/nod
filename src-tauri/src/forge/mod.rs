@@ -75,6 +75,17 @@ pub struct PrStatus {
 
 pub type DiffLines = HashMap<String, HashSet<u64>>;
 
+/// Resolve a code-host account token at the forge boundary.
+///
+/// Persisted account data stays in the configuration domain. Keychain access is
+/// deliberately kept here with the code-host adapters that consume the token.
+pub fn account_token(account: &crate::config::ForgeAccount) -> String {
+    if !account.token.is_empty() {
+        return account.token.clone();
+    }
+    crate::secrets::get(&account.secret_name()).unwrap_or_default()
+}
+
 /// How much of a PR's discussion is given to the reviewer (the newest part).
 pub const DISCUSSION_CHARS: usize = 12000;
 

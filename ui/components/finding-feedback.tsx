@@ -3,7 +3,7 @@ import { api } from "../api";
 import type { FeedbackView, Lesson } from "../bindings";
 import { t, type Key } from "../i18n";
 import { useStore } from "../store";
-import { Button, Dialog, Note, Select, errText } from "../ui";
+import { Button, Dialog, Note, Select, TextArea, errText } from "../ui";
 
 const labels: Record<string, Key> = { real: "fb.real", false_positive: "fb.false", fixed: "fb.fixed", allowed: "fb.allowed", unsure: "fb.unsure" };
 const expiry = (seconds: number) => t("fb.expires", { date: new Date(seconds * 1000).toLocaleDateString() });
@@ -35,8 +35,8 @@ export function FindingFeedback({ value, title }: { value: FeedbackView; title: 
   };
   const canApprove = v.eligible && !!v.evidence && !v.guidance && ["false_positive", "allowed"].includes(v.label);
   const caption = labels[v.label] ? t(labels[v.label]) : t("fb.title");
-  return <div class="finding-feedback">
-    {v.regression && <span class="small">{t("fb.regression")} · </span>}
+  return <div class="mt-[5px]">
+    {v.regression && <span class="text-[12px]">{t("fb.regression")} · </span>}
     <Button small kind="quiet" onClick={() => { setError(""); setNote(""); setOpen(true); }}>{caption}</Button>
     {open && <Dialog title={t("fb.title")} onClose={() => { if (!busy) setOpen(false); }} footer={<>
       {v.label && <Button disabled={busy} onClick={() => change("undo")}>{t("fb.undo")}</Button>}
@@ -44,7 +44,7 @@ export function FindingFeedback({ value, title }: { value: FeedbackView; title: 
         onClick={() => change("approve")}>{t("fb.approve")}</Button>}
       {!v.label && <Button kind="primary" busy={busy} onClick={() => change(label)}>{t("btn.save")}</Button>}
     </>}>
-      <div class="feedback-fields">
+      <div class="grid gap-[10px] wrap-anywhere">
         <strong>{title}</strong>
         <Note>{t("fb.local")}</Note>
         {v.similar_prs >= 2 && <Note>{t("fb.candidate", { n:v.similar_prs })}</Note>}
@@ -52,9 +52,9 @@ export function FindingFeedback({ value, title }: { value: FeedbackView; title: 
           onChange={setLabel} /> : <p>{caption} · {v.evidence || t("fb.no_evidence")}</p>}
         {v.guidance && <Note>{v.guidance} · {expiry(v.expires)}</Note>}
         {canApprove && <Note tone="warn">{t("fb.consent")}</Note>}
-        {(!v.label || canApprove) && <textarea class="input" rows={4} maxLength={500} value={note}
+        {(!v.label || canApprove) && <TextArea rows={4} maxLength={500} value={note}
           aria-label={t(canApprove ? "fb.guidance" : "fb.evidence")} placeholder={t(canApprove ? "fb.guidance" : "fb.evidence")}
-          onInput={(e) => setNote(e.currentTarget.value)} />}
+          onInput={setNote} />}
         {error && <Note tone="bad">{error}</Note>}
       </div>
     </Dialog>}
@@ -80,10 +80,10 @@ export function LessonList({ account, repo }: { account: string; repo: string })
   };
   return <>
     <Button small onClick={load} disabled={!repo}>{t("fb.manage")}</Button>
-    {items?.length === 0 && <p class="muted small">{t("fb.none")}</p>}
-    {items?.map((item) => <div key={item.event} class="quality-lesson">
-      <span class="muted small">{item.key} · {item.event.slice(0, 8)} · {expiry(item.expires)}</span>
-      <p>{item.guidance}</p>
+    {items?.length === 0 && <p class="text-text-2 text-[12px]">{t("fb.none")}</p>}
+    {items?.map((item) => <div key={item.event} class="grid gap-[5px] justify-items-start py-[10px] wrap-anywhere">
+      <span class="text-text-2 text-[12px]">{item.key} · {item.event.slice(0, 8)} · {expiry(item.expires)}</span>
+      <p class="whitespace-pre-wrap">{item.guidance}</p>
       <Button small onClick={() => revoke(item)}>{t("fb.revoke")}</Button>
     </div>)}
     {error && <Note tone="bad">{error}</Note>}

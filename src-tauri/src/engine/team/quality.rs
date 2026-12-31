@@ -9,7 +9,7 @@ use crate::config::{
     quality::{Pack, Quality, Rule, VERSION},
     Callers,
 };
-use crate::review_task::{Read, Source};
+use crate::review_context::{Read, Source};
 use crate::util::truncate;
 use serde_json::json;
 

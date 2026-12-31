@@ -179,6 +179,10 @@ pub(crate) struct RoundView {
     pub(crate) at: f64,
     pub(crate) engine: String,
     pub(crate) summary: String,
+    /// Advisory checks for this run, included only when the detail view needs them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) verification_notes: Option<Vec<String>>,
     pub(crate) event: Option<String>,
     pub(crate) url: Option<String>,
     pub(crate) comment_url: Option<String>,
@@ -373,6 +377,14 @@ pub(crate) fn project_row(
                         } else {
                             String::new()
                         },
+                        verification_notes: (detail && !r.verification_notes.is_empty()).then(
+                            || {
+                                r.verification_notes
+                                    .iter()
+                                    .map(|s| redact_sensitive(s))
+                                    .collect()
+                            },
+                        ),
                         event: r.event.clone(),
                         url: r.url.as_ref().filter(|_| detail).cloned(),
                         comment_url: r.comment_url.as_ref().filter(|_| detail).cloned(),
@@ -519,7 +531,7 @@ pub(crate) async fn author_avatar(
         return Ok(None);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+        let c = crate::config_store::load_saved(false).map_err(|e| format!("{e:#}"))?;
         let Some(mut acc) = c
             .accounts()
             .into_iter()
@@ -537,7 +549,8 @@ pub(crate) async fn author_avatar(
             crate::util::now(),
             || {
                 if acc.kind == "gitlab" {
-                    acc.token = acc.token();
+                    let token = crate::forge::account_token(&acc);
+                    acc.token = token;
                 }
                 let forge = crate::forge::make(&acc, &c)?;
                 forge.author_avatar(&author)
@@ -756,6 +769,49 @@ mod tests {
         let view = FindingView::from(&secret);
         assert!(view.body.is_none());
         assert_eq!(view.title, "[redacted]");
+    }
+
+    #[test]
+    fn verification_notes_stay_with_their_round_and_out_of_the_list() {
+        use crate::record::Round;
+        let e = Entry {
+            sha: "head".into(),
+            run_id: "new".into(),
+            rounds: vec![
+                Round::default(),
+                Round {
+                    sha: "head".into(),
+                    run_id: "old".into(),
+                    verification_notes: vec!["Check APNs".into()],
+                    ..Default::default()
+                },
+                Round {
+                    sha: "head".into(),
+                    run_id: "new".into(),
+                    verification_notes: vec![
+                        "Check the archive".into(),
+                        format!("ghp_{}", "a".repeat(40)),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let acc = ("github".into(), "github".into());
+        let list = project_row("en", &acc, "a/b#1", &e, Projection::List);
+        assert!(list.rounds.iter().all(|r| r.verification_notes.is_none()));
+        let detail = row("en", &acc, "a/b#1", &e);
+        let rounds = &detail.rounds;
+        assert!(rounds[0].current && !rounds[1].current);
+        assert_eq!(
+            rounds[0].verification_notes.as_ref().unwrap(),
+            &["Check the archive", "[redacted]"]
+        );
+        assert_eq!(
+            rounds[1].verification_notes.as_ref().unwrap(),
+            &["Check APNs"]
+        );
+        assert!(rounds[2].verification_notes.is_none());
     }
 
     #[test]

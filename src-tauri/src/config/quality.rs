@@ -119,7 +119,7 @@ impl Quality {
         Some(q)
     }
     pub(crate) fn fingerprint(&self) -> String {
-        crate::review_task::digest(
+        crate::util::digest(
             serde_json::to_vec(&(VERSION, self.effective())).expect("quality policy"),
         )
     }

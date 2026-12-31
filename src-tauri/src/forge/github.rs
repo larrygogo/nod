@@ -154,7 +154,7 @@ pub fn client_id(acc: &crate::config::ForgeAccount) -> String {
 
 impl Gh {
     pub fn new(acc: &crate::config::ForgeAccount) -> Gh {
-        let pat = acc.token();
+        let pat = crate::forge::account_token(acc);
         Gh {
             session: super::github_auth::shared(&acc.id, Hosts::new(&acc.url), &client_id(acc)),
             pat: Some(pat.trim().to_string()).filter(|t| !t.is_empty()),

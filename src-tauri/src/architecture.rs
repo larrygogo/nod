@@ -13,7 +13,7 @@ const SHELL: [&str; 3] = ["app", "tray", "update"];
 const TAURI_HELPERS: [(&str, &str); 1] = [("osnotify", "tauri_plugin_opener::open_url")];
 
 /// Dependencies that must not exist: (from, to). Lower layers must not reach up.
-const FORBIDDEN: [(&str, &str); 8] = [
+const FORBIDDEN: [(&str, &str); 10] = [
     // storage keeps raw JSON; it does not know what a review record is
     ("db", "engine"),
     // the keychain is the bottom layer: settings use it, not the other way round
@@ -21,6 +21,10 @@ const FORBIDDEN: [(&str, &str); 8] = [
     ("secrets", "plugins"),
     ("config", "plugins"),
     ("config", "vault"),
+    // persisted settings do not reach into storage, credentials or review adapters. The
+    // Config value has a few serde-skipped runtime handles in the shared context primitive.
+    ("config", "db"),
+    ("config", "secrets"),
     // code hosts are told what to do; they do not drive the reviewing process
     ("forge", "supervisor"),
     // only the shell itself reaches the shell (below, as a rule for every module)
@@ -487,6 +491,68 @@ fn only_the_window_shell_knows_tauri() {
         c.tauri.contains_key("app"),
         "the scan no longer sees Tauri in app: {:?}",
         c.tauri
+    );
+}
+
+#[test]
+fn configuration_domain_does_not_depend_on_infrastructure_adapters() {
+    let c = read_crate();
+    let runtime = [
+        "app",
+        "daemon",
+        "db",
+        "engine",
+        "forge",
+        "notify",
+        "plugins",
+        "review",
+        "reviewer",
+        "secrets",
+        "supervisor",
+        "vault",
+        "worker",
+    ];
+    let bad: Vec<_> = c
+        .edges
+        .get("config")
+        .into_iter()
+        .flatten()
+        .filter(|dependency| runtime.contains(&dependency.as_str()))
+        .cloned()
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "configuration domain reaches infrastructure adapters: {bad:?}"
+    );
+}
+
+#[test]
+fn extracted_adapters_point_downward() {
+    let c = read_crate();
+    let storage_bad: Vec<_> = c
+        .edges
+        .get("config_store")
+        .into_iter()
+        .flatten()
+        .filter(|dependency| !["config", "db"].contains(&dependency.as_str()))
+        .cloned()
+        .collect();
+    assert!(
+        storage_bad.is_empty(),
+        "config storage adapter has unrelated dependencies: {storage_bad:?}"
+    );
+
+    let context_bad: Vec<_> = c
+        .edges
+        .get("review_context")
+        .into_iter()
+        .flatten()
+        .filter(|dependency| *dependency != "util")
+        .cloned()
+        .collect();
+    assert!(
+        context_bad.is_empty(),
+        "review context has upward dependencies: {context_bad:?}"
     );
 }
 

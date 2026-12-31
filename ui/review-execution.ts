@@ -70,7 +70,7 @@ export function failureKind(error: string) {
   if (code === "401" || code === "403") return "rv.http_auth";
   if (code) return "rv.http_error";
   if (/output limit/i.test(error)) return "rv.fail_cut";
-  if (/repeated resolution|unknown previous issue|^malformed |no JSON verdict|not valid JSON|no message content/i.test(error)) return "rv.fail_reply";
+  if (/repeated resolution|conflicting issue IDs|unknown previous issue|^malformed |no JSON verdict|not valid JSON|no message content/i.test(error)) return "rv.fail_reply";
   if (/did not finish within|timed out/i.test(error)) return "rv.fail_timeout";
   if (/cannot reach the API|temporary model service failure/i.test(error)) return "rv.fail_offline";
   if (/PR target moved/i.test(error)) return "rv.fail_moved";

@@ -2,7 +2,8 @@
 //! reviewers also return the markers in their per-attempt copy of the patch.
 use super::api_tools::{opaque_section, split_diff, FileDiff};
 use crate::review::{CoverageFailure, Verdict};
-use crate::review_task::{digest, Read, Source};
+use crate::review_context::{Read, Source};
+use crate::util::digest;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -294,7 +295,7 @@ impl FileReview {
         }
         let mut context_markers = HashSet::new();
         if let Some(inputs) = cfg.inputs.as_ref().filter(|x| !x.windows.is_empty()) {
-            writeln!(out, "{}", crate::review_task::Inputs::instruction(en))?;
+            writeln!(out, "{}", crate::review_context::Inputs::instruction(en))?;
             for (i, w) in inputs.windows.iter().enumerate() {
                 let token = format!("{:012x}", random.hash_one(markers.len() + i) >> 16);
                 writeln!(out, "{}\n[NOD-READ {token}]", w.render())?;
@@ -383,7 +384,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct CapturedReads(std::sync::Mutex<Vec<serde_json::Value>>);
 
-    impl crate::review_task::TaskBudget for CapturedReads {
+    impl crate::review_context::TaskBudget for CapturedReads {
         fn remaining(&self) -> Result<std::time::Duration> {
             unreachable!()
         }

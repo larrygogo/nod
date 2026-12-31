@@ -11,7 +11,7 @@ use crate::app::{lang, AppState};
 /// read is reported next to the defaults instead of failing, so the window can still open Settings and repair it.
 #[tauri::command]
 pub(crate) fn get_config() -> Value {
-    match config::load_saved(false) {
+    match crate::config_store::load_saved(false) {
         Ok(c) => {
             json!({"config": crate::vault::redacted(&c), "secrets": crate::vault::present(&c), "error": null})
         }
@@ -33,7 +33,7 @@ pub(crate) fn from_window(mut v: Value, clear: &[String]) -> Result<Config, Stri
         .unwrap_or_default();
     let mut c: Config = serde_json::from_value(v).map_err(|e| e.to_string())?;
     c.upgrade();
-    let current = config::load_saved(false).unwrap_or_default();
+    let current = crate::config_store::load_saved(false).unwrap_or_default();
     crate::vault::keep_window_keys(&mut c, &current, clear, &native);
     Ok(c)
 }
@@ -46,7 +46,10 @@ pub(crate) fn catalog(lang: Option<String>) -> Vec<crate::plugins::form::Plugin>
 
 /// Keep a copy of a saved configuration that cannot be read before it is replaced, so nothing is lost silently.
 pub(crate) fn back_up_broken_config() {
-    if let (Some(text), Err(_)) = (crate::db::config_text(), config::load_saved(false)) {
+    if let (Some(text), Err(_)) = (
+        crate::db::config_text(),
+        crate::config_store::load_saved(false),
+    ) {
         let key = format!("config.broken-{}", util::now() as u64);
         if crate::db::set_value(&key, &text).is_ok() {
             crate::warn!("unreadable configuration kept in the database as {key}");
@@ -79,10 +82,10 @@ pub(crate) async fn save_config(
     clear: Option<Vec<String>>,
 ) -> Result<Vec<String>, String> {
     let c = parse_config(cfg, &clear.unwrap_or_default())?;
-    let previous = config::load_saved(false).unwrap_or_default();
+    let previous = crate::config_store::load_saved(false).unwrap_or_default();
     back_up_broken_config();
     let (disk, kept) = crate::vault::stash(&c, &previous);
-    config::save(&disk).map_err(|e| format!("{e:#}"))?;
+    crate::config_store::save(&disk).map_err(|e| format!("{e:#}"))?;
     forget_removed_github_accounts(&previous, &c);
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
@@ -95,7 +98,7 @@ pub(crate) async fn save_config(
 /// in it. Returns where it went.
 #[tauri::command]
 pub(crate) fn export_config() -> Result<String, String> {
-    let c = config::load_saved(false).map_err(|e| format!("{e:#}"))?;
+    let c = crate::config_store::load_saved(false).map_err(|e| format!("{e:#}"))?;
     let dir = [paths::home_dir().join("Downloads"), paths::home_dir()]
         .into_iter()
         .find(|d| d.is_dir())
@@ -120,13 +123,13 @@ pub(crate) async fn import_config(
     text: String,
 ) -> Result<Vec<String>, String> {
     let mut c = config::parse(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{e:#}"))?;
-    let previous = config::load_saved(false).unwrap_or_default();
+    let previous = crate::config_store::load_saved(false).unwrap_or_default();
     crate::vault::keep_unchanged(&mut c, &previous, &[]);
     c.validate_api_selection().map_err(|e| e.to_string())?;
     let c = c.validate().map_err(|e| format!("{e:#}"))?;
     back_up_broken_config();
     let (disk, kept) = crate::vault::stash(&c, &previous);
-    config::save(&disk).map_err(|e| format!("{e:#}"))?;
+    crate::config_store::save(&disk).map_err(|e| format!("{e:#}"))?;
     forget_removed_github_accounts(&previous, &c);
     let sup = state.sup.clone();
     tauri::async_runtime::spawn_blocking(move || sup.restart())
